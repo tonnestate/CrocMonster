@@ -1,7 +1,7 @@
 # CrocMonster
 ## CPU-Native Bitwise Intelligence
 
-**Architecture and Research Concept — Version 0.9**  
+**Architecture and Research Concept — Version 1.0**  
 **Repository:** github.com/tonnestate/CrocMonster  
 **Author:** Björn Tonn  
 **Date:** December 2026  
@@ -265,7 +265,7 @@ The system consists of seven cooperating architectural layers.
 | CrocSoup | Model consolidation |
 | CrocCompile | Native machine-code generation |
 
-All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions. Sections 28–34 introduce CrocQuantum as a cross-cutting quantum-inspired algebraic execution layer. Sections 35–42 specify CrocCUDA, a CPU-native parallel execution and compatibility layer. Sections 43–49 specify CrocCache and its proposed CrocALU interface. Sections 50–58 specify global algebraic compression, adaptive representations and Adaptive Algebraic Computing. Sections 59–63 establish related work, research differentiation and comparative validation. Sections 64–71 specify CrocPhysics and physics-inspired operator reduction. Sections 72–81 specify PNP-derived compression, CrocStream and CrocBounds.
+All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions. Sections 28–34 introduce CrocQuantum as a cross-cutting quantum-inspired algebraic execution layer. Sections 35–42 specify CrocCUDA, a CPU-native parallel execution and compatibility layer. Sections 43–49 specify CrocCache and its proposed CrocALU interface. Sections 50–58 specify global algebraic compression, adaptive representations and Adaptive Algebraic Computing. Sections 59–63 establish related work, research differentiation and comparative validation. Sections 64–71 specify CrocPhysics and physics-inspired operator reduction. Sections 72–81 specify PNP-derived compression, CrocStream and CrocBounds. Sections 82–91 specify pretrained model integration, progressive extraction, CPU tuning and the final model budget.
 
 RustedDuck provides persistent storage and execution planning. PhysalisMe provides reusable algorithm discovery and optimization capabilities.
 
@@ -1297,3 +1297,101 @@ First audit exact PNP-001 theorem statements, Lean files, Rust implementations, 
 Benchmark raw versus compressed states, materialized versus moment-based execution, full versus observable-reduced operators, fixed versus adaptive rank and batch versus streaming execution. Measure peak live memory, total storage, I/O, operation counts, latency, throughput, reconstruction, verification and amortization. Include adverse inputs and report bound violations or failed optimizations.
 
 Version 0.9 adds a research architecture for data, state and computation compression with explicit resource contracts. It does not claim general optimal compression, polynomial-time feasibility, a resolution of P versus NP or measured performance. CPU-only operation and reuse-first remain mandatory.
+
+## 82. Pretrained intelligence and final model budget
+
+The final deployed CrocMonster model must not exceed 100 GB (100,000,000,000 bytes). This is a hard architectural limit, not a target to fill. Count the complete persistent deployment footprint: model weights, tokenizer, knowledge, executable capabilities, indexes, metadata, runtime assets, retained adapters and learning deltas. Count required external model assets rather than hiding them behind references. Temporary training workspace and offline teacher artifacts are separately accounted for and are not part of the final deployment unless required at runtime.
+
+The deployed system must support CPU-only inference and a CPU-only adaptation path without mandatory cloud or GPU services. A pretrained teacher may have been trained externally on GPUs; CrocMonster does not claim GPU-free provenance of imported weights. Peak RAM, temporary disk usage, latency and throughput are separate constraints. Concrete RAM and latency targets remain to be selected against actual older-PC hardware.
+
+Do not train a general-purpose language model from scratch as the initial milestone. Start with a legally reusable pretrained open-weight model and preserve a working baseline while extracting and replacing validated capabilities.
+
+## 83. CrocCore — Pretrained residual model
+
+CrocCore is the remaining neural component of a single integrated model runtime. Select the initial model after auditing licenses for redistribution, modification and distillation, architecture, tokenizer, context length, language quality, CPU kernel support, quantization compatibility and measured resource costs.
+
+Use a reproducible reference inference path before optimizing. Preserve tokenizer semantics, tensor layout, normalization, attention, positional encoding, numerical precision and decoding behavior. Model selection is not finalized by this document.
+
+A 70-billion-parameter model at exactly four bits per parameter requires 35 GB of raw weight payload. Real storage includes scales, metadata, alignment and potentially higher-precision tensors. This is a sizing example, not a recommendation to deploy a 70B model on old hardware.
+
+## 84. CrocExtract — Progressive capability extraction
+
+CrocExtract investigates weight structure, activation behavior, recurring computation, factual retrieval and reusable task capabilities. Candidate destinations include CrocEncode for semantic representations, RustedDuck for explicit knowledge, ACG and QICE for shared mathematical structure, PhysalisMe and ACE for executable capabilities, CrocReason for verified reasoning, and CrocCore for remaining neural functions.
+
+Use exact structural rewrites where proved, and distillation, pruning, quantization or learned substitutions where empirically validated. Explicit knowledge retrieval does not automatically replace distributed neural knowledge. A capability extracted from a teacher is not evidence that corresponding weights can be removed.
+
+Begin with observation and shadow execution, then gated substitution, regression evaluation and rollback. Remove neural computation only after demonstrating that the modified system preserves the required capability and that the replacement actually avoids the relevant work. Avoid unsupported assumptions about separable knowledge or identifiable reasoning neurons.
+
+## 85. Unified Model Runtime
+
+Integrate CrocCore and extracted capabilities through one Rust-based runtime, a shared typed state and a single RustedDuck persistence layer. The runtime owns tokenization, context, model and capability versions, execution planning, resource accounting and output generation.
+
+The reference path runs the pretrained model. The optimized path may route validated subcomputations through CrocALU, retrieve explicit knowledge, invoke ACE capabilities or use CrocReason. CrocBounds evaluates admissible plans; CrocStream schedules blocks; CrocCache manages working sets; CrocCompile lowers operations to native CPU kernels.
+
+Define typed capability inputs and outputs, provenance, validity conditions, side effects, resource budgets and fallback behavior. A dispatcher must not silently replace an unsupported operation. Preserve consistent context and dependency versions across neural and non-neural execution. No ensemble of mandatory independent language models or additional database is required.
+
+## 86. CrocTune — CPU-compatible adaptation
+
+Provide four coordinated learning paths:
+
+- Neural adaptation through parameter-efficient methods such as LoRA, with frozen base weights where appropriate and CPU-supported forward/backward kernels. Quantized-base adaptation requires explicit validation of the numerical and training implementation.
+- Explicit knowledge learning through versioned RustedDuck records with provenance, correction and retrieval validation.
+- Algorithmic learning through PhysalisMe and ACE, retaining tested executable capabilities.
+- Discrete learning of logical circuits, truth tables and state transitions through CrocLearn.
+
+Choose the learning path according to the capability being changed. Adding a fact need not modify neural weights, but the runtime must demonstrate that retrieval affects outputs correctly. CPU-only training feasibility depends on model size, activation memory, sequence length, optimizer state and throughput. Start with small adapters and bounded training workloads; do not assume large-model fine-tuning is practical on old PCs.
+
+CrocSoup consolidates compatible adapters, model deltas and capability versions only after alignment, evaluation and rollback checks. XOR checkpoint deltas are reversible storage representations, not substitutes for optimization gradients or evidence of successful learning.
+
+## 87. Teacher-student distillation and capability preservation
+
+Use an appropriately licensed pretrained teacher to generate or supervise representative tasks, outputs and, where accessible and permitted, intermediate targets. A smaller student or alternative executable component may learn the relevant behavior. Teacher execution may be an offline preparation step, but final deployment must not depend on it.
+
+Separate training and evaluation datasets, measure contamination and retain provenance. Evaluate language understanding, generation, factual accuracy, reasoning, code, mathematical tasks and domain-specific capabilities, including failure cases. Define acceptance thresholds before substitution. Compare the integrated model with the original teacher and smaller conventional CPU baselines.
+
+Exact equivalence claims require mathematical evidence; approximate capability preservation requires empirical evidence with declared limitations. Distillation is not guaranteed to preserve every teacher capability.
+
+## 88. Streaming and active model footprint
+
+Use memory mapping, bounded block loading, prefetching, quantized kernels and cache-aware scheduling where compatible with the model. Account for activations, KV cache, decoder workspace, thread buffers, indexes and temporary conversion storage in peak RAM.
+
+For a hypothetical dense model requiring 35 GB of SSD reads per generated token at a sustained 3 GB/s, the idealized read time alone is approximately 11.67 seconds per token. This excludes computation and other overhead. Streaming reduces residency requirements but does not eliminate bandwidth costs.
+
+Prefer smaller active models and demonstrably avoidable computation. Sparse or conditional execution is permitted only when supported by the model or validated replacement architecture. Do not skip dense layers merely because they appear redundant. Measure cold and warm execution, actual bytes read, time to first token, generation throughput and context-dependent memory.
+
+## 89. Proposed deployment allocation
+
+Initial planning allocation, in decimal GB:
+
+| Category | GB |
+|---|---:|
+| CrocCore neural weights and associated model assets | 35 |
+| RustedDuck knowledge | 25 |
+| Executable capabilities | 10 |
+| Retained learning state, adapters and deltas | 10 |
+| Runtime, indexes and metadata | 10 |
+| Unallocated reserve | 10 |
+| Maximum total | 100 |
+
+These are provisional ceilings for planning, not measured requirements or fixed partitions. Reallocate within the global limit using CrocBounds. Avoid double-counting shared assets, but count their physical storage and required metadata. Enforce budget checks on deployment assembly and persistent updates. Consolidate or reject updates that would exceed the limit; never silently discard required knowledge or rollback state.
+
+## 90. Progressive extraction and implementation gates
+
+1. Audit existing FruitStack, RustedDuck, PhysalisMe, QICE, ACG, ACE and relevant PNP/YM components before adding code.
+2. Select a licensed pretrained model and establish a reproducible CPU reference baseline.
+3. Integrate CrocCore, tokenizer, shared state and persistent knowledge through the unified runtime.
+4. Establish CPU-compatible adaptation and checkpoint validation on a bounded workload.
+5. Introduce exact representation optimizations and measure their actual memory and execution benefits.
+6. Extract candidate capabilities through distillation and program synthesis, initially in shadow mode.
+7. Substitute validated capabilities progressively, preserving fallback and regression checks.
+8. Consolidate the deployment under the hard 100 GB limit and evaluate on specified target CPUs.
+
+Each gate requires evidence before progression. No fixed percentage of neural computation is assumed extractable. An optimized model may retain a substantial neural core if replacement is ineffective.
+
+## 91. Architecture v1.0 scope and acceptance criteria
+
+Version 1.0 consolidates the research specification into a pretrained, adaptable, unified CPU-native model architecture. The final deployment must fit within 100 GB, execute without mandatory GPU or cloud dependencies, provide a CPU-only learning path and preserve explicitly evaluated capabilities.
+
+Benchmark against optimized conventional CPU inference and adaptation, with ablations for extraction, compression, streaming, knowledge retrieval and executable capabilities. Report complete deployment size, peak RAM, temporary training storage, latency, throughput, task quality, training time and amortization.
+
+Version 1.0 denotes the architecture document, not a production-ready model release. The teacher model, exact hardware targets, RAM limit, quality thresholds, source reuse inventory and practical CPU training performance remain unresolved. No implementation, measured speedup, successful capability extraction or universal replacement of neural computation is claimed.
