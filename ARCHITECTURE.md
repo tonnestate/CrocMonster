@@ -1,7 +1,7 @@
 # CrocMonster
 ## CPU-Native Bitwise Intelligence
 
-**Architecture and Research Concept — Version 0.6**  
+**Architecture and Research Concept — Version 0.7**  
 **Repository:** github.com/tonnestate/CrocMonster  
 **Author:** Björn Tonn  
 **Date:** December 2026  
@@ -265,7 +265,7 @@ The system consists of seven cooperating architectural layers.
 | CrocSoup | Model consolidation |
 | CrocCompile | Native machine-code generation |
 
-All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions. Sections 28–34 introduce CrocQuantum as a cross-cutting quantum-inspired algebraic execution layer. Sections 35–42 specify CrocCUDA, a CPU-native parallel execution and compatibility layer. Sections 43–49 specify CrocCache and its proposed CrocALU interface. Sections 50–58 specify global algebraic compression, adaptive representations and Adaptive Algebraic Computing.
+All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions. Sections 28–34 introduce CrocQuantum as a cross-cutting quantum-inspired algebraic execution layer. Sections 35–42 specify CrocCUDA, a CPU-native parallel execution and compatibility layer. Sections 43–49 specify CrocCache and its proposed CrocALU interface. Sections 50–58 specify global algebraic compression, adaptive representations and Adaptive Algebraic Computing. Sections 59–63 establish related work, research differentiation and comparative validation.
 
 RustedDuck provides persistent storage and execution planning. PhysalisMe provides reusable algorithm discovery and optimization capabilities.
 
@@ -1055,3 +1055,91 @@ Evaluate global sharing versus independent blocks, adaptive versus fixed encodin
 Report complete storage costs, peak memory, cache misses, memory traffic, latency, throughput, compilation and search costs, correctness, task quality and amortization. Include adverse workloads, incompressible data and unsuccessful optimizations. Verify rollback and dependency consistency.
 
 Version 0.6 is an architectural extension, not evidence of implementation, novelty or measured performance. The existing roadmap and CPU-only validation requirements remain in force.
+
+## 59. Related work — Compressed-domain execution and native compilation
+
+### 59.1 MorphStore
+
+MorphStore investigates adaptive compression of intermediate results in column-oriented query processing, including representation changes and SIMD-aware execution. It is a particularly relevant precedent for QICE, ACG, CrocCache and RustedDuck. Adaptive compressed-domain execution is therefore not itself a novel CrocMonster contribution.
+
+Investigate its operator interfaces, compression selection, conversion overhead and benchmark methodology before designing replacements. Compare database execution separately from model training.
+
+Project: https://morphstore.github.io/
+
+### 59.2 Gorilla
+
+Gorilla demonstrates lossless XOR-based compression of successive floating-point bit patterns in time-series storage. CrocCache instead proposes independently addressable shared-reference blocks and selected direct residual-domain operations. This distinction is a research hypothesis, not a novelty claim; compare existing frame-of-reference and random-access compression methods as well.
+
+Reference: https://www.vldb.org/pvldb/vol8/p1816-teller.pdf
+
+### 59.3 Flounder IR
+
+Low-latency query compilation using a machine-oriented intermediate representation is a relevant precedent for CrocALU and CrocCompile. Investigate compilation overhead, register allocation and direct native lowering, including the tradeoff between optimization effort and execution time.
+
+Reference: https://link.springer.com/article/10.1007/s00778-022-00741-5
+
+Dynamic Blocks and adaptive runtime code optimization are additional literature-search leads. Their exact bibliographic identity and applicability require verification before citation as established results.
+
+## 60. Related work — GPU-independent execution and discrete intelligence
+
+### 60.1 CuPBoP
+
+CuPBoP investigates CUDA translation and execution on non-GPU architectures, providing a direct precedent for CrocCUDA. Audit supported CUDA semantics, CPU backends, runtime dependencies, licensing and reproducibility. CrocMonster proposes integrating this direction with algebraic work elimination and adaptive representations; CUDA-to-CPU translation alone is not novel.
+
+Reference: https://arxiv.org/abs/2206.07896
+
+### 60.2 DreamCoder
+
+DreamCoder learns reusable program abstractions and uses them to solve subsequent tasks. It is a direct precedent for PhysalisMe, ACE and adaptive virtual instruction synthesis. CrocMonster investigates discrete CPU-native search, typed executable capabilities and hardware-cost-aware compilation without mandatory neural training.
+
+Reference: https://arxiv.org/abs/2006.08381
+
+### 60.3 Tsetlin Machines and Logic Gate Networks
+
+Tsetlin Machines demonstrate discrete automata-based learning of propositional patterns. Deep Differentiable Logic Gate Networks demonstrate learned Boolean computation, with differentiable training in the original approach. Both establish important precedents for CrocLearn and CrocLogic, but neither establishes the effectiveness of CrocMonster's proposed integrated discrete training method.
+
+References:
+- https://arxiv.org/abs/1804.01508
+- https://arxiv.org/abs/2210.08277
+
+The scientific foundations in section 3 remain in force.
+
+## 61. Research differentiation
+
+| Prior work | Established research direction | Proposed CrocMonster integration |
+|---|---|---|
+| MorphStore | Adaptive compressed query execution | Shared representations across learning, reasoning and execution |
+| Gorilla | XOR-based numerical compression | Random-access residual blocks and direct encoded operations |
+| Flounder IR | Low-latency native query compilation | Persistent, learned virtual instruction implementations |
+| CuPBoP | CUDA translation to alternative architectures | Algebraic optimization before CPU-native lowering |
+| DreamCoder | Learning reusable program abstractions | Discrete search with measured hardware costs and persistent capabilities |
+| Tsetlin Machines | Discrete logical learning | Integrated compressed-state learning and model consolidation |
+| Logic Gate Networks | Learned Boolean circuits | Native discrete training, structural reduction and reusable execution graphs |
+
+These comparisons identify intended research directions, not exclusive capabilities or demonstrated superiority. Existing systems may overlap beyond the listed features. A systematic literature review is required before claiming novelty.
+
+## 62. Candidate scientific contribution and falsifiable hypotheses
+
+Adaptive Algebraic Computing proposes a unified feedback loop that jointly selects data representations, discovers reusable algorithms and optimizes typed virtual instructions according to task quality and measured CPU resource costs.
+
+The candidate contribution is the integration and evaluation of this feedback loop, rather than invention of XOR compression, SIMD, CUDA translation, program synthesis or Boolean learning individually.
+
+Test the following hypotheses independently:
+
+- Adaptive representation selection reduces total memory traffic or execution time relative to fixed representations on suitable workloads.
+- Shared algebraic structures reduce storage and repeated computation without violating declared semantics.
+- Persistent learned program abstractions reduce subsequent synthesis or execution costs after accounting for initial search.
+- Hardware-aware virtual instruction synthesis improves amortized execution costs relative to conventional optimized CPU implementations.
+- The combined architecture supports reproducible CPU-only learning at competitive task quality and resource cost on explicitly selected benchmarks.
+
+Each hypothesis may fail independently. Report negative results and overheads. No claim of general GPU-equivalent performance, universal compression or general intelligence follows from the architecture.
+
+## 63. Comparative validation and bibliographic audit
+
+Establish a related-work matrix recording exact paper title, authors, publication year, venue, DOI or stable URL, source repository, license, supported hardware, benchmark conditions and relevant limitations.
+
+Reproduce applicable baselines where feasible. Compare MorphStore-style adaptive compression, Gorilla-style XOR encoding, conventional bitpacking, native query compilation, CUDA-to-CPU translation, discrete learning and program synthesis in their respective domains. Use ablation experiments to isolate ACG, QICE, CrocCache, CrocALU, PhysalisMe and ACE contributions.
+
+Published speedups, memory reductions and compatibility percentages must not be transferred to CrocMonster or compared across unrelated workloads. Numerical claims require verification against the original paper, including denominator, hardware and experimental conditions. This extension deliberately does not reproduce unverified numerical benchmark claims.
+
+Version 0.7 adds related-work positioning and testable research hypotheses. Bibliographic details and external implementation capabilities remain subject to primary-source audit. No exhaustive novelty search, implementation or experimental result is claimed by this document.
