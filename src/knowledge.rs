@@ -125,10 +125,16 @@ impl Batch {
 
 /// Upper bound on objects changed by one batch. A relation counts twice.
 const MAX_KEYS: usize = 1 << 20;
+/// Limit for persistent data. It is not a memory limit.
+const PERSISTENT: usize = 100_000_000_000;
+/// Memory for stored contents. RustedDuck pages them in and out.
+const RESIDENT: usize = 64 << 20;
 
 fn limits() -> (DurableVersionLimits, ObjectTxLimits) {
-    let mut store = DurableVersionLimits::default();
+    let mut store = DurableVersionLimits { resident_bytes: RESIDENT, ..Default::default() };
     store.json.max_edits = MAX_KEYS;
+    store.archive.max_file_bytes = PERSISTENT;
+    store.archive.max_decoded_payload_bytes = PERSISTENT;
     let transaction =
         ObjectTxLimits { max_keys: MAX_KEYS, max_key_bytes: 256 << 20, ..Default::default() };
     (store, transaction)
@@ -158,7 +164,9 @@ impl Knowledge {
     /// Writes the whole batch or nothing. Repeating it adds no version.
     pub fn commit(&mut self, batch: Batch, message: &str) -> Result<CommitId, Error> {
         let (_, limits) = limits();
-        let mut tx = self.db.begin_object_transaction(BRANCH, ReadViewLimits::default(), limits)?;
+        // The view refers to stored contents; it does not load them.
+        let view = ReadViewLimits { max_payload_bytes: PERSISTENT, ..Default::default() };
+        let mut tx = self.db.begin_object_transaction(BRANCH, view, limits)?;
         for (key, bytes) in batch.objects {
             tx.put(key, bytes)?;
         }

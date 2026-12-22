@@ -119,7 +119,11 @@ Inputs were at most 1 MiB. The matrices were generated to have low rank in the t
 
 **Owner decision (2026-12-22):** the evaluation is closed. A single QICE or ACG technique is examined again only when a concrete computation shows a possible advantage. Until then, CrocMonster uses the GF(2) functions in RustedDuck.
 
-## 8. Critical blocker: the version store keeps all contents in RAM
+## 8. Critical blocker: the version store keeps its history in RAM
+
+**State on 2026-12-22: partly solved.** Since RustedDuck `8929452d`, checkpointed contents stay in an append-only file and are paged in under one budget. Older stores open and are converted by the next checkpoint. Still open: version structures, the content directory and the digest lookup are held in RAM. Their size grows linearly with the number of contents and by a roughly constant amount for each doubling of the number of versions. Tests stopped processes; loss of power was not tested.
+
+The rest of this section describes the state before that change.
 
 The 100 GB limit is a limit for persistent data. It must never require 100 GB of RAM. The current version store does not meet this.
 

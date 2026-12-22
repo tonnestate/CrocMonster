@@ -90,7 +90,7 @@ An error or cancellation before step 4 leaves no durable change.
 | CIR to CrocIR | Which context objects may refer to executable programs |
 | Hardware profile and bounds | Fields, units and measurement rules |
 | Windows persistence | Durability guarantees and tests |
-| RAM and persistent data | How version contents are paged under one memory budget (REUSE_AUDIT.md, section 8) |
+| RAM and persistent data | How version structures and indexes join the memory budget that already covers contents (REUSE_AUDIT.md, section 8) |
 | Receipts and knowledge | They use two RustedDuck stores; `UnifiedDatabase` could commit both together |
 | 100 GB limit | What counts: models, indexes, caches and temporary files |
 | Cancellation and permissions | Who may stop or start an operation |

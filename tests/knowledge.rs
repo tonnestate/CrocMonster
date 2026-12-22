@@ -264,3 +264,37 @@ fn killed_writer_leaves_only_whole_batches() {
         assert_eq!((view.atlas.len(), view.atlas.stale()), (2 * stored, 0));
     }
 }
+
+/// 160 MiB of text: above the former 128 MiB ceiling of a transaction view
+/// and above the memory given to stored contents.
+#[test]
+fn store_grows_beyond_its_content_memory() {
+    let dir = Dir::new("paged");
+    let part = |n: usize| -> Vec<u8> {
+        let mut x = n as u64 + 1;
+        (0..20 << 17)
+            .flat_map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()
+            })
+            .collect()
+    };
+    let mut k = Knowledge::open(&dir.0).unwrap();
+    for n in 0..5 {
+        let mut batch = Batch::default();
+        batch.document(&format!("d{n}"), &part(n)).unwrap();
+        k.commit(batch, "part").unwrap();
+    }
+    let mut batch = Batch::default();
+    batch.document("small", A.as_bytes()).unwrap();
+    k.commit(batch, "small").unwrap();
+    drop(k);
+    let k = Knowledge::open(&dir.0).unwrap();
+    let (store, at) = (k.store().unwrap(), k.head().unwrap());
+    for n in 0..5 {
+        assert!(reconstruct(store, at, &format!("d{n}")).unwrap() == part(n));
+    }
+    assert_eq!(reconstruct(store, at, "small").unwrap(), A.as_bytes());
+}

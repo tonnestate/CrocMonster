@@ -842,14 +842,14 @@ bounds = "128 MiB of contents per store (RustedDuck view limit)"
 depends_on = ["symbol.typed", "graph.typed-relations", "spatial.index"]
 integration = ["CogC", "CrocCore", "CrocMemory"]
 status = "experimentally-validated"
-evidence = "cargo test --release: 23 passed, 0 failed, 2026-12-22; includes 8 killed writer processes"
+evidence = "cargo test --release: 24 passed, 0 failed, 2026-12-22; includes 8 killed writer processes"
 benchmark = "IMPLEMENTATION_PLAN.md, section 4"
-note = "Critical blocker: all contents are resident; see memory.paged-versions."
+note = "Critical blocker: version structures are resident; see memory.paged-versions."
 
 [[capability]]
 id = "memory.paged-versions"
 owner = "RustedDuck"
-interface = "to be defined"
+interface = "RustedDuck DurableVersionLimits::resident_bytes"
 domain = "version contents larger than RAM"
 input = "content id, memory budget"
 output = "verified bytes"
@@ -858,10 +858,10 @@ precision = "exact bytes"
 hardware = "to be defined"
 depends_on = ["persistence.versioned-store"]
 integration = ["CrocMemory", "CrocAtlas", "CrocSymbol", "CrocGraph"]
-status = "missing"
-evidence = "REUSE_AUDIT.md, section 8"
+status = "experimental"
+evidence = "RustedDuck 8929452d; tests/knowledge.rs store_grows_beyond_its_content_memory; REUSE_AUDIT.md, section 8"
 benchmark = "none recorded"
-note = "Critical architectural blocker and next milestone. Reuse the paged SQL storage of RustedDuck."
+note = "Incomplete: contents are paged, but version structures and lookup indexes still grow in RAM. Killed processes were tested, power loss was not."
 
 [[capability]]
 id = "persistence.receipt-store"

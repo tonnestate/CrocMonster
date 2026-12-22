@@ -22,7 +22,7 @@ This uses the existing `BitVector` and `DurableDatabase`. It tests ownership, ex
 | M3 | Durable storage on Windows in RustedDuck, then the Windows build | M1, a Windows test machine | M1 checks pass on Windows, including interrupted writes |
 | M4 | Hardware profile, bounds and first CrocSelect rule | M2 | Selection works within limits and is compared with a fixed choice |
 | M5 (done) | CrocSymbol, CrocGraph and CrocAtlas over existing RustedDuck functions | M1 | Exact expansion and sourced candidates are tested |
-| M8 (next, critical) | Adaptive storage: page version contents in RustedDuck under a fixed memory budget | M5 | A store several times larger than the budget opens, answers and survives crashes; resident memory stays within the budget |
+| M8 (in progress, critical) | Adaptive storage: page version contents in RustedDuck under a fixed memory budget | M5 | A store several times larger than the budget opens, answers and survives crashes; resident memory stays within the budget |
 | M6 | CrocCompile over existing code generation | M4 | Compiled and interpreted results are equal |
 | M7 | Tokenizer, inference and attention contracts | M4, M5, model decision | One selected model has a reference result to test against |
 
@@ -89,7 +89,7 @@ cargo run --release --example foundation -- /tmp/foundation.db
 | Atlas or graph improves text retrieval by less than 2 points | Confirmed: no gain, and adding the atlas costs up to 10 points |
 | Stored bytes below twice the text | Confirmed: 1.5 and 1.8 times |
 | Every candidate names its exact source range | Confirmed for all 28,850 ranges |
-| Opening loads all contents into RAM | Confirmed; see [REUSE_AUDIT.md](REUSE_AUDIT.md), section 8 |
+| Opening loaded all contents into RAM | Fixed: contents are paged. Version structures and indexes still grow in RAM; see [REUSE_AUDIT.md](REUSE_AUDIT.md), section 8 |
 
 **What follows**
 
@@ -107,6 +107,8 @@ cargo run --release --example knowledge -- --open <that directory>
 ## 5. Next milestone: M8, adaptive storage
 
 100 GB of persistent data must not need 100 GB of RAM. This extends CrocMemory and RustedDuck; it is not a new engine.
+
+**State:** contents are paged and M5 runs on them. M8 is not complete: the version structures, the content directory and the digest lookup are still held in RAM and grow with contents and versions. The acceptance criterion covers the whole process, so it is not met yet.
 
 1. **First:** page version contents on demand, using RustedDuck's paged table storage and one memory budget with eviction. Keep transactions, crash recovery and old stores readable.
 2. **Then, each only if a measurement shows a benefit:** cache admission (TinyLFU), compression of cold contents, deltas between versions, prefetching, filters against needless reads.
