@@ -61,7 +61,7 @@ cargo run --release --example foundation -- /tmp/foundation.db
 
 - **M2 is deferred.** Population count took less than 1 % of every stored execution, from 256 to 16 million bits. A faster kernel would not be noticeable there.
 - **Interpreter copies removed.** It now borrows its inputs, which made it about six times faster at 16 million bits.
-- **The next bottleneck is the SHA-256 input digest.** It takes over 90 % of a stored execution at 16 million bits. For small inputs, the durable write dominates. Changing the digest would change stored identities, so it needs a decision first.
+- **The next bottleneck is the SHA-256 input digest.** It takes over 90 % of a stored execution at 16 million bits. For small inputs, the durable write dominates. Changing the digest would change stored identities, so it needs a decision first. The assembly option of the current SHA-256 library was tested and not adopted: it gained only 10–26 %.
 - **M3 is smaller than assumed.** RustedDuck and CrocMonster both pass `cargo check` for `x86_64-pc-windows-gnu`. What is missing is the durable database: positioned reads and a durable replacement of the manifest file. Nothing has been run on Windows.
 
 ## 4. Benchmark rules
