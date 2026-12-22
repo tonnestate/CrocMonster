@@ -1,7 +1,7 @@
 # CrocMonster
 ## CPU-Native Bitwise Intelligence
 
-**Architecture and Research Concept — Version 0.5**  
+**Architecture and Research Concept — Version 0.6**  
 **Repository:** github.com/tonnestate/CrocMonster  
 **Author:** Björn Tonn  
 **Date:** December 2026  
@@ -265,7 +265,7 @@ The system consists of seven cooperating architectural layers.
 | CrocSoup | Model consolidation |
 | CrocCompile | Native machine-code generation |
 
-All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions. Sections 28–34 introduce CrocQuantum as a cross-cutting quantum-inspired algebraic execution layer. Sections 35–42 specify CrocCUDA, a CPU-native parallel execution and compatibility layer. Sections 43–49 specify CrocCache and its proposed CrocALU interface.
+All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions. Sections 28–34 introduce CrocQuantum as a cross-cutting quantum-inspired algebraic execution layer. Sections 35–42 specify CrocCUDA, a CPU-native parallel execution and compatibility layer. Sections 43–49 specify CrocCache and its proposed CrocALU interface. Sections 50–58 specify global algebraic compression, adaptive representations and Adaptive Algebraic Computing.
 
 RustedDuck provides persistent storage and execution planning. PhysalisMe provides reusable algorithm discovery and optimization capabilities.
 
@@ -969,3 +969,89 @@ Measure complete encoded size, random and sequential access latency, update cost
 Formal verification targets include exact reconstruction, packed indexing, shared-reference identities and semantics-preserving native lowering. Any proposed arithmetic extension requires separate correctness evidence.
 
 Version 0.5 specifies a research design, not an implemented cache or demonstrated performance gain. CrocCache is successful only where total memory and execution costs improve at preserved computational semantics. CPU-only operation remains mandatory.
+
+## 50. ACG — Global algebraic compression
+
+ACG extends block-local CrocCache compression to shared structures across blocks, models and executable programs. Prior internal discussions identify ACG V0.1 (reported commit e6ebe19), global dictionary and structure DAGs, symbol maps, GF(2)/GF(3), tensor and spectral transforms, cost-based path selection and equivalent-state consolidation. These are reuse audit leads, not verified implementation claims.
+
+Represent immutable shared bases, factors and subgraphs once and reference them through typed identifiers. Store local residuals separately. Canonicalization and content hashing may identify duplicate structures; hash matches must be confirmed by equality or an appropriate equivalence check. Semantic equivalence requires explicit domain and observable contracts.
+
+Use versioned, acyclic dependency graphs, bounded reconstruction depth, reference tracking and copy-on-write updates. Preserve checkpoint isolation and reclaim unreachable objects safely. Compare total storage and execution costs including dictionaries, references, metadata, cache misses and reconstruction.
+
+CMIX, Brotli, PPMd8, ZPAQ and BSC are prior compression research leads. Audit their relevance and licenses; stream compression is not automatically suitable for random-access execution.
+
+## 51. Adaptive mathematical data types
+
+Separate a value's logical type and semantics from its physical encoding. The planner selects among raw words, packed integers, XOR residuals, ternary packing, shared dictionaries, low-rank factors, affine families, phase functions and executable graphs where their contracts permit.
+
+Prior QICE discussions report 15 tile representations and GF(3) support (reported commit 35db8d4); audit the actual inventory before implementing replacements.
+
+Five ternary digits fit in one byte because 3^5 = 243. A block of 64 trits requires 13 bytes in this format, versus 16 bytes with two-bit packing or 64 bytes with one byte per trit, excluding metadata. Reject invalid codes and specify padding. Compact ternary storage does not imply faster arithmetic; benchmark decoding and modular operations.
+
+Each encoding declares its logical domain, exactness, supported operations, conversion costs, update costs and resource limits. Select using measured end-to-end costs, not compression ratio alone. Raw representation remains the fallback. Approximate encodings require explicit error contracts and must not silently replace exact values.
+
+## 52. Graph-native register allocation
+
+Use a typed computation DAG as the common substrate for ACG sharing, QICE transformations, CrocALU operations and CrocCompile lowering. Prior RustedDuck graph-kernel discussions are reuse leads.
+
+Identify common subexpressions, independent operations, compatible SIMD groups and legal fusion opportunities. Compute liveness, register pressure and spill costs before allocation. Shared subgraphs may increase live ranges; recomputation can be cheaper than retention. Select using measured target costs.
+
+Preserve memory effects, aliasing, control flow, synchronization and numerical semantics. Cyclic computations require explicit loop or state-transition representation rather than an invalid DAG.
+
+## 53. Eliminate work before memory access
+
+Audit prior RustedDuck work on column-oriented integer storage, zero-copy projections, filter-mask reuse, min-max block filtering, run collapse and structural reduction (reported commits b92327e and 10d9c87).
+
+Store conservative block metadata and dependency summaries to identify irrelevant blocks before loading or decoding. Skip a block only when its contribution is provably unnecessary for the requested operation, or when an explicitly authorized approximation bound permits it. Unknown metadata requires evaluation. Version metadata with the underlying data and invalidate it on changes.
+
+Measure bytes avoided, blocks skipped, false-positive filtering overhead, latency and correctness. Zero-copy paths must preserve ownership, lifetime and alignment requirements.
+
+## 54. Reversible state updates
+
+For a fixed-width state S and delta D, applying XOR twice restores the original bits: (S XOR D) XOR D = S.
+
+Use this identity for candidate mutations, speculative state transitions and checkpoint rollback. Maintain versioned deltas, transaction boundaries, dependency invalidation and undo records for topology changes and other non-XOR effects. External side effects require isolation or separate compensation; bit reversibility alone is not transaction reversibility.
+
+Prior ACE discussions identify ZOMBIE Z15 as a research lead for inference correction. Audit its actual method before attributing any capability or equivalence to it.
+
+## 55. Native superoptimizer
+
+PhysalisMe proposes alternative instruction sequences and graph rewrites. CrocCompile validates and lowers accepted candidates. ACE and RustedDuck retain reusable implementations with typed contracts and target-specific performance evidence.
+
+Audit existing SIMD page and dictionary decoders, branchless SIMD, parallel accumulators, SIMD hash probing, prefetching and bitpacking. LLVM-MCA is a candidate static instruction-cost analysis tool; its estimates complement rather than replace measurements on physical CPUs.
+
+Check exact rewrites against reference semantics and formal equivalence where feasible. Respect integer overflow, floating-point behavior, memory effects and calling conventions. Use bounded search and safe native execution. Record compilation cost and amortization thresholds. Retain the scalar and SSE2 paths.
+
+## 56. Learning compiler and adaptive instruction synthesis
+
+The proposed learning compiler closes the feedback loop:
+
+1. Analyze the typed CrocALU computation and its dependencies.
+2. Apply admissible QICE, ACG, CrocQuantum and PNP-001 transformations.
+3. Search for improved algorithms and instruction sequences using PhysalisMe.
+4. Establish equivalence for exact rewrites using suitable proof or exhaustive methods; use Lean where applicable. Approximate rewrites require separate validation.
+5. Lower through CrocCompile and measure actual CPU costs.
+6. Persist accepted implementations, contracts, provenance, target features and benchmark evidence through ACE and RustedDuck.
+7. Reuse validated implementations on compatible future workloads and invalidate them when assumptions change.
+
+Frequently useful compositions may become typed virtual CrocALU instructions. These are software abstractions, not new physical CPU instructions. Bound the instruction library, optimization budget and compilation overhead. Prevent benchmark overfitting through independent workloads and regression testing.
+
+## 57. Adaptive Algebraic Computing (AAC)
+
+AAC is the working name for the overarching research architecture: computational compression, executable knowledge, adaptive virtual instructions, persistent computation and self-optimizing execution.
+
+CrocMonster is its proposed implementation. ACG and QICE manage shared and adaptive representations; CrocCache manages compressed working sets; CrocQuantum and applicable PNP-001 results provide structured transformations; CrocALU exposes typed operations; CrocCUDA and CrocCompile lower supported computations; PhysalisMe searches for improvements; ACE and RustedDuck preserve validated capabilities and dependencies.
+
+The system must remain functional on conventional CPU hardware without GPU, cloud or quantum hardware dependencies. No additional database is required. The research does not assume that arbitrary computations are compressible, efficiently optimizable or reusable.
+
+The name AAC is provisional. Novelty relative to existing compressed-domain execution, database optimizers, adaptive runtimes, superoptimizers and program synthesis requires literature and implementation comparison.
+
+## 58. Reuse-first audit and evaluation gates
+
+Audit ACG, QICE, ACE, RustedDuck, PhysalisMe and relevant PNP-001 components against exact repository commits, interfaces, licenses, tests and reproducible benchmarks. Historical commit identifiers in this extension are unverified leads. Do not duplicate existing infrastructure.
+
+Evaluate global sharing versus independent blocks, adaptive versus fixed encodings, graph-native allocation versus baseline allocation, metadata-based skipping versus full loading, reversible updates versus full snapshots, and learned compiler optimizations versus optimized conventional CPU implementations.
+
+Report complete storage costs, peak memory, cache misses, memory traffic, latency, throughput, compilation and search costs, correctness, task quality and amortization. Include adverse workloads, incompressible data and unsuccessful optimizations. Verify rollback and dependency consistency.
+
+Version 0.6 is an architectural extension, not evidence of implementation, novelty or measured performance. The existing roadmap and CPU-only validation requirements remain in force.
