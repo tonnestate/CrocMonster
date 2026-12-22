@@ -1,0 +1,64 @@
+# CrocMonster Implementation Plan (CROC-001)
+
+Status: **proposed**, 2026-12-22. Nothing in this plan is implemented. It follows [REUSE_AUDIT.md](REUSE_AUDIT.md) and [INTERFACES.md](INTERFACES.md).
+
+## 1. Smallest end-to-end foundation
+
+A Rust program validates a small typed CrocIR program over bit vectors, runs it, stores the result with a receipt in RustedDuck, reopens the database and checks the digest.
+
+```text
+CrocIR program → validation → CrocALU → RustedDuck commit → reopen → digest check
+```
+
+This uses the existing `BitVector` and `DurableDatabase`. It tests ownership, execution and persistence without a model, tokenizer or GPU.
+
+## 2. Order of work
+
+| Step | Work | Depends on | Done when |
+|---|---|---|---|
+| M0 | Fix the RustedDuck revision and dependency route; settle licence terms | owner decision | A clean checkout builds against one named commit |
+| M1 | Portable end-to-end foundation | M0 | All M1 checks below pass on Linux |
+| M2 | SSE2 backend behind the same operation | M1 | Results equal portable Rust; benchmark recorded |
+| M3 | Windows build and persistence | M1 | M1 checks pass on Windows, including interrupted writes |
+| M4 | Hardware profile, bounds and first CrocSelect rule | M2 | Selection works within limits and is compared with a fixed choice |
+| M5 | CrocSymbol, CrocGraph and CrocAtlas over existing RustedDuck functions | M1 | Exact expansion and sourced candidates are tested |
+| M6 | CrocCompile over existing code generation | M4 | Compiled and interpreted results are equal |
+| M7 | Tokenizer, inference and attention contracts | M4, M5, model decision | One selected model has a reference result to test against |
+
+The QICE and ACG audit must finish before any compression work. PhysalisMe stays offline and is not needed for M1–M6.
+
+## 3. First milestone: M1
+
+**Work order**
+
+| Field | Content |
+|---|---|
+| Capabilities | `ir.croc`, `algebra.gf2.and-popcount`, `algebra.gf2.bitvector`, `persistence.durable-sql` |
+| Operations | XOR, AND, population count; Hamming distance is XOR followed by population count |
+| Extend in RustedDuck | AND and population count on `BitVector` |
+| Create in CrocMonster | One Rust crate with CrocIR types, validation, an interpreter and one example |
+| Not included | Native kernels, selection, threads, model code |
+
+**Checks**
+
+1. Operations match a simple bit-by-bit test implementation for widths 0, 1, 63, 64, 65 and larger random widths.
+2. Different widths and invalid operand types return errors.
+3. The same program always has the same content hash.
+4. Result and receipt are committed together and match after reopening.
+5. A failed run leaves no result or receipt.
+
+**Resource contract:** single process, no network, no Python. Memory grows linearly with input and program size, and the caller sets both limits.
+
+## 4. Benchmark rules
+
+- Benchmark only after the correctness checks pass.
+- Record the commit, CPU, compiler, build flags, input sizes, number of runs, median and spread.
+- Compare M2 with portable Rust on the same machine. Report execution and persistence time separately.
+- Keep a native backend only for input sizes where it is measurably faster.
+- Get owner approval before publishing RustedDuck measurements.
+
+No speed target is stated because no CrocMonster measurement exists.
+
+## 5. Constraints kept
+
+CPU first, x86-64 with SSE2 as the baseline, optional newer instructions, Linux and Windows, at most 100 GB persistent data, and RustedDuck as the only persistence engine. GPU, cloud, Python and MCP remain optional or offline.

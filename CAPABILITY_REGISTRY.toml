@@ -1,0 +1,764 @@
+# CrocMonster Global Capability Registry (DEVELOPMENT.md, section 2)
+# status: implemented | formally-verified | experimentally-validated | partially-implemented | research-only | unaudited | missing
+# experimentally-validated means tests passed. It says nothing about speed.
+# "missing" entries reserve an ID and an owner. They are not implementations.
+
+schema_version = 1
+audit_date = "2026-12-22"
+architecture_revision = "e3373d2d10cdab778e91eb596d866dd746c78b6a"
+audit_complete = false
+audit_gaps = ["QICE and ACG contents", "ACE implementation", "PNP-001 parts of QICE/ACG (skipped at owner direction)", "Windows and SSE2-only builds", "graph community and component algorithms"]
+
+[[capability]]
+id = "algebra.gf2.bitvector"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/gf2/dynamic.rs"]
+interface = "gf2::dynamic::BitVector"
+domain = "GF(2)^n, packed u64 words"
+input = "width, words or indices"
+output = "BitVector; Boolean dot product"
+exactness = "exact"
+precision = "1 bit per coordinate"
+hardware = "none (portable Rust)"
+bounds = "width chosen by caller"
+integration = ["CrocALU", "CrocIR", "CrocSymbol"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter gf2: 476 passed, 0 failed, 2026-12-22, 1 ignored"
+benchmark = "none recorded"
+note = "xor_assign and dot are public. No public AND, popcount or Hamming method."
+
+[[capability]]
+id = "algebra.gf2.rank"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/gf2.rs", "src/gf2/dynamic.rs"]
+interface = "BinaryBasis (width <= 128), DynamicBasis (any width)"
+domain = "linear algebra over GF(2)"
+input = "rows"
+output = "rank, basis, membership, kernel, image, intersection"
+exactness = "exact"
+precision = "1 bit per coordinate"
+hardware = "none (portable Rust)"
+depends_on = ["algebra.gf2.bitvector"]
+integration = ["CrocALU", "CrocAtlas"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter gf2: 476 passed, 0 failed, 2026-12-22, 1 ignored"
+benchmark = "none recorded"
+note = "Two width regimes of one owner, not two capabilities."
+
+[[capability]]
+id = "algebra.gf2.affine-count"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/gf2/mobius.rs"]
+interface = "gf2 AffineSpace"
+domain = "affine subspaces of GF(2)^n"
+input = "equations (u128, bool)"
+output = "membership, intersection, counts"
+exactness = "exact"
+precision = "exact"
+hardware = "none (portable Rust)"
+bounds = "width <= 128"
+depends_on = ["algebra.gf2.rank"]
+integration = ["CrocALU"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter gf2: 476 passed, 0 failed, 2026-12-22, 1 ignored"
+benchmark = "none recorded"
+
+[[capability]]
+id = "algebra.gf2.quadratic-phase"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/gf2/phase.rs"]
+interface = "QuadraticPhase, gauss_sum"
+domain = "quadratic forms over GF(2)"
+input = "phase, affine space"
+output = "exact Gauss sum"
+exactness = "exact"
+precision = "exact"
+hardware = "none (portable Rust)"
+bounds = "u128 forms"
+depends_on = ["algebra.gf2.affine-count"]
+integration = ["CrocALU"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter gf2: 476 passed, 0 failed, 2026-12-22, 1 ignored"
+benchmark = "none recorded"
+
+[[capability]]
+id = "algebra.gf2.count-ir"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/gf2/ir.rs"]
+interface = "gf2 ir Program, NodeId, LocalFactor"
+domain = "weighted counting over GF(2) forms"
+input = "forms and weights"
+output = "hash-consed count program"
+exactness = "exact"
+precision = "exact"
+hardware = "none (portable Rust)"
+bounds = "normalisation work budget"
+depends_on = ["algebra.gf2.rank"]
+integration = ["CrocIR"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter gf2: 476 passed, 0 failed, 2026-12-22, 1 ignored"
+benchmark = "none recorded"
+note = "Domain-specific IR. Pattern for CrocIR hash-consing, not CrocIR itself."
+
+[[capability]]
+id = "algebra.gf3.trit-vector"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/gf3.rs"]
+interface = "TritVector::{from_planes, from_trits, add, sub, neg}"
+domain = "GF(3)^n, two bit planes"
+input = "two disjoint u128 planes"
+output = "TritVector"
+exactness = "exact"
+precision = "ternary, 2 bits per coordinate"
+hardware = "none (portable Rust)"
+bounds = "at most 128 trits"
+integration = ["CrocALU"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter gf3: 122 passed, 0 failed, 2026-12-22"
+benchmark = "none recorded"
+
+[[capability]]
+id = "algebra.rational.basis"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/basis.rs"]
+interface = "private module; only cache statistics exported"
+domain = "rank factorisation over Q"
+input = "integer matrix"
+output = "exact basis factorisation"
+exactness = "exact"
+precision = "exact"
+hardware = "none (portable Rust)"
+integration = ["CrocCompile"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter basis: 38 passed, 0 failed, 2026-12-22 (substring filter)"
+benchmark = "none recorded"
+note = "Needs a narrow public export before use."
+
+[[capability]]
+id = "algebra.krylov-closure"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/observable.rs"]
+interface = "private module"
+domain = "linear observables over Q"
+input = "transition, observable"
+output = "certified closure"
+exactness = "exact"
+precision = "exact"
+hardware = "none (portable Rust)"
+depends_on = ["algebra.rational.basis"]
+integration = ["CrocCompile"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter observable: 10 passed, 0 failed, 2026-12-22"
+benchmark = "none recorded"
+note = "Needs a narrow public export before use."
+
+[[capability]]
+id = "algebra.repeated-transition"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/composition.rs"]
+interface = "RepeatedTransition::{from_factor, count, closed_count}"
+domain = "counting semiring transitions"
+input = "Factor<u128>, steps"
+output = "u128 count"
+exactness = "exact"
+precision = "u128, checked"
+hardware = "none (portable Rust)"
+integration = ["CrocCompile"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter composition: 26 passed, 0 failed, 2026-12-22"
+benchmark = "none recorded"
+
+[[capability]]
+id = "tensor.train-exact"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/tensor.rs"]
+interface = "TensorTrain::try_compress"
+domain = "integer tensors"
+input = "shape, i128 coefficients"
+output = "tensor train or none"
+exactness = "exact"
+precision = "i128, checked"
+hardware = "none (portable Rust)"
+depends_on = ["algebra.rational.basis"]
+integration = ["CrocCore", "CrocCompile"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter tensor: 138 passed, 0 failed, 2026-12-22"
+benchmark = "none recorded"
+note = "Integer tensors only. No floating-point matrix product exists."
+
+[[capability]]
+id = "symbol.column-encoding"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/predicate.rs"]
+interface = "ColumnStorage {Flat, Constant, Affine, Quadratic, Newton, Dictionary, Offset, Binary}"
+domain = "integer columns"
+input = "i64 column"
+output = "encoded column, truth mask"
+exactness = "exact"
+precision = "i64; u16 dictionary codes"
+hardware = "none (portable Rust)"
+integration = ["CrocSymbol", "CrocMemory"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter predicate: 15 passed, 0 failed, 2026-12-22"
+benchmark = "none recorded"
+
+[[capability]]
+id = "select.representation"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/representation.rs", "src/planner.rs"]
+interface = "private modules"
+domain = "choice of data representation"
+input = "column or plan properties"
+output = "chosen representation"
+exactness = "exact result; heuristic choice"
+precision = "exact result; heuristic choice"
+hardware = "none (portable Rust)"
+depends_on = ["symbol.column-encoding"]
+integration = ["CrocSelect"]
+status = "implemented"
+evidence = "source read; decision quality not measured"
+benchmark = "none recorded"
+note = "Uses cost proxies, not measured cost."
+
+[[capability]]
+id = "graph.weighted-csr"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/graph.rs", "src/graph/dynamic.rs"]
+interface = "WeightedGraph::new, DynamicGraph::new"
+domain = "directed weighted graphs"
+input = "i64 nodes, weighted edges"
+output = "graph with incremental edits"
+exactness = "exact structure"
+precision = "f64 weights"
+hardware = "none (portable Rust)"
+bounds = "explicit size and work limits"
+integration = ["CrocGraph", "CrocAtlas"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter graph: 52 passed, 0 failed, 2026-12-22"
+benchmark = "none recorded"
+
+[[capability]]
+id = "graph.personalised-pagerank"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/graph.rs", "src/graph/resolvent.rs"]
+interface = "PprOptions, PprResult::ranked"
+domain = "graph ranking"
+input = "graph, weighted seeds"
+output = "ranked nodes"
+exactness = "approximate (iterative f64)"
+precision = "f64"
+hardware = "none (portable Rust)"
+depends_on = ["graph.weighted-csr"]
+integration = ["CrocGraph", "CrocAtlas"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter graph: 52 passed, 0 failed, 2026-12-22"
+benchmark = "none recorded"
+
+[[capability]]
+id = "retrieval.hybrid"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/hybrid.rs", "src/hybrid/hnsw.rs"]
+interface = "fuse_rankings, HybridOptions, Fusion {Rrf, Dbsf}"
+domain = "ranked retrieval"
+input = "lexical and semantic rankings"
+output = "HybridHit list"
+exactness = "fusion exact; HNSW approximate"
+precision = "f64 scores"
+hardware = "none (portable Rust)"
+integration = ["CrocAtlas"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter hybrid: 20 passed, 0 failed, 2026-12-22"
+benchmark = "none recorded"
+
+[[capability]]
+id = "retrieval.sparse-vector"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/sparse_vector.rs"]
+interface = "SparseVector::{new, dot}"
+domain = "sparse real vectors"
+input = "(u32, f64) entries"
+output = "dot product, ranked hits"
+exactness = "f64 rounding"
+precision = "f64"
+hardware = "none (portable Rust)"
+bounds = "SparseLimits"
+integration = ["CrocAtlas"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter sparse_vector: 8 passed, 0 failed, 2026-12-22"
+benchmark = "none recorded"
+
+[[capability]]
+id = "spatial.planar-geometry"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/geometry.rs"]
+interface = "Point, Bounds, Geometry"
+domain = "2D geometry, three CRS"
+input = "coordinates"
+output = "geometry results"
+exactness = "f64 rounding"
+precision = "f64"
+hardware = "none (portable Rust)"
+integration = ["CrocAtlas"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter geometry: 27 passed, 0 failed, 2026-12-22"
+benchmark = "none recorded"
+note = "No spatial index was confirmed; see spatial.index."
+
+[[capability]]
+id = "context.plan"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/version/context/planner.rs"]
+interface = "plan_context, ContextCandidate, ContextPlanLimits, ContextPlan"
+domain = "context packing under byte limits"
+input = "commit, required and optional objects, limits"
+output = "selected objects, omissions, statistics"
+exactness = "exact bytes; selection policy"
+precision = "exact bytes; selection policy"
+hardware = "none (portable Rust)"
+depends_on = ["persistence.versioned-store"]
+integration = ["CogC", "CrocAtlas", "CrocSymbol"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter version::context: 12 passed, 0 failed, 2026-12-22"
+benchmark = "none recorded"
+note = "Canonical native owner. Carries criticality classes C0-C5."
+
+[[capability]]
+id = "persistence.versioned-store"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/version.rs", "src/version/merkle.rs"]
+interface = "VersionStore::{commit, get_commit, snapshot_digest}"
+domain = "content-addressed versions"
+input = "branch, expected commit, changes"
+output = "CommitId, digest"
+exactness = "exact"
+precision = "exact"
+hardware = "none (portable Rust)"
+integration = ["CrocMemory", "CrocAtlas", "CrocCompile"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter version::merkle: 6 passed, 0 failed, 2026-12-22"
+benchmark = "none recorded"
+
+[[capability]]
+id = "persistence.durable-sql"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/database/journal.rs"]
+interface = "DurableDatabase::{open, execute, checkpoint}"
+domain = "relational storage"
+input = "path, limits, SQL"
+output = "ResultSet"
+exactness = "exact"
+precision = "exact"
+hardware = "Unix for the audited durability path"
+bounds = "Limits; single owner process"
+integration = ["all components needing state"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter database::journal: 100 passed, 0 failed, 2026-12-22; database::storage 24 passed"
+benchmark = "internal records exist, not rerun; publication needs owner approval"
+note = "Windows durability is unverified."
+
+[[capability]]
+id = "execution.native-kernels"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["native/x86_64/rd_kernels.S", "src/native.rs", "build.rs"]
+interface = "private module"
+domain = "column primitives"
+input = "integer slices"
+output = "masks, sums, moments"
+exactness = "exact against portable oracle"
+precision = "exact against portable oracle"
+hardware = "x86-64 AVX2+BMI2; portable Rust fallback; assembly built on Linux only"
+integration = ["CrocHAL", "CrocCompile"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter native: 10 passed, 0 failed, 2026-12-22"
+benchmark = "none recorded"
+note = "Absent from RustedDuck main at ae0eddf3. No SSE2 variant."
+
+[[capability]]
+id = "execution.predicate-jit"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/native_jit.rs", "src/expression/native_jit.rs", "src/join/native_jit.rs"]
+interface = "private modules, feature native-jit"
+domain = "integer expressions and joins"
+input = "typed expression"
+output = "executable page"
+exactness = "exact"
+precision = "exact"
+hardware = "Linux x86-64; portable fallback"
+bounds = "4096 bytes per code page"
+integration = ["CrocCompile"]
+status = "implemented"
+evidence = "source read; feature is on by default but had no separate test run"
+benchmark = "none recorded"
+note = "Memory is written, then switched to read and execute (W^X)."
+
+[[capability]]
+id = "ir.integer-expression"
+owner = "RustedDuck"
+repository = "RustedDuck"
+revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+license = "proprietary; owner approval needed"
+paths = ["src/expression.rs"]
+interface = "ExpressionProgram"
+domain = "i64 add, sub, mul"
+input = "expression nodes"
+output = "evaluated column"
+exactness = "exact"
+precision = "i64, checked"
+hardware = "none (portable Rust)"
+integration = ["CrocIR"]
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter expression: 10 passed, 0 failed, 2026-12-22"
+benchmark = "none recorded"
+
+[[capability]]
+id = "context.reference-compiler"
+owner = "CogC"
+repository = "CogC"
+revision = "0934376dfd089f68f909108fe821bb462dbf1ca1"
+license = "Apache-2.0"
+paths = ["src/cogc/core.py", "skill/cogc/schemas"]
+interface = "cogc CLI and JSON schemas"
+domain = "context compression with provenance"
+input = "compile request"
+output = "cognitive package, receipt"
+exactness = "policy-based"
+precision = "policy-based"
+hardware = "Python"
+integration = ["CogC"]
+status = "implemented"
+evidence = "source and schemas listed; its tests were not run in this audit"
+benchmark = "none recorded"
+note = "Reference and schema source. Python must stay optional; native owner is context.plan."
+
+[[capability]]
+id = "analysis.statistics"
+owner = "PhysalisMe"
+repository = "PhysalisMe"
+revision = "448a3b186c399849e8cdd080e7ae6c5cde754ea1"
+license = "private; none detected"
+paths = ["src/physalisme"]
+interface = "MCP tools"
+domain = "tabular analysis"
+input = "dataset"
+output = "correlations, attributions, claim gate"
+exactness = "statistical"
+precision = "statistical"
+hardware = "Python"
+integration = ["PhysalisMe"]
+status = "implemented"
+evidence = "source inspected; tests not run"
+benchmark = "none recorded"
+note = "Offline only."
+
+[[capability]]
+id = "search.program-evolution"
+owner = "PhysalisMe"
+repository = "PhysalisMe"
+revision = "7cb1bccc5658edb068fcf31f4f237aefa1ca1c5e"
+license = "private; none detected"
+paths = ["src/physalisme/algodisc.py", "src/physalisme/algoevolve.py"]
+interface = "Python, unmerged branch cc/algo-evolution"
+domain = "program search"
+input = "candidates, instances"
+output = "archive of evaluated programs"
+exactness = "sampled agreement"
+precision = "sampled agreement"
+hardware = "Python"
+integration = ["PhysalisMe", "CrocEvolve"]
+status = "partially-implemented"
+evidence = "source inspected; branch unmerged; tests not run"
+benchmark = "none recorded"
+note = "Operations are specific to SAT. Offline only."
+
+[[capability]]
+id = "theory.selection-reconstruction"
+owner = "PNP-001"
+repository = "PNP-001-research"
+revision = "sha256 per file in evidence"
+license = "private; none detected"
+paths = ["lean/PNP_TONN_T362_SelectionVectorReconstruction.lean"]
+interface = "PNP_TONN_sel_sound, PNP_TONN_sel_complete, PNP_TONN_mem_iff"
+domain = "affine systems over ZMod 2"
+input = "selection vector"
+output = "soundness and completeness"
+exactness = "proof"
+precision = "proof"
+hardware = "none (portable Rust)"
+integration = ["CrocIR"]
+status = "research-only"
+evidence = "Lean text has no sorry and no axiom declaration; sha256 prefix 41ac873b5477d3f7; not rebuilt, no build log checked"
+benchmark = "none recorded"
+note = "Statement source, not runtime code."
+
+[[capability]]
+id = "theory.quantum-morpher"
+owner = "PNP-001"
+repository = "PNP-001-research"
+revision = "sha256 per file in evidence"
+license = "private; none detected"
+paths = ["lean/PNP_TONN_QuantumMorpher.lean"]
+interface = "QuantumMorpher theorems"
+domain = "quadratic phases, Gram entries"
+exactness = "proof"
+precision = "proof"
+hardware = "none (portable Rust)"
+integration = ["CrocALU"]
+status = "formally-verified"
+evidence = "VERIFICATION.txt: Lean 4.35.0, exit 0, standard axioms only, for source sha256 1dc479d4...; the PNP copy (a7bc7d6ef96da11c) is another file and was not rebuilt"
+benchmark = "none recorded"
+note = "Verified status applies to the hashed source only."
+
+[[capability]]
+id = "theory.weighted-step"
+owner = "YM-001"
+repository = "YM-001-research"
+revision = "577f0bc70287100bd497bdf9499bd467ef6b0a71"
+license = "none detected"
+paths = ["formal/YM001/YM_TONN_WeightedGrover.lean"]
+interface = "YM_TONN_step_exact, chain, YM_TONN_r3_conditional"
+domain = "weighted transfer steps"
+exactness = "proof"
+precision = "proof"
+hardware = "none (portable Rust)"
+integration = ["CrocResearch"]
+status = "formally-verified"
+evidence = "REGISTER.md:247 lists BEWIESEN, conditional on Grover squaring; not rebuilt"
+benchmark = "none recorded"
+note = "Conditional result. Not a runtime capability."
+
+[[capability]]
+id = "compression.qice"
+owner = "QICE"
+repository = "FruitStack-Eval"
+revision = "35db8d45fb"
+license = "none detected"
+paths = ["projects/HutterPrize/QICE.md", "projects/HutterPrize/GF3_QICE.md", "projects/HutterPrize/chain-lab/src/qice.rs"]
+interface = "not audited"
+domain = "compression"
+input = "not audited"
+output = "not audited"
+exactness = "not audited"
+precision = "not audited"
+hardware = "none (portable Rust)"
+integration = ["CrocSymbol", "CrocMemory"]
+status = "unaudited"
+evidence = "files and commits located on main; contents and tests not audited"
+benchmark = "none recorded"
+note = "Must consume algebra.gf2.* and algebra.gf3.*, never own copies."
+
+[[capability]]
+id = "algebra.gf2.and-popcount"
+owner = "CrocALU"
+interface = "to be defined"
+domain = "GF(2)^n"
+input = "two BitVectors"
+output = "BitVector or u64 count"
+exactness = "to be defined"
+precision = "to be defined"
+hardware = "none (portable Rust)"
+depends_on = ["algebra.gf2.bitvector"]
+integration = ["CrocIR"]
+status = "missing"
+evidence = "no compatible implementation confirmed in the audited scope"
+benchmark = "none recorded"
+note = "Extend the RustedDuck owner. First gap to close."
+
+[[capability]]
+id = "execution.sse2-kernels"
+owner = "CrocHAL"
+interface = "to be defined"
+domain = "word operations"
+input = "u64 slices"
+output = "u64 slices or counts"
+exactness = "to be defined"
+precision = "to be defined"
+hardware = "none (portable Rust)"
+depends_on = ["algebra.gf2.and-popcount"]
+integration = ["CrocCompile"]
+status = "missing"
+evidence = "no compatible implementation confirmed in the audited scope"
+benchmark = "none recorded"
+note = "Portable Rust stays the oracle."
+
+[[capability]]
+id = "ir.croc"
+owner = "CrocIR"
+interface = "to be defined"
+domain = "typed programs"
+input = "typed operations"
+output = "validated program"
+exactness = "to be defined"
+precision = "to be defined"
+hardware = "none (portable Rust)"
+depends_on = ["algebra.gf2.bitvector"]
+integration = ["CrocCompile", "CrocSelect"]
+status = "missing"
+evidence = "no compatible implementation confirmed in the audited scope"
+benchmark = "none recorded"
+note = "Minimal op set first."
+
+[[capability]]
+id = "hardware.profile"
+owner = "CrocHAL"
+interface = "to be defined"
+domain = "CPU description"
+input = "CPUID"
+output = "ISA, cores, memory"
+exactness = "to be defined"
+precision = "to be defined"
+hardware = "none (portable Rust)"
+integration = ["CrocSelect", "CrocScheduler"]
+status = "missing"
+evidence = "no compatible implementation confirmed in the audited scope"
+benchmark = "none recorded"
+note = "No contract exists."
+
+[[capability]]
+id = "resource.bounds"
+owner = "CrocBounds"
+interface = "to be defined"
+domain = "resource limits"
+input = "program, profile"
+output = "time, memory and disk limits"
+exactness = "to be defined"
+precision = "to be defined"
+hardware = "none (portable Rust)"
+depends_on = ["ir.croc", "hardware.profile"]
+integration = ["CrocSelect", "CrocScheduler"]
+status = "missing"
+evidence = "no compatible implementation confirmed in the audited scope"
+benchmark = "none recorded"
+note = "RustedDuck has local limits only."
+
+[[capability]]
+id = "text.tokenizer"
+owner = "CrocCore"
+interface = "to be defined"
+domain = "token codes"
+input = "bytes"
+output = "token ids"
+exactness = "to be defined"
+precision = "to be defined"
+hardware = "none (portable Rust)"
+integration = ["CogC", "CrocAtlas"]
+status = "missing"
+evidence = "no compatible implementation confirmed in the audited scope"
+benchmark = "none recorded"
+note = "CogC and CrocCore both need it; one owner."
+
+[[capability]]
+id = "neural.inference"
+owner = "CrocCore"
+interface = "to be defined"
+domain = "model evaluation"
+input = "tokens, weights"
+output = "logits"
+exactness = "to be defined"
+precision = "to be defined"
+hardware = "none (portable Rust)"
+depends_on = ["text.tokenizer", "resource.bounds"]
+integration = ["CrocAttention"]
+status = "missing"
+evidence = "no compatible implementation confirmed in the audited scope"
+benchmark = "none recorded"
+note = "No inference code found; no model selected."
+
+[[capability]]
+id = "attention.state"
+owner = "CrocAttention"
+interface = "to be defined"
+domain = "attention patterns and state"
+input = "queries, state handle"
+output = "candidates, new state"
+exactness = "to be defined"
+precision = "to be defined"
+hardware = "none (portable Rust)"
+depends_on = ["neural.inference"]
+integration = ["CrocMemory"]
+status = "missing"
+evidence = "no compatible implementation confirmed in the audited scope"
+benchmark = "none recorded"
+note = "No implementation found."
+
+[[capability]]
+id = "spatial.index"
+owner = "CrocAtlas"
+interface = "to be defined"
+domain = "spatial lookup"
+input = "cells or bounds"
+output = "candidate ids"
+exactness = "to be defined"
+precision = "to be defined"
+hardware = "none (portable Rust)"
+depends_on = ["spatial.planar-geometry"]
+integration = ["CrocSelect"]
+status = "missing"
+evidence = "no compatible implementation confirmed in the audited scope"
+benchmark = "none recorded"
+note = "None confirmed. Some text matches were not examined."
