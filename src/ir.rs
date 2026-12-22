@@ -5,6 +5,7 @@
 
 use rustedduck::gf2::dynamic::BitVector;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub type Hash = [u8; 32];
@@ -234,31 +235,40 @@ impl Program {
     // free values after their last use if larger programs need it.
     pub fn run(&self, inputs: &[BitVector]) -> Result<Value, Error> {
         self.check_inputs(inputs)?;
+        // Inputs are borrowed; only operations allocate.
         let mut next = inputs.iter();
-        let mut values: Vec<Value> = Vec::with_capacity(self.ops.len());
+        let mut values: Vec<Slot> = Vec::with_capacity(self.ops.len());
         for op in &self.ops {
             let bits = |n: Node| match &values[n.0 as usize] {
-                Value::Bits(v) => v,
-                Value::Count(_) => unreachable!("builder checked operand types"),
+                Slot::Bits(v) => v.as_ref(),
+                Slot::Count(_) => unreachable!("builder checked operand types"),
             };
             let value = match *op {
-                Op::Input(_) => Value::Bits(next.next().expect("inputs checked").clone()),
+                Op::Input(_) => Slot::Bits(Cow::Borrowed(next.next().expect("inputs checked"))),
                 Op::Xor(a, b) => {
                     let mut v = bits(a).clone();
                     v.xor_assign(bits(b)).expect("builder checked widths");
-                    Value::Bits(v)
+                    Slot::Bits(Cow::Owned(v))
                 }
                 Op::And(a, b) => {
                     let mut v = bits(a).clone();
                     v.and_assign(bits(b)).expect("builder checked widths");
-                    Value::Bits(v)
+                    Slot::Bits(Cow::Owned(v))
                 }
-                Op::Popcount(a) => Value::Count(bits(a).count_ones()),
+                Op::Popcount(a) => Slot::Count(bits(a).count_ones()),
             };
             values.push(value);
         }
-        Ok(values.swap_remove(self.output.0 as usize))
+        Ok(match values.swap_remove(self.output.0 as usize) {
+            Slot::Bits(v) => Value::Bits(v.into_owned()),
+            Slot::Count(n) => Value::Count(n),
+        })
     }
+}
+
+enum Slot<'a> {
+    Bits(Cow<'a, BitVector>),
+    Count(u64),
 }
 
 /// Digest of an ordered input list.
@@ -268,8 +278,13 @@ pub fn input_digest(inputs: &[BitVector]) -> Hash {
     for v in inputs {
         // The width precedes the words, so the list encoding is unambiguous.
         h.update((v.width() as u64).to_le_bytes());
-        for w in v.words() {
-            h.update(w.to_le_bytes());
+        // Hash in blocks: one update call per word costs more than the hash setup.
+        for chunk in v.words().chunks(512) {
+            let mut block = [0u8; 4096];
+            for (out, w) in block.chunks_exact_mut(8).zip(chunk) {
+                out.copy_from_slice(&w.to_le_bytes());
+            }
+            h.update(&block[..chunk.len() * 8]);
         }
     }
     h.finalize().into()
@@ -372,6 +387,33 @@ mod tests {
                 assert_ne!(all[i], all[j]);
             }
         }
+    }
+
+    /// Stored receipts depend on these encodings. The expected digests were
+    /// computed independently with Python's hashlib.
+    #[test]
+    fn digests_keep_their_format() {
+        let hex = |h: Hash| h.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let mut p = Builder::new(LIMITS);
+        let (a, b) = (p.input(65).unwrap(), p.input(65).unwrap());
+        let d = p.xor(a, b).unwrap();
+        let n = p.popcount(d).unwrap();
+        assert_eq!(
+            hex(p.finish(n).unwrap().hash()),
+            "e5f28f68acd9cdef80fa47b4c037b9ad3344816e36b0b17485351736aa28f0d0"
+        );
+        let v = |on: &[usize]| BitVector::from_indices(65, on).unwrap();
+        assert_eq!(
+            hex(input_digest(&[v(&[0, 1, 64]), v(&[1, 2])])),
+            "b8827ea8f677ef94007ee51c65437c877e0a0b5a36bfd90f05b03b7144cf665e"
+        );
+        // Block boundary: 513 words are hashed exactly like single words.
+        let long = BitVector::from_words(513 * 64, (0..513).collect()).unwrap();
+        let mut h = Sha256::new();
+        h.update(b"crocin-v1\0");
+        h.update((513u64 * 64).to_le_bytes());
+        (0..513u64).for_each(|w| h.update(w.to_le_bytes()));
+        assert_eq!(input_digest(&[long]), Hash::from(h.finalize()));
     }
 
     #[test]
