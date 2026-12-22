@@ -79,8 +79,10 @@ Some titles cited in the architecture differ from the PNP-001 files, for example
 3. **Licences not detected:** PhysalisMe, PNP-001, YM-001, FruitStack-Eval and ZOMBIE. Settle this before any code is published for others.
 4. **Windows and SSE2:** the durable database refuses to open on non-Unix systems. An SSE2-only build was not tested.
 5. **QICE and ACG:** audited in FruitStack-Eval. Parts in PNP-001 were skipped at the owner's direction.
-6. **Not confirmed:** spatial indexes, strongly connected components, community detection and CPU affinity. Some text matches remain unexamined, so absence is not proved.
-7. **Models:** no model has been selected.
+6. **Critical: contents stay in RAM.** See section 8.
+7. **Spatial index:** no Morton, geohash, quadtree or R-tree code was found in RustedDuck or the research projects. `spatial.index` is therefore new. The Rust crates `morton-encoding`, `rstar` and `kiddo` were considered: the first fixes the number of axes at compile time, the other two build separate in-memory trees and give no stored cell address.
+8. **Not confirmed:** strongly connected components, community detection and CPU affinity. Some text matches remain unexamined, so absence is not proved.
+9. **Models:** BitNet b1.58 2B4T is the first reference (ARCHITECTURE.md, CROCEXTRACT.md). Qwen3-8B and Qwen3-30B-A3B are candidates. None is integrated.
 
 ## 6. Reuse decisions
 
@@ -88,7 +90,8 @@ Some titles cited in the architecture differ from the PNP-001 files, for example
 |---|---|
 | Adopt | GF(2), GF(3), tensor trains, graphs, retrieval, context planning, persistence |
 | Extend the owner | AND and popcount, SSE2 kernels, narrow exports for private modules |
-| Reference only | CogC Python, PhysalisMe, Lean sources, QICE, ACG |
+| Reference only | CogC Python, PhysalisMe, Lean sources |
+| Kept as research capability | QICE, ACG (see section 7) |
 | Hold | ACE |
 | Build after approval | CrocIR, hardware profile, resource bounds, tokenizer, inference, attention state |
 
@@ -110,4 +113,25 @@ Compressed size divided by original size (lower is better):
 
 Inputs were at most 1 MiB. The matrices were generated to have low rank in the tile layout, so they show the best case. The GF(3) extension never improved on QICE here. ACG was measured only as its phrase stage, not as a codec chain.
 
-**Conclusion:** QICE is not a general compressor for CrocMonster. Its value lies in low-rank bit matrices, and plain GF(2) factorisation already captured all of it at a fraction of the encoding time. If CrocMonster meets such data, build this one step on the rank functions in RustedDuck instead of porting QICE. No such data has been identified yet.
+**Conclusion (storage only):** as a storage codec, QICE pays off for low-rank bit matrices, and plain GF(2) factorisation captured the same gain with less encoding time. For the other inputs, `xz` was smaller.
+
+**What this does not show:** the table measures compressed size. It says nothing about computing directly on factors, composing operators, reusing shared structures or reading less memory. These uses were not measured, so QICE and ACG are not rejected for them.
+
+**Owner decision (2026-12-22):** the evaluation is closed. A single QICE or ACG technique is examined again only when a concrete computation shows a possible advantage. Until then, CrocMonster uses the GF(2) functions in RustedDuck.
+
+## 8. Critical blocker: the version store keeps all contents in RAM
+
+The 100 GB limit is a limit for persistent data. It must never require 100 GB of RAM. The current version store does not meet this.
+
+| Finding | Source in RustedDuck |
+|---|---|
+| Every payload of every version is held in memory (`content: Vec<Arc<[u8]>>`) | `src/version.rs` |
+| Opening reads the whole checkpoint and journal | `src/version/persistence/durable.rs` |
+| Each transaction view admits at most 128 MiB of contents by default, so this is the present ceiling of the M5 store | `src/version/transaction.rs` |
+| Measured: resident memory grew by two to four times the stored contents after opening | `examples/knowledge.rs --open` |
+
+**What can be reused.** RustedDuck's SQL tables already do what the version store lacks: they open without decoding their pages, read pages by position, check them on first use and limit decoded pages with one budget (`src/database/storage.rs`). That budget admits pages but never evicts them. Spilling to disk exists for Arrow scans and GF(2) tensors. A bounded cache with eviction exists in `src/execution_cache.rs`.
+
+**Consequence.** The next milestone lets the version store page its contents through these functions. It does not add a second storage engine.
+
+**Not present in RustedDuck** (text search on 2026-12-22): rank/select, Elias–Fano, FM-index, compressed graph adjacency, learned indexes, Bloom filters. The Rust crate `webgraph` 0.7.0 (Apache-2.0 or MIT) is a candidate for large graphs; it has not been audited.

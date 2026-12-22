@@ -1,7 +1,17 @@
-//! CrocMonster foundation (milestone M1): a typed CrocIR program over bit
-//! vectors, a portable interpreter, and verified persistence in RustedDuck.
+//! CrocMonster: typed CrocIR programs with verified results in RustedDuck, and
+//! CrocSymbol, CrocGraph and CrocAtlas as thin layers over its version store.
 
+// Parts of the layers are only used by the Unix-only `knowledge` module.
+#![cfg_attr(not(unix), allow(dead_code))]
+
+pub mod atlas;
+pub mod graph;
 pub mod ir;
+/// RustedDuck's durable version store exists on Unix only so far.
+#[cfg(unix)]
+pub mod knowledge;
 pub mod store;
+pub mod symbol;
 
 pub use rustedduck::gf2::dynamic::BitVector;
+pub use rustedduck::version;

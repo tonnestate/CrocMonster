@@ -1,6 +1,6 @@
 # CrocMonster Interfaces (CROC-001)
 
-Status: **proposed**, 2026-12-22. The RustedDuck interfaces and the first CrocIR and receipt types exist in code (`src/ir.rs`, `src/store.rs`). IDs refer to [CAPABILITY_REGISTRY.toml](CAPABILITY_REGISTRY.toml). The architecture documents remain unchanged.
+Status: **proposed**, 2026-12-22. These parts exist in code: CrocIR (`src/ir.rs`), receipts (`src/store.rs`), CrocSymbol (`src/symbol.rs`), CrocGraph (`src/graph.rs`), CrocAtlas (`src/atlas.rs`) and the path joining them (`src/knowledge.rs`). IDs refer to [CAPABILITY_REGISTRY.toml](CAPABILITY_REGISTRY.toml). The architecture documents remain unchanged.
 
 ## 1. Shared rules
 
@@ -19,7 +19,9 @@ Status: **proposed**, 2026-12-22. The RustedDuck interfaces and the first CrocIR
 | `Program` | typed operations, inputs, outputs, content hash | CrocIR |
 | `Profile` | instruction sets, cores, memory, disk | CrocHAL |
 | `Bounds` | limits for time, memory, disk and selection depth | CrocBounds |
-| `Candidate` | object key, source, score, exactness, evidence | CrocAtlas |
+| `Candidate` | exact revision, distance, source documents with byte ranges, exact bytes | CrocAtlas |
+| `Symbol` | lexical bytes, semantic text, algebraic `Value` or executable `Program` | CrocSymbol |
+| `Map` | name, mapping, exactness, axes, precision, region size | CrocAtlas |
 | `Decision` | chosen variant, reason, policy version | CrocSelect |
 | `Receipt` | program hash, input digest, result digest, backend, status | Executor, stored in RustedDuck |
 
@@ -88,5 +90,7 @@ An error or cancellation before step 4 leaves no durable change.
 | CIR to CrocIR | Which context objects may refer to executable programs |
 | Hardware profile and bounds | Fields, units and measurement rules |
 | Windows persistence | Durability guarantees and tests |
+| RAM and persistent data | How version contents are paged under one memory budget (REUSE_AUDIT.md, section 8) |
+| Receipts and knowledge | They use two RustedDuck stores; `UnifiedDatabase` could commit both together |
 | 100 GB limit | What counts: models, indexes, caches and temporary files |
 | Cancellation and permissions | Who may stop or start an operation |

@@ -185,26 +185,34 @@ impl Builder {
 
     pub fn finish(self, output: Node) -> Result<Program, Error> {
         self.ty(output)?;
-        let mut h = blake3::Hasher::new();
-        h.update(b"crocir-v2\0");
-        for op in &self.ops {
-            let (tag, a, b): (u8, u64, u64) = match *op {
-                Op::Input(w) => (0, w as u64, 0),
-                Op::Xor(a, b) => (1, a.0.into(), b.0.into()),
-                Op::And(a, b) => (2, a.0.into(), b.0.into()),
-                Op::Popcount(a) => (3, a.0.into(), 0),
-            };
-            h.update(&[tag]);
-            h.update(&a.to_le_bytes());
-            h.update(&b.to_le_bytes());
-        }
-        h.update(&[255]);
-        h.update(&output.0.to_le_bytes());
-        Ok(Program { ops: self.ops, output, hash: *h.finalize().as_bytes() })
+        let hash = blake3::hash(&encode(&self.ops, output)).into();
+        Ok(Program { ops: self.ops, output, hash })
     }
 }
 
-#[derive(Clone, Debug)]
+const MAGIC: &[u8] = b"crocir-v2\0";
+
+/// Header, one 17-byte record per operation, 0xFF, output index.
+fn encode(ops: &[Op], output: Node) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MAGIC.len() + ops.len() * 17 + 5);
+    out.extend(MAGIC);
+    for op in ops {
+        let (tag, a, b): (u8, u64, u64) = match *op {
+            Op::Input(w) => (0, w as u64, 0),
+            Op::Xor(a, b) => (1, a.0.into(), b.0.into()),
+            Op::And(a, b) => (2, a.0.into(), b.0.into()),
+            Op::Popcount(a) => (3, a.0.into(), 0),
+        };
+        out.push(tag);
+        out.extend(a.to_le_bytes());
+        out.extend(b.to_le_bytes());
+    }
+    out.push(255);
+    out.extend(output.0.to_le_bytes());
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
     ops: Vec<Op>,
     output: Node,
@@ -215,6 +223,40 @@ impl Program {
     /// Identity of the program text: equal hashes mean equal operation lists.
     pub fn hash(&self) -> Hash {
         self.hash
+    }
+
+    /// Canonical bytes; [`Program::hash`] is their BLAKE3 digest.
+    pub fn encode(&self) -> Vec<u8> {
+        encode(&self.ops, self.output)
+    }
+
+    /// Rebuilds a program through the [`Builder`], so that stored bytes pass
+    /// the same type and limit checks as new code. `None` for anything that
+    /// is not the canonical encoding of a valid program.
+    pub fn decode(bytes: &[u8], limits: Limits) -> Option<Self> {
+        let body = bytes.strip_prefix(MAGIC)?;
+        let (ops, end) = body.split_at(body.len().checked_sub(5)?);
+        if ops.len() % 17 != 0 {
+            return None;
+        }
+        let node = |n: u64| u32::try_from(n).ok().map(Node);
+        let mut p = Builder::new(limits);
+        for op in ops.chunks_exact(17) {
+            let a = u64::from_le_bytes(op[1..9].try_into().expect("8 bytes"));
+            let b = u64::from_le_bytes(op[9..].try_into().expect("8 bytes"));
+            match op[0] {
+                0 => p.input(usize::try_from(a).ok()?),
+                1 => p.xor(node(a)?, node(b)?),
+                2 => p.and(node(a)?, node(b)?),
+                3 => p.popcount(node(a)?),
+                _ => return None,
+            }
+            .ok()?;
+        }
+        let output = Node(u32::from_le_bytes(end[1..].try_into().expect("4 bytes")));
+        let program = p.finish(output).ok()?;
+        // Rejects duplicate operations, swapped operands and unused fields.
+        (program.encode() == bytes).then_some(program)
     }
 
     fn check_inputs(&self, inputs: &[BitVector]) -> Result<(), Error> {
@@ -433,5 +475,32 @@ mod tests {
         assert_eq!(Value::decode(&tail), None);
         assert_eq!(Value::decode(&[]), None);
         assert_eq!(Value::decode(&[7; 9]), None);
+    }
+
+    #[test]
+    fn stored_programs_decode_only_from_canonical_bytes() {
+        let mut p = Builder::new(LIMITS);
+        let (x, y) = (p.input(65).unwrap(), p.input(65).unwrap());
+        let d = p.xor(x, y).unwrap();
+        let out = p.popcount(d).unwrap();
+        let program = p.finish(out).unwrap();
+        let bytes = program.encode();
+        assert_eq!(program.hash(), *blake3::hash(&bytes).as_bytes());
+        assert_eq!(Program::decode(&bytes, LIMITS), Some(program.clone()));
+        assert_eq!(Program::decode(&bytes, Limits { max_nodes: 3, ..LIMITS }), None);
+        for cut in 0..bytes.len() {
+            assert_eq!(Program::decode(&bytes[..cut], LIMITS), None, "cut {cut}");
+        }
+        // Every accepted single-byte change is a different, canonical program.
+        for i in 0..bytes.len() {
+            for flip in 1..=255u8 {
+                let mut other = bytes.clone();
+                other[i] ^= flip;
+                if let Some(q) = Program::decode(&other, LIMITS) {
+                    assert_eq!(q.encode(), other);
+                    assert_ne!(q.hash(), program.hash());
+                }
+            }
+        }
     }
 }

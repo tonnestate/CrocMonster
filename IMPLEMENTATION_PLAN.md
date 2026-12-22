@@ -1,6 +1,6 @@
-# CrocMonster Implementation Plan (CROC-001)
+# CrocMonster Implementation Plan
 
-Status: **M1 done on Linux**, 2026-12-22. All later steps are proposals. It follows [REUSE_AUDIT.md](REUSE_AUDIT.md) and [INTERFACES.md](INTERFACES.md).
+Status: **M1 and M5 done on Linux**, 2026-12-22. All later steps are proposals. It follows [REUSE_AUDIT.md](REUSE_AUDIT.md) and [INTERFACES.md](INTERFACES.md).
 
 ## 1. Smallest end-to-end foundation
 
@@ -21,11 +21,12 @@ This uses the existing `BitVector` and `DurableDatabase`. It tests ownership, ex
 | M2 (deferred) | SSE2 backend in RustedDuck as handwritten assembly | M1, and a workload where bit operations dominate | Results equal portable Rust; path counters prove the native path ran; benchmark recorded |
 | M3 | Durable storage on Windows in RustedDuck, then the Windows build | M1, a Windows test machine | M1 checks pass on Windows, including interrupted writes |
 | M4 | Hardware profile, bounds and first CrocSelect rule | M2 | Selection works within limits and is compared with a fixed choice |
-| M5 | CrocSymbol, CrocGraph and CrocAtlas over existing RustedDuck functions | M1 | Exact expansion and sourced candidates are tested |
+| M5 (done) | CrocSymbol, CrocGraph and CrocAtlas over existing RustedDuck functions | M1 | Exact expansion and sourced candidates are tested |
+| M8 (next, critical) | Adaptive storage: page version contents in RustedDuck under a fixed memory budget | M5 | A store several times larger than the budget opens, answers and survives crashes; resident memory stays within the budget |
 | M6 | CrocCompile over existing code generation | M4 | Compiled and interpreted results are equal |
 | M7 | Tokenizer, inference and attention contracts | M4, M5, model decision | One selected model has a reference result to test against |
 
-QICE and ACG are not adopted; see [REUSE_AUDIT.md](REUSE_AUDIT.md), section 7. PhysalisMe stays offline and is not needed for M1–M6.
+QICE and ACG are not used in M1–M5. Only their storage compression was measured; see [REUSE_AUDIT.md](REUSE_AUDIT.md), section 7. PhysalisMe stays offline and is not needed for M1–M6.
 
 ## 3. First milestone: M1
 
@@ -64,7 +65,58 @@ cargo run --release --example foundation -- /tmp/foundation.db
 - **Input digests now use BLAKE3 instead of SHA-256.** At 16 million bits, the digest had taken over 90 % of a stored execution. It is now about six times faster, and the whole execution two to three times. It uses the Rust-only variant, which also runs on SSE2. For small inputs, the durable write still dominates.
 - **M3 is smaller than assumed.** RustedDuck and CrocMonster both pass `cargo check` for `x86_64-pc-windows-gnu`. What is missing is the durable database: positioned reads and a durable replacement of the manifest file. Nothing has been run on Windows.
 
-## 4. Benchmark rules
+## 4. Second milestone: M5
+
+**Path:** document → segments (symbols) → typed relations → addresses in a map → candidates → exact original. One batch is one atomic RustedDuck version. Research-document retrieval is the first benchmark of this path. It is not the goal of CrocMonster.
+
+**Verified:** all four symbol classes return exactly after reopening, and a stored program still runs. Old versions stay recoverable. Changed content retires its old addresses and relations. A refused batch changes nothing. Eight killed writers left only whole batches.
+
+**Measured** on two corpora: 365 research documents (7.8 MB, private) and 600 Markdown files from public Rust packages (4.5 MB). Each used 500 queries built from the words of one wanted segment. The table shows how often that segment was among the first ten.
+
+| Method | Research, long query | Research, 3 words | Packages, long query | Packages, 3 words |
+|---|---|---|---|---|
+| Atlas alone | 4 % | 0 % | 5 % | 0 % |
+| Atlas + graph | 4 % | 0 % | 5 % | 0 % |
+| RustedDuck text index | 99 % | 89 % | 99 % | 89 % |
+| Text + graph | 99 % | 89 % | 99 % | 89 % |
+| Text + atlas | 98 % | 83 % | 98 % | 79 % |
+| Text + atlas + graph | 99 % | 89 % | 99 % | 89 % |
+
+| Prediction made before measuring | Result |
+|---|---|
+| Atlas faster than a scan of the same grid: over 20 times with 2 axes, under 5 times with 8 | Confirmed: 22–29 and 3.6–4.4 times |
+| Atlas finds about 30 % within ten | Wrong: 4–5 % |
+| Atlas or graph improves text retrieval by less than 2 points | Confirmed: no gain, and adding the atlas costs up to 10 points |
+| Stored bytes below twice the text | Confirmed: 1.5 and 1.8 times |
+| Every candidate names its exact source range | Confirmed for all 28,850 ranges |
+| Opening loads all contents into RAM | Confirmed; see [REUSE_AUDIT.md](REUSE_AUDIT.md), section 8 |
+
+**What follows**
+
+- The text index stays the first choice for finding known text.
+- **CrocAtlas stays** (owner decision, 2026-12-22). Its spatial index is exact and was 4 to 29 times faster than a scan.
+- The weak part is the simple `lexical-v1` mapping from words to eight axes. Finding coordinates with real meaning is a separate research problem, planned for later with CrocCore and PhysalisMe.
+- The graph is used for relations and sources. This test does not measure tasks that need related rather than known passages.
+- These results do not rule out maps for navigation or for selecting operators and experts.
+
+```sh
+cargo run --release --example knowledge -- <text directory> <new directory>
+cargo run --release --example knowledge -- --open <that directory>
+```
+
+## 5. Next milestone: M8, adaptive storage
+
+100 GB of persistent data must not need 100 GB of RAM. This extends CrocMemory and RustedDuck; it is not a new engine.
+
+1. **First:** page version contents on demand, using RustedDuck's paged table storage and one memory budget with eviction. Keep transactions, crash recovery and old stores readable.
+2. **Then, each only if a measurement shows a benefit:** cache admission (TinyLFU), compression of cold contents, deltas between versions, prefetching, filters against needless reads.
+3. **Research candidates:** Elias–Fano and rank/select for postings and references, WebGraph for large graphs, PGM or RadixSpline for sorted keys, buffered persistent trees for versions.
+
+The owner has authorised changes to RustedDuck for this. Foundational functions belong there and not in CrocMonster.
+
+**Order after that:** neural basis with BitNet as the first reference, Mixture of Arts, the adaptive inner language with executable operators, and self-optimisation. Sparse attention, executable knowledge and Adaptive Algebraic Computing remain the long-term goals; retrieval is one capability among them.
+
+## 6. Benchmark rules
 
 - RustedDuck's existing performance gate applies to every new or changed kernel.
 - Reuse the tuned RustedDuck paths. Do not add a second implementation in CrocMonster.
@@ -75,8 +127,8 @@ cargo run --release --example foundation -- /tmp/foundation.db
 - Keep a native backend only for input sizes where it is measurably faster.
 - Get owner approval before publishing RustedDuck measurements.
 
-No speed target is stated because no CrocMonster measurement exists.
+No speed targets are stated yet.
 
-## 5. Constraints kept
+## 7. Constraints kept
 
 CPU first, x86-64 with SSE2 as the baseline, optional newer instructions, Linux and Windows, at most 100 GB persistent data, and RustedDuck as the only persistence engine. GPU, cloud, Python and MCP remain optional or offline.

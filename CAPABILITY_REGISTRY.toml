@@ -610,7 +610,7 @@ integration = ["CrocSymbol", "CrocMemory"]
 status = "experimentally-validated"
 evidence = "module tests passed on 2026-12-22 (qice, gf2_bitmap, gf3_bitmap); round trip verified on 7 inputs"
 benchmark = "REUSE_AUDIT.md, section 7"
-note = "Reference, not adopted. Contains its own GF(2) and GF(3) elimination; a port must use the RustedDuck owners."
+note = "Benchmark covers storage size only; computing on factors is unmeasured and not rejected. Re-examined only for a concrete computational need. Contains its own GF(2) and GF(3) elimination; a port must use the RustedDuck owners."
 
 [[capability]]
 id = "compression.acg"
@@ -631,7 +631,7 @@ integration = ["CrocSymbol"]
 status = "experimentally-validated"
 evidence = "module tests passed on 2026-12-22 (phrase_graph, compression_graph); phrase stage round trip verified on 7 inputs"
 benchmark = "REUSE_AUDIT.md, section 7"
-note = "Reference, not adopted. The phrase dictionary is a pattern for CrocSymbol."
+note = "Benchmark covers storage size only; shared structures for computation are unmeasured and not rejected. Re-examined only for a concrete computational need."
 
 [[capability]]
 id = "algebra.gf2.and-popcount"
@@ -675,7 +675,7 @@ note = "Portable Rust stays the oracle."
 [[capability]]
 id = "ir.croc"
 owner = "CrocIR"
-interface = "ir::{Builder, Program, Value, Limits}"
+interface = "ir::{Builder, Program, Value, Limits}; Program::{encode, decode}"
 domain = "XOR, AND and population count over GF(2)^n"
 input = "typed operations, BitVector inputs"
 output = "Program with BLAKE3 identity; Value"
@@ -685,7 +685,7 @@ hardware = "none (portable Rust)"
 depends_on = ["algebra.gf2.bitvector", "algebra.gf2.and-popcount"]
 integration = ["CrocCompile", "CrocSelect"]
 status = "experimentally-validated"
-evidence = "cargo test --release: 11 passed, 0 failed, 2026-12-22"
+evidence = "cargo test --release: 23 passed, 0 failed, 2026-12-22"
 benchmark = "none recorded"
 note = "Minimal operation set. Interpreter only."
 repository = "CrocMonster"
@@ -780,19 +780,88 @@ note = "No implementation found."
 [[capability]]
 id = "spatial.index"
 owner = "CrocAtlas"
-interface = "to be defined"
-domain = "spatial lookup"
-input = "cells or bounds"
-output = "candidate ids"
-exactness = "to be defined"
-precision = "to be defined"
+interface = "src/atlas.rs: atlas::{Map, Atlas, morton}; Atlas::{within, nearest}"
+domain = "points on a grid with 1 to 8 axes and at most 128 code bits"
+input = "map definition, points, boxes or a query point"
+output = "symbol revisions with squared grid distance"
+exactness = "exact on the grid; the mapping to coordinates declares its own exactness"
+precision = "up to 32 bits per axis"
 hardware = "none (portable Rust)"
-depends_on = ["spatial.planar-geometry"]
-integration = ["CrocSelect"]
+depends_on = ["persistence.versioned-store"]
+integration = ["CrocSymbol", "CrocGraph", "CrocSelect"]
+status = "experimentally-validated"
+evidence = "cargo test --release: 23 passed, 0 failed, 2026-12-22"
+benchmark = "IMPLEMENTATION_PLAN.md, section 4"
+note = "Index is rebuilt in memory for each view. The lexical-v1 mapping is only a reference and finds too few wanted segments."
+
+[[capability]]
+id = "symbol.typed"
+owner = "CrocSymbol"
+interface = "src/symbol.rs: symbol::{Symbol, Document, reconstruct}"
+domain = "lexical, semantic, algebraic and executable symbols; segmented documents"
+input = "bytes, text, Value or Program"
+output = "versioned RustedDuck objects; exact original"
+exactness = "exact"
+precision = "exact bytes"
+hardware = "none (portable Rust)"
+depends_on = ["persistence.versioned-store", "ir.croc"]
+integration = ["CrocGraph", "CrocAtlas", "CogC", "CrocCompile"]
+status = "experimentally-validated"
+evidence = "cargo test --release: 23 passed, 0 failed, 2026-12-22"
+benchmark = "IMPLEMENTATION_PLAN.md, section 4"
+note = "Algebraic symbols hold bit vectors and counts only."
+
+[[capability]]
+id = "graph.typed-relations"
+owner = "CrocGraph"
+interface = "src/graph.rs: graph::{Graph, Follow, Ranking}"
+domain = "typed relations between exact revisions"
+input = "stored relations, relation policy, seeds"
+output = "neighbours, sources, ranked keys"
+exactness = "relations exact; ranking approximate (f64)"
+precision = "f64 for ranking"
+hardware = "none (portable Rust)"
+depends_on = ["graph.weighted-csr", "graph.personalised-pagerank", "persistence.versioned-store"]
+integration = ["CrocAtlas", "CogC", "CrocSelect"]
+status = "experimentally-validated"
+evidence = "cargo test --release: 23 passed, 0 failed, 2026-12-22"
+benchmark = "IMPLEMENTATION_PLAN.md, section 4"
+note = "Adapter over RustedDuck associations and PageRank. Relation types are never mixed unless the caller lists them."
+
+[[capability]]
+id = "knowledge.path"
+owner = "CrocAtlas"
+interface = "src/knowledge.rs: knowledge::{Knowledge, Batch, View, Candidate}"
+domain = "ingestion, addressing, retrieval and reconstruction"
+input = "documents, symbols, relations, points"
+output = "one atomic version; candidates with source range and exact bytes"
+exactness = "exact bytes and sources; candidate choice depends on the map"
+precision = "exact bytes"
+hardware = "Unix (RustedDuck durable version store)"
+bounds = "128 MiB of contents per store (RustedDuck view limit)"
+depends_on = ["symbol.typed", "graph.typed-relations", "spatial.index"]
+integration = ["CogC", "CrocCore", "CrocMemory"]
+status = "experimentally-validated"
+evidence = "cargo test --release: 23 passed, 0 failed, 2026-12-22; includes 8 killed writer processes"
+benchmark = "IMPLEMENTATION_PLAN.md, section 4"
+note = "Critical blocker: all contents are resident; see memory.paged-versions."
+
+[[capability]]
+id = "memory.paged-versions"
+owner = "RustedDuck"
+interface = "to be defined"
+domain = "version contents larger than RAM"
+input = "content id, memory budget"
+output = "verified bytes"
+exactness = "exact"
+precision = "exact bytes"
+hardware = "to be defined"
+depends_on = ["persistence.versioned-store"]
+integration = ["CrocMemory", "CrocAtlas", "CrocSymbol", "CrocGraph"]
 status = "missing"
-evidence = "no compatible implementation confirmed in the audited scope"
+evidence = "REUSE_AUDIT.md, section 8"
 benchmark = "none recorded"
-note = "None confirmed. Some text matches were not examined."
+note = "Critical architectural blocker and next milestone. Reuse the paged SQL storage of RustedDuck."
 
 [[capability]]
 id = "persistence.receipt-store"
@@ -812,6 +881,6 @@ bounds = "RustedDuck default Limits"
 depends_on = ["ir.croc", "persistence.durable-sql"]
 integration = ["CrocScheduler", "CrocMemory"]
 status = "experimentally-validated"
-evidence = "cargo test --release: 11 passed, 0 failed, 2026-12-22; includes 8 killed writer processes"
+evidence = "cargo test --release: 23 passed, 0 failed, 2026-12-22; includes 8 killed writer processes"
 benchmark = "none recorded"
 note = "Adapter only; RustedDuck stays the sole persistence engine. Power loss was not tested."
