@@ -28,7 +28,7 @@ integration = ["CrocALU", "CrocIR", "CrocSymbol"]
 status = "experimentally-validated"
 evidence = "RustedDuck lib tests, filter gf2: 476 passed, 0 failed, 2026-12-22, 1 ignored"
 benchmark = "none recorded"
-note = "xor_assign and dot are public. No public AND, popcount or Hamming method."
+note = "xor_assign and dot use a runtime-selected SIMD path. AND and population count: see algebra.gf2.and-popcount."
 
 [[capability]]
 id = "algebra.gf2.rank"
@@ -408,13 +408,13 @@ input = "path, limits, SQL"
 output = "ResultSet"
 exactness = "exact"
 precision = "exact"
-hardware = "Unix for the audited durability path"
+hardware = "Unix only: open() returns Unsupported elsewhere"
 bounds = "Limits; single owner process"
 integration = ["all components needing state"]
 status = "experimentally-validated"
 evidence = "RustedDuck lib tests, filter database::journal: 100 passed, 0 failed, 2026-12-22; database::storage 24 passed"
 benchmark = "internal records exist, not rerun; publication needs owner approval"
-note = "Windows durability is unverified."
+note = "Windows durability is missing, confirmed in the source."
 
 [[capability]]
 id = "execution.native-kernels"
@@ -615,19 +615,24 @@ note = "Must consume algebra.gf2.* and algebra.gf3.*, never own copies."
 [[capability]]
 id = "algebra.gf2.and-popcount"
 owner = "RustedDuck"
-interface = "to be defined"
+interface = "BitVector::{and_assign, count_ones}"
 domain = "GF(2)^n"
-input = "two BitVectors"
-output = "BitVector or u64 count"
-exactness = "to be defined"
-precision = "to be defined"
+input = "two BitVectors of equal width, or one"
+output = "BitVector, or u64 count"
+exactness = "exact"
+precision = "1 bit per coordinate; u64 count"
 hardware = "none (portable Rust)"
 depends_on = ["algebra.gf2.bitvector"]
 integration = ["CrocIR"]
-status = "missing"
-evidence = "no compatible implementation confirmed in the audited scope"
+status = "experimentally-validated"
+evidence = "RustedDuck lib tests, filter gf2 at c2b7ddea: 477 passed, 0 failed, 1 ignored, 2026-12-22"
 benchmark = "none recorded"
-note = "Extend the RustedDuck owner. First gap to close."
+note = "Branch crocmonster/gf2-and-count. Not accepted under the RustedDuck performance gate: no native kernel, measurement or independent review."
+repository = "RustedDuck"
+revision = "c2b7ddea01aa43cb4e537a63918f5d6090da5ef3"
+license = "proprietary; owner approval needed"
+paths = ["src/gf2/dynamic.rs"]
+bounds = "O(width/64), no allocation"
 
 [[capability]]
 id = "execution.sse2-kernels"
@@ -649,19 +654,24 @@ note = "Portable Rust stays the oracle."
 [[capability]]
 id = "ir.croc"
 owner = "CrocIR"
-interface = "to be defined"
-domain = "typed programs"
-input = "typed operations"
-output = "validated program"
-exactness = "to be defined"
-precision = "to be defined"
+interface = "ir::{Builder, Program, Value, Limits}"
+domain = "XOR, AND and population count over GF(2)^n"
+input = "typed operations, BitVector inputs"
+output = "Program with SHA-256 identity; Value"
+exactness = "exact"
+precision = "1 bit per coordinate; u64 count"
 hardware = "none (portable Rust)"
-depends_on = ["algebra.gf2.bitvector"]
+depends_on = ["algebra.gf2.bitvector", "algebra.gf2.and-popcount"]
 integration = ["CrocCompile", "CrocSelect"]
-status = "missing"
-evidence = "no compatible implementation confirmed in the audited scope"
+status = "experimentally-validated"
+evidence = "cargo test --release: 10 passed, 0 failed, 2026-12-22"
 benchmark = "none recorded"
-note = "Minimal op set first."
+note = "Minimal operation set. Interpreter only."
+repository = "CrocMonster"
+revision = "commit that contains this entry"
+license = "none detected"
+paths = ["src/ir.rs"]
+bounds = "max_nodes and max_total_bits set by the caller"
 
 [[capability]]
 id = "hardware.profile"
@@ -762,3 +772,25 @@ status = "missing"
 evidence = "no compatible implementation confirmed in the audited scope"
 benchmark = "none recorded"
 note = "None confirmed. Some text matches were not examined."
+
+[[capability]]
+id = "persistence.receipt-store"
+owner = "CrocMonster"
+repository = "CrocMonster"
+revision = "commit that contains this entry"
+license = "none detected"
+paths = ["src/store.rs"]
+interface = "store::{Store, Receipt}"
+domain = "verified program results"
+input = "Program, inputs"
+output = "Receipt; Value checked against its digest"
+exactness = "exact"
+precision = "exact"
+hardware = "Unix, inherited from persistence.durable-sql"
+bounds = "RustedDuck default Limits"
+depends_on = ["ir.croc", "persistence.durable-sql"]
+integration = ["CrocScheduler", "CrocMemory"]
+status = "experimentally-validated"
+evidence = "cargo test --release: 10 passed, 0 failed, 2026-12-22; includes 8 killed writer processes"
+benchmark = "none recorded"
+note = "Adapter only; RustedDuck stays the sole persistence engine. Power loss was not tested."

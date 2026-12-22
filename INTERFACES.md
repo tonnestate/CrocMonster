@@ -1,6 +1,6 @@
 # CrocMonster Interfaces (CROC-001)
 
-Status: **proposed**, 2026-12-22. Only the RustedDuck interfaces exist in code. IDs refer to [CAPABILITY_REGISTRY.toml](CAPABILITY_REGISTRY.toml). The architecture documents remain unchanged.
+Status: **proposed**, 2026-12-22. The RustedDuck interfaces and the first CrocIR and receipt types exist in code (`src/ir.rs`, `src/store.rs`). IDs refer to [CAPABILITY_REGISTRY.toml](CAPABILITY_REGISTRY.toml). The architecture documents remain unchanged.
 
 ## 1. Shared rules
 

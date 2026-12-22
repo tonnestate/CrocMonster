@@ -1,6 +1,6 @@
 # CrocMonster Implementation Plan (CROC-001)
 
-Status: **proposed**, 2026-12-22. Nothing in this plan is implemented. It follows [REUSE_AUDIT.md](REUSE_AUDIT.md) and [INTERFACES.md](INTERFACES.md).
+Status: **M1 done on Linux**, 2026-12-22. All later steps are proposals. It follows [REUSE_AUDIT.md](REUSE_AUDIT.md) and [INTERFACES.md](INTERFACES.md).
 
 ## 1. Smallest end-to-end foundation
 
@@ -48,6 +48,14 @@ The QICE and ACG audit must finish before any compression work. PhysalisMe stays
 5. A failed run leaves no result or receipt.
 
 **Resource contract:** single process, no network, no Python. Memory grows linearly with input and program size, and the caller sets both limits.
+
+**Result (2026-12-22):** all five checks pass. AND and population count live in RustedDuck on branch `crocmonster/gf2-and-count` (`c2b7ddea`), which builds on the newest version. In an extra test, eight writer processes were killed at different points and no acknowledged result was lost. Power loss was not tested.
+
+```sh
+export CARGO_NET_GIT_FETCH_WITH_CLI=true   # access to the private RustedDuck repository
+cargo test --release
+cargo run --release --example foundation -- /tmp/foundation.db
+```
 
 ## 4. Benchmark rules
 

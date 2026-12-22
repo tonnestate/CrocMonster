@@ -1,0 +1,11 @@
+[package]
+name = "crocmonster"
+version = "0.1.0"
+edition = "2021"
+description = "CrocMonster foundation: typed CrocIR programs with verified RustedDuck persistence"
+publish = false
+
+[dependencies]
+# Private, proprietary repository: building requires access to it.
+rustedduck = { git = "https://github.com/tonnestate/RustedDuck", rev = "c2b7ddea01aa43cb4e537a63918f5d6090da5ef3" }
+sha2 = "=0.10.9"

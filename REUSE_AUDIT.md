@@ -24,7 +24,7 @@ All 13 architecture documents were read in full. Sources were then compared by c
 
 | Area | Existing owner | Status | Limit |
 |---|---|---|---|
-| GF(2) vectors, rank, kernels, affine counts, Gauss sums | RustedDuck `gf2` | validated | No public AND, popcount or Hamming operation |
+| GF(2) vectors, rank, kernels, affine counts, Gauss sums | RustedDuck `gf2` | validated | AND and popcount were missing; added on 2026-12-22 for M1 |
 | GF(3) vectors | RustedDuck `gf3` | validated | At most 128 trits per vector |
 | Exact tensor trains, repeated transitions | RustedDuck `tensor`, `composition` | validated | Integers only |
 | Rational basis, Krylov closure | RustedDuck `basis`, `observable` | validated | Modules are private |
@@ -32,7 +32,7 @@ All 13 architecture documents were read in full. Sources were then compared by c
 | Weighted graphs, personalised PageRank | RustedDuck `graph` | validated | f64 scores |
 | Hybrid and sparse retrieval | RustedDuck `hybrid`, `sparse_vector` | validated | HNSW is approximate |
 | Context planning with C0–C5 | RustedDuck `version/context` | validated | Works on bytes, not tokens |
-| Versioned store and durable SQL | RustedDuck `version`, `database` | validated | Windows durability unverified |
+| Versioned store and durable SQL | RustedDuck `version`, `database` | validated | Durable database runs on Unix only |
 | Native column kernels | RustedDuck `native` | validated | Needs AVX2 and BMI2; assembly built on Linux only |
 | Native code generation | RustedDuck `native_jit` | implemented | Linux x86-64 only |
 
@@ -78,7 +78,7 @@ Some titles cited in the architecture differ from the PNP-001 files, for example
 1. **RustedDuck revision:** decided by the owner on 2026-12-22: use the newest version. That is `d80fcd0e` on `integrate/tests-20261210`. `main` (`ae0eddf3`) is one day newer but adds only a document and lacks 31 commits, including the native kernels.
 2. **Licence:** RustedDuck is private and proprietary, while CrocMonster is public. The public repository may refer to it but must not contain its code.
 3. **Licences not detected:** PhysalisMe, PNP-001, YM-001, FruitStack-Eval and ZOMBIE. No code may be copied from them before this is settled.
-4. **Windows and SSE2:** neither configuration was built or tested.
+4. **Windows and SSE2:** the durable database refuses to open on non-Unix systems. An SSE2-only build was not tested.
 5. **QICE and ACG:** contents were not audited. Parts in PNP-001 were skipped at the owner's direction.
 6. **Not confirmed:** spatial indexes, strongly connected components, community detection and CPU affinity. Some text matches remain unexamined, so absence is not proved.
 7. **Models:** no model has been selected.
