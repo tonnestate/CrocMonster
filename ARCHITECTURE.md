@@ -1,7 +1,7 @@
 # CrocMonster
 ## CPU-Native Bitwise Intelligence
 
-**Architecture and Research Concept — Version 1.4**  
+**Architecture and Research Concept — Version 1.5**  
 **Repository:** github.com/tonnestate/CrocMonster  
 **Author:** Björn Tonn  
 **Date:** December 2026  
@@ -1629,3 +1629,49 @@ Pipeline: CogC/RustedDuck state -> adaptive policy -> admissible capability sele
 Audit scikit-learn reference estimators, Rust libraries and internal implementations. Start with a small deterministic strategy-selection baseline and an incremental CPU predictor. Compare prediction error, verified task success, end-to-end latency, training cost, peak RAM, energy, retention and policy overhead against fixed heuristics and frozen-model baselines. Separate offline training, online updates and held-out evaluation; prevent leakage and reward exploitation. Test workload drift, hardware changes, failed actions and rollback. Only promote policies that preserve required quality and improve measured objectives.
 
 All new production code remains Rust/native assembly where justified. Preserve CPU-only operation, SSE2 fallback, the 100 GB persistent deployment limit and DEVELOPMENT.md reuse-first gates. The cited locomotion work and classical ML methods motivate experiments; they do not prove emergent general intelligence or CPU training efficiency. Source audits, implementation and benchmarks remain open.
+
+## 120. Model-independent CrocCore and comparative model selection
+
+Retain BitNet b1.58 2B4T (https://huggingface.co/microsoft/bitnet-b1.58-2B-4T) as the initial ternary native-kernel reference, not a permanent capacity ceiling. Evaluate Qwen3-8B (https://huggingface.co/Qwen/Qwen3-8B) and Qwen3-30B-A3B (https://huggingface.co/Qwen/Qwen3-30B-A3B) as dense and sparse expert comparison candidates. Audit exact checkpoints, licenses, tokenizer, architecture, context, quantization, tool-use quality and CPU reference implementations before selection. Qwen3 models are not native ternary BitNet models; do not assume lossless ternarization or identical kernels. Use model-specific typed frontends into shared CrocIR, canonical operators and CrocCompile. Preserve original weights and reference behavior before optimization. Comparison candidates need not all ship in the final deployment. CROCEXTRACT.md and CROCTUNE.md remain applicable with model-specific contracts.
+
+## 121. Capacity, storage and adaptation budgets
+
+The 100 GB decimal persistent deployment limit includes all required weights, master weights, adapters, optimizer state if required for supported adaptation, tokenizers, runtime, indexes, retained evidence, procedures and caches. Ideal weight storage for P billion parameters at b bits is P*b/8 GB, excluding overhead. At log2(3), 2.4B, 8B, 14B, 32B and 70B parameters require approximately 0.48, 1.58, 2.77, 6.34 and 13.87 GB respectively in theoretical ternary information capacity; this is not a guarantee of achievable quantization quality or actual file size. At four bits these require 1.2, 4, 7, 16 and 35 GB; BF16 requires 4.8, 16, 28, 64 and 140 GB. A 30B model requires about 15 GB at four bits or 60 GB in BF16 before overhead. Full master weights may make larger models incompatible with the deployment budget; frozen quantized bases with validated parameter-efficient adaptation are candidates, not equivalent to unrestricted full-weight training. Account separately for peak RAM, KV cache, activations, temporary workspace, storage bandwidth and latency. Define hardware-specific admission gates; a 100 GB disk budget does not imply suitability for old low-RAM PCs.
+
+## 122. Sparse experts and conditional computation
+
+Investigate Qwen3-30B-A3B, nominally about 30B total and 3B active parameters per token, subject to checkpoint verification. Distinguish total resident or stored weights from active computation and actual bytes read. Preserve pretrained routing, top-k selection, shared components, normalization and expert outputs before experimenting with routing changes. CrocScheduler coordinates expert loading, locality-aware worker allocation and bounded prefetch; CrocCache manages expert residency and versioned invalidation; RustedDuck persists measured access profiles; PhysalisMe optimizes admissible execution plans. Evaluate expert cache hit rates, routing skew, cold starts, bandwidth, per-token latency and quality. Expert streaming can reduce RAM requirements but can increase latency. Do not equate active-parameter ratios with speedups. Any change to model routing, sparsity or computation depth requires separate quality and regression validation.
+
+## 123. Adaptive capability and computation-budget routing
+
+Extend the existing adaptive policy in sections 115–119, rather than introducing a duplicate router. CogC prepares typed task state; the policy chooses among direct RustedDuck operations, exact mathematical capabilities, small-model inference, larger or sparse model inference, CrocResearch and bounded PhysalisMe search. These are capability classes, not a mandatory sequential hierarchy. Route using task requirements, evidence availability, calibrated uncertainty, hardware capacity, measured costs and capability contracts. CrocBounds enforces correctness, authorization and resource limits; CrocScheduler executes the chosen plan. Support abstention, escalation and verified fallback. Train policy-support predictors with classical ML and bounded reinforcement learning; CrocSHAP investigates contributions under explicitly defined games. Optimize the cost of routing itself. A direct operation should not require unnecessary neural inference. Adaptive internal depth or nested model capacity requires compatible pretrained architecture or validated adaptation, not arbitrary layer skipping.
+
+## 124. Additional scientific research inventory
+
+Audit primary literature, reference implementations and licensing before adoption:
+- Toolformer: https://arxiv.org/abs/2302.04761 — learned tool use.
+- Switch Transformers: https://arxiv.org/abs/2101.03961 — sparse expert routing.
+- Efficient Large Scale Language Modeling with Mixtures of Experts: https://arxiv.org/abs/2112.10684 — conditional computation.
+- PowerInfer: https://arxiv.org/abs/2312.12456 — activation locality; original hybrid CPU/GPU results do not establish CPU-only performance.
+- LLM in a Flash: https://arxiv.org/abs/2312.11514 — storage-aware weight access.
+- Medusa: https://arxiv.org/abs/2401.10774 — multi-token prediction with compatible heads.
+- Speculative Decoding: https://arxiv.org/abs/2211.17192 — draft and target verification; preserve target distribution when exact sampling is required.
+- MatFormer: https://arxiv.org/abs/2310.07707 — nested model capacity.
+- Mixture-of-Depths: https://arxiv.org/abs/2404.02258 — conditional computation depth.
+- Matryoshka Representation Learning: https://arxiv.org/abs/2205.13147 — adaptive embedding dimensions, not arbitrary weight truncation.
+- PAL: https://arxiv.org/abs/2211.10435 — program-aided reasoning.
+- Quiet-STaR: https://arxiv.org/abs/2403.09629 — learned internal reasoning.
+- DSPy: https://arxiv.org/abs/2310.03714 — optimization of language-model pipelines; reuse existing CrocResearch/PhysalisMe policy mechanisms.
+These are research leads, not verified compatibility or performance claims. Use bounded typed executable capabilities, not unrestricted generated code.
+
+## 125. System-level bottlenecks and attainable objectives
+
+Prioritize memory bandwidth and locality, sequential autoregressive dependencies, quantization fidelity, training and attribution cost, and integration overhead. Assembly cannot remove memory or information-theoretic bottlenecks. Algebraic compression requires verified structure or an explicit approximation contract. Evolutionary search and general Shapley computation can be expensive; enforce budgets and measure amortization. Target CPU-only inference and supported adaptation, persistent factual learning, source-grounded research, verified mathematical operations, feature engineering and adaptive execution. General intelligence, superiority to frontier cloud models, and efficient large-model CPU training are unproven. Do not treat the number of documented components as evidence of capability.
+
+## 126. Controlled scientific evaluation
+
+For each candidate checkpoint and identical hardware, compare A: unchanged reference model/runtime; B: native Rust/assembly execution with equivalent semantics; C: B plus RustedDuck, CogC and validated mathematical/research capabilities; D: C plus adaptive routing, evolutionary learning and attribution. Use identical task sets, quality criteria, context and resource budgets where applicable; report changed capabilities and network access explicitly. Include a strong existing CPU inference baseline, warm and cold cache runs, fixed seeds where applicable, repeated measurements and uncertainty. Separate model-size effects from runtime effects. Ablate each subsystem independently. Measure verified task success, correct solutions per second, joules per correct solution where measurable, peak RAM, persistent bytes, time to first token, generation throughput, bytes moved, research citation fidelity, adaptation cost and retention. Count failed attempts, search, compilation, retrieval and verification overhead. Use held-out multilingual, coding, mathematical, tool-use and research tasks; prevent leakage. Establish target hardware and acceptance thresholds before claiming improvement. Report Pareto tradeoffs rather than a single unnormalized score.
+
+## 127. Integration and release gates
+
+Follow DEVELOPMENT.md reuse-first and canonical ownership. First establish reference model parity and CPU baselines, then shared typed kernels, capability integration, adaptive routing and measured learning. CROCRESEARCH.md specifies evidence-grounded research; CROCEVOLUTION.md v1.1 specifies TPOT-inspired evolution and higher-order/recursive attribution. Integrate their existing interfaces rather than duplicate them. Select the final model configuration only after comparative measurements and the full 100 GB deployment audit. Maintain no mandatory GPU, cloud inference, MCP or Python runtime; SSE2 fallback for supported native paths. The overarching objective is verified problem-solving capability per CPU operation, byte and joule, subject to task quality and resource constraints. Source audits, model selection, implementation, target-hardware thresholds and comparative benchmarks remain open.
