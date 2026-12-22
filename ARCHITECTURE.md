@@ -1,7 +1,7 @@
 # CrocMonster
 ## CPU-Native Bitwise Intelligence
 
-**Architecture and Research Concept — Version 0.4**  
+**Architecture and Research Concept — Version 0.5**  
 **Repository:** github.com/tonnestate/CrocMonster  
 **Author:** Björn Tonn  
 **Date:** December 2026  
@@ -265,7 +265,7 @@ The system consists of seven cooperating architectural layers.
 | CrocSoup | Model consolidation |
 | CrocCompile | Native machine-code generation |
 
-All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions. Sections 28–34 introduce CrocQuantum as a cross-cutting quantum-inspired algebraic execution layer. Sections 35–42 specify CrocCUDA, a CPU-native parallel execution and compatibility layer.
+All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions. Sections 28–34 introduce CrocQuantum as a cross-cutting quantum-inspired algebraic execution layer. Sections 35–42 specify CrocCUDA, a CPU-native parallel execution and compatibility layer. Sections 43–49 specify CrocCache and its proposed CrocALU interface.
 
 RustedDuck provides persistent storage and execution planning. PhysalisMe provides reusable algorithm discovery and optimization capabilities.
 
@@ -897,3 +897,75 @@ The research succeeds initially when supported parallel kernels can be translate
 Full CUDA API coverage, binary compatibility with arbitrary CUDA applications and GPU-equivalent throughput are not established. The design seeks resource efficiency through algorithmic changes, compressed computation and native CPU execution, not a guarantee of matching GPU hardware on arbitrary dense workloads.
 
 Version 0.4 documents the proposed architecture. External project capabilities and licenses remain pending audit. No implementation or benchmark result is claimed.
+
+## 43. CrocCache — Algebraic numerical cache
+
+CrocCache is a proposed compressed software cache for numerical and logical states. Its objective is to increase effective CPU cache capacity and reduce memory traffic without changing physical CPU cache hardware. It integrates QICE representation selection, RustedDuck persistence and execution planning, and CrocALU operations.
+
+The cache supports lossless representations of fixed-width integers and IEEE-754 floating-point bit patterns. Compression is selected per independently addressable block. No GPU or accelerator is required.
+
+## 44. XOR-relative numerical representation
+
+For a fixed-width word X_i and a shared reference word B, define D_i = B XOR X_i. Reconstruction is exact: X_i = B XOR D_i.
+
+XOR is a reversible transformation, not compression by itself. Compression arises when residuals admit a shorter representation, for example through common leading zeros, sparse changed bits or shared bit positions.
+
+For the 64-bit integer sequence 1024, 1025, 1027, 1031, choosing B = 1024 produces residuals 0, 1, 3, 7. These fit in three bits each.
+
+For N 64-bit words and residual width w, a simple block requires 8 + ceil(Nw/8) bytes before metadata, alignment and indexing. For N = 1024 and w = 4, this is 520 bytes versus 8192 bytes, approximately 15.75x idealized compression and 93.65% storage reduction. These are arithmetic estimates, not measured cache or execution improvements.
+
+A block must fall back to raw storage whenever the complete compressed representation is not beneficial.
+
+## 45. Block format and reference selection
+
+The proposed block contract includes word type, word width, element count, encoding identifier, reference value, residual width or bit-position mask, payload length and any necessary offset metadata. Specify byte order and bit order explicitly.
+
+Evaluate shared-reference fixed-width residual packing, sparse bit-position packing and raw blocks. Select the reference and encoding using total encoded size, access latency, update cost and expected operation mix. Reference selection must be bounded and deterministic where reproducibility is required.
+
+Fixed-width packed residuals permit indexed access without decoding preceding elements. Sparse bit-position encodings reconstruct residuals using a declared position map; optional BMI2 instructions may accelerate extraction and deposition, with a portable fallback.
+
+Updates that exceed the current residual width require safe repacking, a new block or raw fallback. Account for metadata, fragmentation, alignment, temporary buffers and concurrency overhead.
+
+## 46. Direct computation on encoded values
+
+For X = B XOR D_x and Y = B XOR D_y:
+
+X XOR Y = D_x XOR D_y.
+
+Equality is equivalent to D_x = D_y. Hamming distance is popcount(D_x XOR D_y). These identities are exact for equal-width words sharing the same reference. Different references require explicit reference correction or reconstruction.
+
+For an output reference C, the encoded XOR result is C XOR D_x XOR D_y when the input references coincide. Output representation and width must therefore be chosen explicitly.
+
+Ordinary integer addition, multiplication, ordering and IEEE-754 arithmetic do not generally commute with XOR encoding. Implement correct reconstruction fallbacks first. Investigate bitplane and bit-serial arithmetic with explicit carry propagation and verified semantics before claiming direct arithmetic benefits.
+
+For floating-point data, XOR operates on raw IEEE-754 bit patterns, not numerical values. Preserve signed zero, infinities, subnormals and NaN payloads during lossless storage and reconstruction. Bitwise equality is distinct from floating-point numerical equality.
+
+## 47. Compression research foundations
+
+Brotli provides inspiration through dictionary reuse, backward references and entropy coding, but its general stream format is not the proposed random-access cache format. Reference: RFC 7932, https://www.rfc-editor.org/rfc/rfc7932
+
+Gorilla uses XOR differences between successive floating-point bit patterns and encodes significant bit windows for time-series compression. CrocCache investigates independently addressable shared-reference blocks and direct operations on residuals rather than requiring sequential reconstruction. Reference: Pelkonen et al., Gorilla: A Fast, Scalable, In-Memory Time Series Database, PVLDB 2015, https://www.vldb.org/pvldb/vol8/p1816-teller.pdf
+
+The novelty of the proposed combination must be assessed against existing compressed databases, frame-of-reference encodings, bitpacking and compressed-domain execution. XOR compression itself is not a new invention.
+
+## 48. CrocALU integration and native execution
+
+CrocALU is a proposed typed virtual arithmetic and logical instruction interface, lowered by CrocCompile into Rust and native assembly. Initial CrocCache operations include encode, indexed decode, XOR, bitwise equality, Hamming distance and block update.
+
+QICE selects representations; RustedDuck tracks block versions, dependencies and cache residency; CrocALU dispatches encoded or reconstructed execution; PhysalisMe searches for validated optimizations. No additional database is introduced.
+
+Use scalar Rust as the correctness reference and SSE2 as the baseline SIMD implementation. Optional POPCNT, BMI2 and newer SIMD paths require runtime feature detection. Optimize for cache-line utilization, memory traffic, register pressure and measured latency rather than compression ratio alone.
+
+CrocCache does not control physical cache placement directly. Cache residency is a hardware-dependent outcome of working-set size, access patterns and competing activity.
+
+## 49. Validation and research milestones
+
+First audit existing QICE and RustedDuck compression, bitpacking and cache implementations. Reuse compatible components rather than creating duplicate infrastructure.
+
+Required experiments compare raw storage, conventional bitpacking and XOR-relative blocks on correlated and uncorrelated integer and floating-point datasets, model states and intermediate computation buffers.
+
+Measure complete encoded size, random and sequential access latency, update cost, compression and reconstruction throughput, cache misses where available, peak memory and end-to-end execution time. Compare direct residual-domain XOR, equality and Hamming distance against decoded reference execution. Test all residual widths, block boundaries, arbitrary bit patterns and floating-point special values.
+
+Formal verification targets include exact reconstruction, packed indexing, shared-reference identities and semantics-preserving native lowering. Any proposed arithmetic extension requires separate correctness evidence.
+
+Version 0.5 specifies a research design, not an implemented cache or demonstrated performance gain. CrocCache is successful only where total memory and execution costs improve at preserved computational semantics. CPU-only operation remains mandatory.
