@@ -1,7 +1,7 @@
 # CrocMonster
 ## CPU-Native Bitwise Intelligence
 
-**Architecture and Research Concept — Version 0.1**  
+**Architecture and Research Concept — Version 0.2**  
 **Repository:** github.com/tonnestate/CrocMonster  
 **Author:** Björn Tonn  
 **Date:** December 2026  
@@ -265,7 +265,7 @@ The system consists of seven cooperating architectural layers.
 | CrocSoup | Model consolidation |
 | CrocCompile | Native machine-code generation |
 
-All layers operate through a shared binary intermediate representation.
+All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions.
 
 RustedDuck provides persistent storage and execution planning. PhysalisMe provides reusable algorithm discovery and optimization capabilities.
 
@@ -504,7 +504,7 @@ Results must distinguish single-instance latency from batch throughput.
 - Audit RustedDuck, PhysalisMe and PNP-001.
 - Identify reusable components.
 - Establish scientific reference implementations.
-- Define the binary intermediate representation.
+- Define the binary intermediate representation and audit QICE, ACE and existing mathematical kernels before implementing replacements.
 
 ### Phase 2 — Native computational kernel
 
@@ -575,3 +575,111 @@ The central research contribution is the investigation of a fully discrete learn
 The objective is not simply to make existing artificial intelligence smaller.
 
 The objective is to develop artificial intelligence around the computational primitives already present in conventional processors.
+
+## 19. QICE — Compressed computational representation
+
+QICE is a candidate foundation for representing learned computational structures without expanding every gate or tensor element. Prior internal research discussions identify GF(2)/GF(3) factorization, Walsh-Hadamard transforms, XOR residuals, Kronecker factorization, adaptive bitmaps and tile selection. These capabilities must be audited against the existing source before integration; their availability and performance are not independently established by this specification.
+
+A binary linear block may be represented as A = UV ⊕ R over GF(2), where U and V are factors and R is a residual. Its action is evaluated as A x = U(Vx) ⊕ Rx. For an m-by-n matrix and inner rank r, the factor storage is r(m+n) bits plus residual and metadata, rather than mn bits. Compression is beneficial only when the complete representation and execution costs are lower.
+
+GF(3) blocks use modular addition and multiplication, not XOR as a substitute for ternary addition. Two-bit encodings must define and reject invalid states.
+
+Nonlinear blocks retain explicit Boolean circuits, lookup tables or certified decompositions. No assumption is made that arbitrary learned functions have compact factorizations.
+
+The planner selects representations using measured storage, execution, update and decoding costs. Training should operate on factors and residuals directly wherever correctness and task quality permit.
+
+## 20. Computation elimination and RustedDuck reuse
+
+The first optimization objective is to eliminate unnecessary work, rather than merely execute it faster. Candidate existing RustedDuck modules identified in prior discussions include observable.rs, composition.rs, basis.rs, quotient.rs, substitution.rs, tensor.rs, reduce.rs, semantic.rs, simd.rs and execution_cache.rs. These names are audit leads, not verified current interfaces.
+
+Exact state reduction requires observational equivalence for all supported downstream operations. Cache keys must include model version, input state and relevant knowledge dependencies. Changes invalidate affected entries only. Approximate reductions require explicit error measurement and must not be presented as exact equivalences.
+
+### 20.1 Selection moments
+
+For v_i = a + bi + c binom(i,2), define M_j = sum over selected i of binom(i,j), for j = 0,1,2. Then the selected sum equals a M_0 + b M_1 + c M_2 exactly.
+
+This illustrates how a structured computation can be replaced by sufficient statistics derived from selection bitmaps. Prior discussions report a SelectionMoments implementation; its source, tests and instruction counts must be reproduced before relying on them.
+
+### 20.2 Hardware mapping
+
+| Operation | Candidate instructions |
+|---|---|
+| GF(2) arithmetic | XOR, AND |
+| Walsh-Hadamard butterflies | ADD, SUB, packed integer SIMD |
+| Hamming similarity | XOR, POPCNT or software fallback |
+| Packed integer products | PMADDWD / VPMADDWD where applicable |
+| Bitmap extraction/deposition | PEXT, PDEP |
+| Selection | AND, TEST, CMOV |
+| Packing | SHL, SHR, OR |
+
+SSE2 remains the baseline. POPCNT, BMI1/TZCNT, BMI2/PEXT/PDEP and AVX-family instructions require feature detection. Instruction availability does not imply superior throughput. Integer transforms must specify overflow behavior and accumulator widths.
+
+## 21. ACE — Persistent algorithmic intelligence
+
+ACE is the proposed capability layer for storing reusable executable knowledge. It maintains typed program interfaces, preconditions, postconditions, dependencies, provenance, resource budgets, validation results and optional formal certificates.
+
+CrocReason retrieves applicable capabilities from RustedDuck, composes them into bounded execution plans and invokes CrocLogic. PhysalisMe searches for improved implementations. Exact replacements require equivalence evidence; approximate capabilities require task-specific validation.
+
+Speculative execution is permitted only with bounded resources and isolated state. Unvalidated results cannot modify persistent knowledge. Cache invalidation follows dependency and model-version changes.
+
+## 22. CrocSoup — Delta learning and consolidation
+
+For a fixed topology and canonical binary encoding, a checkpoint M can be represented relative to a base B by D = B XOR M. Reconstruction is exact: M = B XOR D. Sparse deltas may be stored as indexed bit changes or compressed bitmaps. This is a storage and update representation, not by itself a learning algorithm or a binary equivalent of LoRA.
+
+Training proposes bounded mutations to factors, residuals, truth tables or circuit structure, evaluates the affected dependency cone and accepts changes according to validation loss and resource cost. Topology changes require separately versioned graph edits.
+
+CrocSoup aligns compatible checkpoints, proposes majority merges or validated combinations of nonconflicting deltas, and tests the resulting complete model. XOR of overlapping deltas can cancel changes and is not a generally valid merge rule. Preserve the base checkpoint and support rollback.
+
+Prior SOUP discussions also identify layer streaming, distillation, reinforcement learning with verifiable rewards (RLVR), adapter merging, speculative decoding, ZOMBIE, GEPA and SkillOpt as research leads. Their exact implementations and references must be audited before adoption. External teacher models are optional offline sources of training examples; no teacher, GPU or cloud service may be required by the core training pipeline.
+
+## 23. Three-level superoptimization
+
+1. Mathematical: QICE and applicable PNP-001 results eliminate, factor or simplify computations.
+2. Algorithmic: PhysalisMe and ACE discover, compose and optimize reusable programs.
+3. Instruction-level: CrocCompile and RustedDuck select instructions, allocate registers and optimize scheduling.
+
+AlphaDev and SuperCoder are prior research leads for machine-level optimization. Exact candidate rewrites must be checked against a reference implementation or formal equivalence procedure. Benchmark on the actual target CPU, including memory traffic and compilation overhead. Generated native code must be validated and executed with appropriate memory protection and bounded resources.
+
+## 24. Integrated execution and training contract
+
+The architecture combines CrocEncode, CrocReason, CrocLearn, CrocSoup, ACE and PhysalisMe above the QICE representation and RustedDuck persistence/execution layer. PNP-001 contributes only individually established applicable mathematical transformations. CrocCompile lowers verified or validated graphs to CrocLogic kernels.
+
+The CPU-only learning loop is:
+
+1. Encode training examples and retrieve relevant knowledge.
+2. Select an existing capability or initialize a bounded candidate.
+3. Propose a discrete mutation in the compressed representation.
+4. Evaluate affected dependencies using native CPU kernels.
+5. Score task error, execution cost and memory.
+6. Validate accepted changes against held-out and replay examples.
+7. Persist the delta, dependencies and evaluation evidence.
+8. Consolidate compatible checkpoints periodically and retain rollback.
+
+Streaming loads only required blocks where possible. Measure peak resident memory including caches, graph metadata, training state and temporary buffers, not just serialized model size.
+
+## 25. Reuse-first implementation gates
+
+Before new implementation, inventory QICE, ACE, RustedDuck, PhysalisMe and PNP-001. Record repository, commit, file, interface, license, tests and measured resource costs for each reusable component. Distinguish verified implementations from prior design notes. Do not duplicate existing functionality or introduce an additional database.
+
+The first experimental milestone is a small CPU-only learner with a scalar reference, SSE2 execution, exact checkpoint reconstruction and reproducible training. Then compare dense and compressed representations, incremental and full reevaluation, and merged and unmerged models. Language generation is a later milestone, not a prerequisite for demonstrating the kernel.
+
+## 26. Additional evaluation criteria
+
+| Experiment | Required comparison |
+|---|---|
+| QICE execution | Dense versus compressed execution at identical outputs |
+| Incremental training | Full versus dependency-local evaluation |
+| Delta checkpoints | Full checkpoint versus sparse delta, including reconstruction |
+| CrocSoup | Individual models versus merged model on held-out tasks |
+| ACE reuse | Cold synthesis versus reuse of validated capabilities |
+| Superoptimization | Reference Rust versus optimized native kernel |
+| Streaming | Peak memory, latency and I/O versus resident execution |
+| CPU-only operation | End-to-end training and inference on baseline hardware without accelerator dependencies |
+
+Report dataset splits, seeds, compiler flags, CPU model, thread count, wall time, peak memory and accuracy. Include unsuccessful experiments. No universal speedup, compactness or general reasoning guarantee is assumed.
+
+## 27. Research status and limitations
+
+Version 0.2 extends the architecture using prior internal research discussions. QICE, ACE, SelectionMoments and named RustedDuck modules are reuse candidates pending source-level audit. The proposed integration, discrete credit assignment, compressed training, model fusion and general language generation are not demonstrated results. CPU-only operation is a mandatory design constraint; competitive training cost and model quality remain empirical questions.
+
+No general resolution of P versus NP is required by this architecture. The original scientific references in section 3 are retained; additional research leads in this extension require bibliographic and source verification before publication as a scientific paper.
