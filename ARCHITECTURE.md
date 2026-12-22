@@ -1,7 +1,7 @@
 # CrocMonster
 ## CPU-Native Bitwise Intelligence
 
-**Architecture and Research Concept — Version 1.2**  
+**Architecture and Research Concept — Version 1.3**  
 **Repository:** github.com/tonnestate/CrocMonster  
 **Author:** Björn Tonn  
 **Date:** December 2026  
@@ -1554,3 +1554,33 @@ All stages share semantic contracts and capability ownership. Exact proofs, appr
 Prioritize a minimal typed IR and a small verified rewrite set; then compare e-graph extraction, persistent reuse, I/O-aware scheduling and incremental updates through ablation experiments. Measure compilation time, graph growth, peak RAM, deployment footprint, memory traffic, latency, throughput, quality and amortization. Include adverse cases where optimization is more expensive than execution.
 
 Version 1.2 is an architectural research specification. The cited literature leads require bibliographic and source-level audit, and library choices remain open. No implementation, measured speedup, exhaustive novelty claim or universal optimality is established. DEVELOPMENT.md remains binding; no additional database or independent duplicate compiler is introduced.
+
+## 110. CogC — Capacity-aware cognitive frontend
+
+Reuse https://github.com/tonnestate/CogC, Apache-2.0, experimental v0.2.1, as the cognitive frontend for CrocCore. The existing dependency-free Python reference and canonical skill define context compilation, not a new database or independent agent runtime. Audit source, revision, license and tests before native Rust integration under DEVELOPMENT.md.
+
+CogC transforms assembled task state, evidence, constraints, memory and procedures into a capacity-aware working packet. Its Cognitive Intermediate Representation (CIR) describes cognitive state; CrocIR describes typed mathematical computation. Preserve this distinction and define a typed bridge for validated executable requests.
+
+## 111. Context fidelity and bounded working state
+
+Preserve C0–C5 criticality, mandatory C0/C1 information, exact critical numbers and identifiers, provenance, reversible source handles, deterministic deduplication and compression receipts. Duplicate sources inherit the strongest criticality across origins. Retain original material in RustedDuck with versioned references and access controls. Fidelity gates must reject missing mandatory fields; if mandatory context exceeds capacity, report overflow and use bounded staged processing or an explicit fallback rather than silently truncating.
+
+Use the actual CrocCore tokenizer and context configuration to budget prompt, generation and special tokens. CogC does not extend BitNet's native attention window or guarantee that compressed information is sufficient for every task.
+
+## 112. Cognitive and mathematical compression
+
+Connect CogC to the existing compression hierarchy: cognitive context selection (CogC), algebraic structure (QICE), semantic state reduction (PNP), operator reduction (CrocPhysics), and physical representation (ACG/CrocCache). The shared research objective is minimizing representation and computation costs subject to required fidelity. Exact mathematical equivalence and empirical cognitive decision fidelity are different contracts. Do not infer a general decision-preserving compression theorem from the analogy.
+
+Pipeline: RustedDuck assembled state -> CogC/CIR -> CrocCore -> validated typed capability requests -> CrocIR -> native CPU execution. Return verified results and provenance to the working state. Reuse ACE procedures instead of replaying historical trajectories where their contracts apply.
+
+## 113. Adaptive cognitive learning
+
+Investigate the CogC repository's documented research foundations: LLMLingua, LLMLingua-2, LongLLMLingua, ACON, Agent Workflow Memory, Agent Memory Distillation, Letta and Mem0. Audit primary sources via the existing research-foundations reference before implementation.
+
+Connect compression-failure evidence to CrocLearn and CrocTune without conflating context-policy updates with neural weight updates. Learn target-specific policies from authorized labeled outcomes, retain protected constraints, and validate on held-out tasks. PhysalisMe may optimize bounded policy choices; RustedDuck stores versioned receipts, evidence and validated procedures. No mandatory external teacher or GPU.
+
+## 114. Integration gates and limitations
+
+Compare raw context, ordinary summaries and CogC using identical target models, tasks and acceptance tests. Measure verified task success, critical-field retention, source resolution, retries, token count, latency, peak RAM, total CPU cost and escalation or fallback frequency. Include adversarial omissions, conflicting evidence, oversized mandatory context and tokenizer mismatch. Require reference parity for the native port and empirical evidence before enabling lossy compression by default.
+
+CogC README reports implemented and tested deterministic mechanics, but downstream intelligence gains remain unproven. No source-level audit, native port or benchmark is established by this architecture update. Preserve the 100 GB deployment cap, CPU-only requirement, canonical capability ownership and single persistence infrastructure. No additional database or duplicate context compiler.
