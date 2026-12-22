@@ -1,7 +1,7 @@
 # CrocMonster
 ## CPU-Native Bitwise Intelligence
 
-**Architecture and Research Concept — Version 1.3**  
+**Architecture and Research Concept — Version 1.4**  
 **Repository:** github.com/tonnestate/CrocMonster  
 **Author:** Björn Tonn  
 **Date:** December 2026  
@@ -1584,3 +1584,48 @@ Connect compression-failure evidence to CrocLearn and CrocTune without conflatin
 Compare raw context, ordinary summaries and CogC using identical target models, tasks and acceptance tests. Measure verified task success, critical-field retention, source resolution, retries, token count, latency, peak RAM, total CPU cost and escalation or fallback frequency. Include adversarial omissions, conflicting evidence, oversized mandatory context and tokenizer mismatch. Require reference parity for the native port and empirical evidence before enabling lossy compression by default.
 
 CogC README reports implemented and tested deterministic mechanics, but downstream intelligence gains remain unproven. No source-level audit, native port or benchmark is established by this architecture update. Preserve the 100 GB deployment cap, CPU-only requirement, canonical capability ownership and single persistence infrastructure. No additional database or duplicate context compiler.
+
+## 115. Classical machine learning as a shared capability layer
+
+Use scikit-learn (https://scikit-learn.org/) as a scientific and behavioral reference for CPU-native classical learning. Do not require Python or scikit-learn in the final runtime. Audit existing internal capabilities, Linfa (https://github.com/rust-ml/linfa) and SmartCore (https://github.com/smartcorelib/smartcore) before implementing anything. Apply DEVELOPMENT.md canonical ownership and reuse-first rules. Classical ML is a shared capability family, not a separate database or duplicated mathematical engine.
+
+| Method | Candidate application |
+|---|---|
+| Decision trees | Interpretable strategy selection |
+| Random forests and gradient boosting | Execution-cost and strategy prediction |
+| SGDClassifier / SGDRegressor | Incremental policy-support models |
+| IncrementalPCA / TruncatedSVD | Feature and low-rank representation reduction |
+| MiniBatchKMeans | Recurring workload and state clustering |
+| Gaussian processes | Uncertainty-aware bounded optimization |
+| Isolation Forest | Anomaly detection |
+| Nearest neighbors | Retrieval of similar validated execution plans |
+| Small MLPs | Specialized learned predictors |
+| Feature selection | Removal of irrelevant input dimensions |
+
+These are candidate applications, not validated performance claims. Verify numerical contracts, data requirements, licensing and actual implementation support.
+
+## 116. Incremental and resource-aware learning
+
+Use scikit-learn partial_fit semantics as a reference where supported by the selected estimator. Not all estimators support incremental updates; distinguish partial_fit, warm starts, batch refitting and genuine online learning. Preserve feature schemas, class vocabularies, normalization state, model versions and reproducibility. CrocLearn manages update policies; CrocTune manages neural weight adaptation; RustedDuck persists authorized observations and validated model snapshots.
+
+CrocScheduler may learn execution-cost predictions from workload shape, representation, hardware profile, core count, SIMD features, memory traffic and measured runtime. CrocBounds enforces hard resource and correctness constraints independently of predictions. Compare learned scheduling with deterministic heuristics; retain safe fallback, bounded exploration, drift detection and rollback. Avoid training on biased measurements without accounting for workload and hardware changes.
+
+## 117. Reinforcement learning and executable macro-neurons
+
+Research inspiration: Emergence of Locomotion Behaviours in Rich Environments (https://arxiv.org/abs/1707.02286). Transfer the principle of learning action selection from evaluated outcomes, not the physical locomotion model itself. Represent existing validated algorithms, solvers, classical estimators, database operators and neural models as typed executable capabilities (macro-neurons in the architectural metaphor). They are not necessarily differentiable neural units.
+
+A bounded policy observes CogC/CIR task state, selects admissible capabilities and parameters, executes through CrocIR and native CPU kernels, and receives verified outcome feedback. Define state, action space, transition, reward, episode termination and resource limits explicitly. Use contextual bandits for independent decisions where appropriate; investigate sequential reinforcement learning only when delayed consequences require it. Scikit-learn is not a complete reinforcement-learning framework.
+
+Reward may combine verified task quality, latency, memory traffic and energy with normalized weights. Correctness, permissions and resource limits are hard gates, not penalties that can be traded away. Train a small policy independently of frozen BitNet weights initially. No arbitrary code execution or unbounded autonomous mutation.
+
+## 118. Unified adaptive learning architecture
+
+Integrate five complementary learning mechanisms: neural parameter learning (CrocTune/BitNet), statistical learning (classical ML), reinforcement learning (adaptive capability policy), algorithmic learning (PhysalisMe), and cognitive context-policy learning (CogC). CrocLearn coordinates lifecycle and evaluation; CrocSoup consolidates compatible model updates; ACE retains validated procedures; RustedDuck provides shared persistence. CrocALU, CrocCompile and CrocScheduler execute shared typed kernels. Preserve canonical ownership and avoid a second compiler, training engine or database.
+
+Pipeline: CogC/RustedDuck state -> adaptive policy -> admissible capability selection -> CrocIR -> native CPU execution -> verification and measured reward -> bounded learning update -> versioned persistence and regression gate. Neural weight updates are optional for structural policy learning.
+
+## 119. Evaluation and implementation gates
+
+Audit scikit-learn reference estimators, Rust libraries and internal implementations. Start with a small deterministic strategy-selection baseline and an incremental CPU predictor. Compare prediction error, verified task success, end-to-end latency, training cost, peak RAM, energy, retention and policy overhead against fixed heuristics and frozen-model baselines. Separate offline training, online updates and held-out evaluation; prevent leakage and reward exploitation. Test workload drift, hardware changes, failed actions and rollback. Only promote policies that preserve required quality and improve measured objectives.
+
+All new production code remains Rust/native assembly where justified. Preserve CPU-only operation, SSE2 fallback, the 100 GB persistent deployment limit and DEVELOPMENT.md reuse-first gates. The cited locomotion work and classical ML methods motivate experiments; they do not prove emergent general intelligence or CPU training efficiency. Source audits, implementation and benchmarks remain open.
