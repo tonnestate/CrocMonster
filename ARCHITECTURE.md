@@ -1,7 +1,7 @@
 # CrocMonster
 ## CPU-Native Bitwise Intelligence
 
-**Architecture and Research Concept — Version 1.0**  
+**Architecture and Research Concept — Version 1.1**  
 **Repository:** github.com/tonnestate/CrocMonster  
 **Author:** Björn Tonn  
 **Date:** December 2026  
@@ -1395,3 +1395,74 @@ Version 1.0 consolidates the research specification into a pretrained, adaptable
 Benchmark against optimized conventional CPU inference and adaptation, with ablations for extraction, compression, streaming, knowledge retrieval and executable capabilities. Report complete deployment size, peak RAM, temporary training storage, latency, throughput, task quality, training time and amortization.
 
 Version 1.0 denotes the architecture document, not a production-ready model release. The teacher model, exact hardware targets, RAM limit, quality thresholds, source reuse inventory and practical CPU training performance remain unresolved. No implementation, measured speedup, successful capability extraction or universal replacement of neural computation is claimed.
+
+## 92. CrocScheduler — Adaptive core-bound execution
+
+CrocMonster starts with a persistent coordinator and dynamically assigns computational blocks to CPU workers. The coordinator owns scheduling and shared model-context coordination; workers execute native CrocALU kernels. Model state is not duplicated per worker. The coordinator may itself execute work when beneficial.
+
+Use operating-system thread affinity on Linux and Windows, subject to available CPU sets and permissions. Maintain a bounded pool of parked workers, activating and parking them according to workload. This controls software participation, not physical core power states. Respect OS scheduling, heterogeneous cores, simultaneous multithreading, thermal constraints and other processes. Do not assume exclusive access to hardware or a universally shared L3 cache.
+
+## 93. CrocHAL — Hardware discovery and dispatch
+
+Discover logical and physical processor topology, available affinity masks, cache topology, NUMA nodes and supported instruction sets. On x86-64 use CPUID and applicable OS state checks including OSXSAVE/XGETBV before enabling AVX-family kernels. SSE2 remains the baseline; POPCNT, BMI2, AVX2 and AVX-512 are optional. Provide portable scalar Rust reference implementations.
+
+Measure representative kernel throughput, memory bandwidth, synchronization and locality costs. Version hardware profiles and invalidate them when relevant CPU, OS, compiler or runtime conditions change. Avoid assuming that wider SIMD or additional workers always improve performance.
+
+## 94. Mathematical task decomposition and load balancing
+
+Use PNP-derived dependency analysis, QICE representations, CrocPhysics reductions and CrocBounds resource contracts to construct typed task graphs. Schedule independent tasks concurrently; preserve dependencies and declared arithmetic semantics. Support bounded queues, locality-aware work stealing, NUMA-aware allocation and backpressure. Prefer coarse blocks over dispatching individual machine instructions.
+
+Activate additional workers only when the estimated parallel execution time plus synchronization, transfer and scheduling overhead improves the relevant objective relative to serial execution. Include critical path, memory bandwidth, cache contention, worker wake-up, energy and resource budgets. Use hysteresis to avoid oscillation and measure prediction error. Provide deterministic reference scheduling for validation. Avoid nested oversubscription with external numerical libraries.
+
+## 95. CrocALU virtual instruction set and native assembly
+
+CrocALU is a typed mathematical virtual ISA, not a replacement physical processor. Define operands, widths, layouts, effects, aliasing, arithmetic semantics and preconditions for each instruction.
+
+| Virtual operation | Candidate native lowering |
+|---|---|
+| BXOR | XOR, PXOR or supported vector XOR |
+| BAND | AND, PAND or supported vector AND |
+| HAMMING | XOR and POPCNT, with software fallback |
+| PHASE | XOR and masks for supported binary phase encodings |
+| WHT | ADD/SUB butterflies and SIMD |
+| PROJECT | Masks and shifts for coordinate projections; general projections require appropriate kernels |
+| FACTOR | Specialized algebraic factorization kernels |
+| QUOTIENT | Verified residual-state reduction kernels |
+| MOMENT | Selection-moment kernels using integer arithmetic and optional POPCNT |
+| REUSE | Validated lookup and dependency-aware retrieval |
+| SPAWN | Runtime task submission |
+| SYNC | Runtime dependency synchronization and appropriate atomics |
+
+Rust manages memory, ownership, scheduling, persistence and kernel dispatch. Native assembly or Rust intrinsics implement measured hot paths. SPAWN and SYNC are runtime operations, not single CPU instructions. Preserve platform ABI, register preservation, stack alignment, memory bounds and arithmetic contracts on Windows and Linux.
+
+## 96. Register-resident mathematical execution
+
+Use bit-packed and bitsliced representations where appropriate. A 64-bit scalar register can hold 64 binary lanes; SSE2, AVX2 and AVX-512 registers can hold 128, 256 and 512 binary lanes respectively. These are representation capacities, not independent general-purpose processors or guaranteed throughput multipliers.
+
+Eight workers with 256-bit registers can conceptually represent 2048 binary lanes across one register per worker, subject to independent work and hardware support. This does not imply GPU-equivalent performance.
+
+Fuse compatible operations, preserve live intermediate values in registers, reduce spills and avoid unnecessary decoding. Use graph-native liveness and register allocation. Account for transposition, packing, register pressure, instruction dependencies, cache misses and memory traffic. Compare against optimized conventional CPU kernels.
+
+## 97. CrocJIT — Native code generation
+
+CrocJIT extends CrocCompile with optional runtime specialization. Pipeline: mathematical representation -> verified algebraic reduction -> typed CrocALU IR -> instruction selection and superoptimization -> native code generation -> validation -> execution -> measured reuse.
+
+Audit existing Rust-based code generation facilities, including dynasmrt, before implementing an emitter. Prefer precompiled kernels for common operations and use JIT only where specialization amortizes compilation and validation costs. Maintain a non-JIT fallback.
+
+Generate code from constrained typed IR rather than executing arbitrary model-generated assembly. Validate instruction features, control flow, memory accesses, ABI and resource limits. Enforce write-xor-execute memory permissions, platform executable-memory policies and instruction-cache synchronization where required. Use isolation for experimental kernels; testing alone is not proof of arbitrary machine-code safety. Do not execute untrusted cached machine code without appropriate validation.
+
+## 98. Adaptive instruction synthesis and persistent optimization
+
+PhysalisMe searches for equivalent or explicitly approximate instruction sequences under declared contracts. Exact transformations require suitable proof or translation validation; approximate transformations require quality and numerical-error evaluation. Compare actual cycles, memory traffic, code size and total execution cost, not instruction count alone.
+
+ACE and RustedDuck retain validated IR, specialization parameters, provenance, verification records, hardware profiles and benchmark results. Native code caches are optional and keyed by ISA features, ABI, runtime version, semantic contracts and dependencies. Invalidate incompatible artifacts and regenerate from validated IR. Account for code-cache storage within the 100 GB deployment limit.
+
+The scheduler may learn bounded execution policies from observed workloads: worker count, tile size, affinity, kernel choice and representation. Preserve safety constraints and fallback paths; learned policies cannot override verification or resource limits.
+
+## 99. Integrated execution and validation gates
+
+CrocHAL discovers hardware; CrocBounds evaluates costs; CrocScheduler assigns dependency-aware blocks; CrocStream and CrocCache manage working sets; CrocALU and CrocJIT execute native kernels; PhysalisMe and ACE optimize and retain validated plans. CrocCore and extracted capabilities share this execution infrastructure.
+
+Reuse-first audit existing RustedDuck assembly, SIMD, scheduling and execution-cache implementations before adding modules. Benchmark scalar and SSE2 reference paths, optional ISA extensions, static versus adaptive worker allocation, locality-aware scheduling, register fusion, precompiled versus JIT kernels and cold versus warm execution. Include bandwidth-bound, serial, irregular and small workloads. Measure end-to-end inference and adaptation, not only isolated bit operations.
+
+Version 1.1 specifies adaptive CPU execution, not a new physical processor or operating-system kernel. No GPU-equivalent throughput, autonomous safe machine-code synthesis or measured multicore scaling is claimed. The 100 GB deployment cap, CPU-only adaptation path, single persistence layer and previous validation requirements remain binding. CrocScheduler, CrocHAL and CrocJIT are integrated architectural responsibilities, not mandatory separate services.
