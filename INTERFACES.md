@@ -80,7 +80,7 @@ An error or cancellation before step 4 leaves no durable change.
 
 | Item | Decision needed |
 |---|---|
-| RustedDuck dependency | Merge the integration branch or keep a fixed commit |
+| RustedDuck dependency | Revision decided (newest, `d80fcd0e`); access and licence terms remain open |
 | Private RustedDuck modules | Which narrow functions to export |
 | CrocMemory | Which of its two documented meanings keeps the name |
 | Tokenizer | Model family and vocabulary |

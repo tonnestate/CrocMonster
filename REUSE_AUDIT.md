@@ -38,6 +38,8 @@ All 13 architecture documents were read in full. Sources were then compared by c
 
 "Validated" means the module tests passed. It is no statement about speed.
 
+This RustedDuck version has already been tuned. CrocMonster uses its optimised paths as they are and does not rebuild them. The audit runs checked results only; they did not record which internal path was taken.
+
 ## 3. Formal results
 
 - **QuantumMorpher:** `VERIFICATION.txt` records a clean Lean run with standard axioms. This covers the source hash named there. The copy in PNP-001 is a different file and was not rebuilt.
@@ -73,7 +75,7 @@ Some titles cited in the architecture differ from the PNP-001 files, for example
 
 ## 5. Gaps and blockers
 
-1. **RustedDuck revision:** the native kernels are missing from `main` (`ae0eddf3`). CrocMonster must pin the integration commit until the branches are merged.
+1. **RustedDuck revision:** decided by the owner on 2026-12-22: use the newest version. That is `d80fcd0e` on `integrate/tests-20261210`. `main` (`ae0eddf3`) is one day newer but adds only a document and lacks 31 commits, including the native kernels.
 2. **Licence:** RustedDuck is private and proprietary, while CrocMonster is public. The public repository may refer to it but must not contain its code.
 3. **Licences not detected:** PhysalisMe, PNP-001, YM-001, FruitStack-Eval and ZOMBIE. No code may be copied from them before this is settled.
 4. **Windows and SSE2:** neither configuration was built or tested.

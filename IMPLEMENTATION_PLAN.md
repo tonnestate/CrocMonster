@@ -16,9 +16,9 @@ This uses the existing `BitVector` and `DurableDatabase`. It tests ownership, ex
 
 | Step | Work | Depends on | Done when |
 |---|---|---|---|
-| M0 | Fix the RustedDuck revision and dependency route; settle licence terms | owner decision | A clean checkout builds against one named commit |
+| M0 | Use RustedDuck `d80fcd0e` (newest, decided); set up the dependency; settle licence terms | owner decision on licence | A clean checkout builds against one named commit |
 | M1 | Portable end-to-end foundation | M0 | All M1 checks below pass on Linux |
-| M2 | SSE2 backend behind the same operation | M1 | Results equal portable Rust; benchmark recorded |
+| M2 | SSE2 backend in RustedDuck as handwritten assembly | M1 | Results equal portable Rust; path counters prove the native path ran; benchmark recorded |
 | M3 | Windows build and persistence | M1 | M1 checks pass on Windows, including interrupted writes |
 | M4 | Hardware profile, bounds and first CrocSelect rule | M2 | Selection works within limits and is compared with a fixed choice |
 | M5 | CrocSymbol, CrocGraph and CrocAtlas over existing RustedDuck functions | M1 | Exact expansion and sourced candidates are tested |
@@ -51,6 +51,9 @@ The QICE and ACG audit must finish before any compression work. PhysalisMe stays
 
 ## 4. Benchmark rules
 
+- RustedDuck's existing performance gate applies to every new or changed kernel.
+- Reuse the tuned RustedDuck paths. Do not add a second implementation in CrocMonster.
+- Prove with path counters that the intended path ran; a correct result alone is not enough.
 - Benchmark only after the correctness checks pass.
 - Record the commit, CPU, compiler, build flags, input sizes, number of runs, median and spread.
 - Compare M2 with portable Rust on the same machine. Report execution and persistence time separately.

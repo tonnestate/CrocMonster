@@ -614,7 +614,7 @@ note = "Must consume algebra.gf2.* and algebra.gf3.*, never own copies."
 
 [[capability]]
 id = "algebra.gf2.and-popcount"
-owner = "CrocALU"
+owner = "RustedDuck"
 interface = "to be defined"
 domain = "GF(2)^n"
 input = "two BitVectors"
@@ -631,7 +631,7 @@ note = "Extend the RustedDuck owner. First gap to close."
 
 [[capability]]
 id = "execution.sse2-kernels"
-owner = "CrocHAL"
+owner = "RustedDuck"
 interface = "to be defined"
 domain = "word operations"
 input = "u64 slices"
