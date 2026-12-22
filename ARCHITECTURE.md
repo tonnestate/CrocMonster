@@ -1,7 +1,7 @@
 # CrocMonster
 ## CPU-Native Bitwise Intelligence
 
-**Architecture and Research Concept — Version 0.2**  
+**Architecture and Research Concept — Version 0.3**  
 **Repository:** github.com/tonnestate/CrocMonster  
 **Author:** Björn Tonn  
 **Date:** December 2026  
@@ -265,7 +265,7 @@ The system consists of seven cooperating architectural layers.
 | CrocSoup | Model consolidation |
 | CrocCompile | Native machine-code generation |
 
-All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions.
+All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions. Sections 28–34 introduce CrocQuantum as a cross-cutting quantum-inspired algebraic execution layer.
 
 RustedDuck provides persistent storage and execution planning. PhysalisMe provides reusable algorithm discovery and optimization capabilities.
 
@@ -683,3 +683,136 @@ Report dataset splits, seeds, compiler flags, CPU model, thread count, wall time
 Version 0.2 extends the architecture using prior internal research discussions. QICE, ACE, SelectionMoments and named RustedDuck modules are reuse candidates pending source-level audit. The proposed integration, discrete credit assignment, compressed training, model fusion and general language generation are not demonstrated results. CPU-only operation is a mandatory design constraint; competitive training cost and model quality remain empirical questions.
 
 No general resolution of P versus NP is required by this architecture. The original scientific references in section 3 are retained; additional research leads in this extension require bibliographic and source verification before publication as a scientific paper.
+
+## 28. CrocQuantum — Quantum-inspired CPU-native computation
+
+CrocQuantum integrates selected mathematical techniques from quantum information and prior internal BTC research into CrocMonster. It is a classical computational subsystem, not a quantum computer simulator. No quantum hardware, GPU or cloud service is required by its design.
+
+The objective is to exploit compact representations, signed interference, spectral transforms, projections and structured contractions where their classical execution costs are favorable. Arbitrary quantum states are not assumed to admit efficient classical representations.
+
+CrocQuantum operates alongside QICE, PNP-001, RustedDuck and PhysalisMe, using the existing binary intermediate representation and native Rust/assembly execution engine.
+
+## 29. Reuse-first inventory
+
+The following identifiers were reported in earlier internal research discussions. They are audit leads rather than independently verified current implementations.
+
+| Research component | Candidate CrocQuantum application |
+|---|---|
+| T316 Quantum Morpher | Symbolic state contraction |
+| Quantum Reactor | Incremental state evolution |
+| T363 Polar–PHASE–XOR | Binary phase representation |
+| Walsh-Hadamard transform | Spectral feature extraction |
+| Quadratic Gauss sums | Structured signed-sum evaluation |
+| W-state projector | Hamming-weight-one state selection |
+| Exact-One | Discrete constraint enforcement |
+| Möbius transform | Boolean function representation |
+| T346–T347 tensor contraction | Structured state evaluation |
+| T362 selection-vector reconstruction | Recovery of represented selections |
+| T76 affine quotients | Structured state reduction |
+| Reverse Lift | Reconstruction under documented preconditions |
+
+Candidate source locations:
+
+- checks/t316/examples/quantum_morpher.rs
+- checks/t316/src/bin/t362.rs
+- lean/QuantumMorpher.lean
+- lean/T362_SelectionVectorReconstruction.lean
+- RustedDuck symbols AffineSpace and gauss_sum
+
+Before reuse, record the repository, exact commit, file, interface, mathematical assumptions, tests, license and resource costs. Do not treat the names as evidence of general quantum simulation or quantum speedup.
+
+Only domain-independent mathematical primitives are in scope. Cryptocurrency key recovery is not a CrocMonster application or benchmark.
+
+## 30. Mathematical execution primitives
+
+### 30.1 Binary phase algebra
+
+Represent a sign by a bit p, with phase (-1)^p. Multiplication of two such signs corresponds exactly to XOR of their phase bits. For a Boolean phase function f(x), a signed amplitude can be represented as a(x)(-1)^f(x), where a(x) is a separately represented magnitude.
+
+This encoding covers real signs, not arbitrary complex phases. Signed accumulation requires integer or other explicitly specified numerical arithmetic; XOR alone cannot implement interference.
+
+### 30.2 Walsh-Hadamard transform
+
+For a real-valued function f on n binary variables, define its unnormalized transform by
+
+W_f(s) = sum_x (-1)^(s dot x) f(x),
+
+where the inner product is over GF(2). The butterfly maps (a,b) to (a+b,a-b).
+
+A dense transform costs O(n 2^n) arithmetic operations and O(2^n) storage. CrocQuantum investigates structured, sparse or factored evaluations without materializing the full domain when justified. Normalization, overflow and approximation error must be explicit.
+
+Applications include parity-feature discovery, spectral similarity and analysis of learned Boolean functions.
+
+### 30.3 Affine and quadratic signed sums
+
+Represent an affine state family as x = a + Bz over GF(2). A linear phase sum over this family vanishes unless the phase is constant on its direction space; otherwise it equals the signed cardinality of the family.
+
+Quadratic phase sums may admit efficient algebraic evaluation using the rank and radical of their associated bilinear forms. Implementations must handle degeneracy, consistency and sign correctly. Arbitrary higher-degree phase sums are not assumed tractable.
+
+### 30.4 Projection and exact-one constraints
+
+The computational-basis weight-one projector is diagonal: it retains basis states x with popcount(x) = 1 and removes all others.
+
+This differs from projection onto the normalized W state, which is a rank-one projector onto a coherent uniform superposition of weight-one basis states. The latter requires signed or complex amplitude aggregation and normalization as appropriate.
+
+CrocQuantum must distinguish these operations explicitly. Exact-One constraints use the classical predicate and do not require quantum simulation.
+
+### 30.5 Boolean Möbius transform and tensor contraction
+
+The Boolean Möbius transform over GF(2) converts a truth table to algebraic normal form and can be evaluated through XOR butterflies. It is distinct from the signed Walsh-Hadamard transform.
+
+Tensor contraction may exploit low rank, separability, bounded intermediate dimensions or other verified structure. The planner must estimate intermediate sizes and contraction costs before execution. No general polynomial-time contraction guarantee is assumed.
+
+## 31. Quantum Morpher and Quantum Reactor integration
+
+Quantum Morpher is a candidate interface for exact or explicitly approximate transformations of structured states. Its proposed contract includes representation type, domain, preconditions, transformation, output representation and equivalence or error evidence.
+
+Quantum Reactor is a candidate incremental execution interface. It tracks state versions, dependency cones, cached intermediate results and invalidation events. Updates should reevaluate only affected components when this is cheaper than full evaluation.
+
+These interfaces are proposed integration contracts, not claims about the existing implementations. Reuse the audited interfaces wherever possible.
+
+The execution planner selects between explicit bitsets, affine families, factored tensors, phase functions and other supported QICE representations. A transformation must preserve the declared observable semantics. Reverse reconstruction is permitted only under the relevant injectivity, witness or reconstruction conditions.
+
+## 32. Native CPU lowering
+
+| Primitive | CPU implementation candidates |
+|---|---|
+| Binary sign composition | XOR |
+| Binary parity | AND plus parity reduction or POPCNT fallback |
+| Exact-One predicate | Bit tests or population counting |
+| Walsh-Hadamard butterflies | ADD, SUB, packed integer SIMD |
+| Boolean Möbius butterflies | XOR, SIMD |
+| Affine elimination | Packed XOR and pivot selection |
+| Structured contraction | Integer SIMD, bitplanes and lookup tables |
+| Signed accumulation | Integer ADD/SUB with checked accumulator widths |
+
+SSE2 remains the baseline. Optional instruction sets require runtime detection. The planner accounts for memory traffic, register pressure, intermediate expansion and conversion overhead.
+
+The execution path must have a portable Rust reference implementation. Assembly kernels must be tested against that reference. Dense state expansion is bounded by an explicit memory budget.
+
+## 33. Learning and reasoning applications
+
+CrocLearn may use spectral coefficients to propose parity features, detect redundant Boolean structures and guide discrete mutations. QICE may encode supported phase functions and structured state families compactly. CrocReason may use affine constraints and exact projections to reduce candidate states. PhysalisMe may optimize transformation sequences and ACE may persist validated reusable transformations.
+
+CrocSoup may consolidate compatible phase representations or factorized blocks only after semantic alignment and whole-model validation. Local phase cancellation is not a general model merging rule.
+
+CrocQuantum is an optional execution strategy within the unified architecture, not a separate mandatory model or database. Every supported operation must remain executable on the baseline CPU.
+
+## 34. Validation and research boundaries
+
+Required experiments:
+
+- Compare phase-bit composition against explicit signed multiplication.
+- Compare Walsh-Hadamard and Möbius kernels against scalar references.
+- Compare structured affine and quadratic sums against exhaustive evaluation on small instances.
+- Verify weight-one and rank-one W-state projections independently.
+- Compare structured contractions against dense references within bounded dimensions.
+- Compare incremental Reactor updates against full recomputation.
+- Measure compressed representation size, peak memory, execution time and learning quality.
+- Verify exact transformations in Lean where appropriate, with explicit assumptions.
+
+The reuse audit precedes new implementation. The existing roadmap remains in force, with CrocQuantum primitives evaluated during the native kernel and compressed representation milestones.
+
+Quantum counting and amplitude amplification are research context only. Classical simulation does not inherit their quantum query complexity advantages. CrocQuantum makes no claim of general quantum speedup, efficient arbitrary quantum-state simulation, or a general solution to NP-complete problems.
+
+Version 0.3 adds a research architecture and validation plan. The historical source paths and implementation claims remain pending source-level verification. No CrocQuantum performance or training result is established by this document.
