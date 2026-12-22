@@ -1,7 +1,7 @@
 # CrocMonster
 ## CPU-Native Bitwise Intelligence
 
-**Architecture and Research Concept — Version 0.7**  
+**Architecture and Research Concept — Version 0.8**  
 **Repository:** github.com/tonnestate/CrocMonster  
 **Author:** Björn Tonn  
 **Date:** December 2026  
@@ -265,7 +265,7 @@ The system consists of seven cooperating architectural layers.
 | CrocSoup | Model consolidation |
 | CrocCompile | Native machine-code generation |
 
-All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions. Sections 28–34 introduce CrocQuantum as a cross-cutting quantum-inspired algebraic execution layer. Sections 35–42 specify CrocCUDA, a CPU-native parallel execution and compatibility layer. Sections 43–49 specify CrocCache and its proposed CrocALU interface. Sections 50–58 specify global algebraic compression, adaptive representations and Adaptive Algebraic Computing. Sections 59–63 establish related work, research differentiation and comparative validation.
+All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions. Sections 28–34 introduce CrocQuantum as a cross-cutting quantum-inspired algebraic execution layer. Sections 35–42 specify CrocCUDA, a CPU-native parallel execution and compatibility layer. Sections 43–49 specify CrocCache and its proposed CrocALU interface. Sections 50–58 specify global algebraic compression, adaptive representations and Adaptive Algebraic Computing. Sections 59–63 establish related work, research differentiation and comparative validation. Sections 64–71 specify CrocPhysics and physics-inspired operator reduction.
 
 RustedDuck provides persistent storage and execution planning. PhysalisMe provides reusable algorithm discovery and optimization capabilities.
 
@@ -1143,3 +1143,75 @@ Reproduce applicable baselines where feasible. Compare MorphStore-style adaptive
 Published speedups, memory reductions and compatibility percentages must not be transferred to CrocMonster or compared across unrelated workloads. Numerical claims require verification against the original paper, including denominator, hardware and experimental conditions. This extension deliberately does not reproduce unverified numerical benchmark claims.
 
 Version 0.7 adds related-work positioning and testable research hypotheses. Bibliographic details and external implementation capabilities remain subject to primary-source audit. No exhaustive novelty search, implementation or experimental result is claimed by this document.
+
+## 64. CrocPhysics — Physics-inspired computational reduction
+
+CrocPhysics is a cross-cutting mathematical optimization layer within AAC, not a separate execution engine or database. It investigates transferable operator-theoretic, spectral, symmetry and multiscale methods from YM-001. Its operation does not depend on a proof of the Yang–Mills mass gap, quantum hardware or GPU acceleration.
+
+Reuse only established results within their proven domains. Distinguish exact identities, conditional theorems, numerical observations and new transfer hypotheses.
+
+## 65. Exact invariant-subspace and Krylov reduction
+
+Let H be an n-by-n operator, U an n-by-r full-column-rank basis and A an r-by-r operator. If HU = UA, then H^k U = UA^k for every nonnegative integer k. For initial states x = Uc, repeated evolution can therefore be performed in reduced coordinates. Observables can be transformed consistently, for example l^T H^k Uc = (l^T U) A^k c.
+
+Discover candidate invariant Krylov spaces using successive operator applications and exact rank tests where feasible. Minimal polynomials may reduce repeated powers further. Verify closure before claiming exactness. Approximate closure requires explicit residual and propagation-error bounds.
+
+An illustrative reduction from a 1024-by-1024 dense operator to a 32-by-32 operator reduces operator entries by 1024x. This excludes U, construction, transformation, certificates and other costs. It is not a measured speedup.
+
+Prior discussions report a four-dimensional exact Krylov test and RustedDuck observable.rs, composition.rs and basis.rs as reuse leads. Audit their actual source and tests.
+
+## 66. Feshbach–Schur reduction
+
+For complementary orthogonal projections P and Q, and z such that QHQ - z I_Q is invertible on the Q subspace, define
+
+H_eff(z) = PHP - PHQ (QHQ - z I_Q)^(-1) QHP.
+
+The Schur complement of H - zI is H_eff(z) - z I_P. Under the stated invertibility conditions, the reduced spectral equation preserves the corresponding kernel information, with reconstruction of the eliminated component. This is not an unconditional replacement for arbitrary dynamics.
+
+Investigate structured solves, sparse coupling, factor reuse and matrix-free implementations. Do not explicitly materialize an inverse when a suitable solve suffices. Account for conditioning, spectral parameter dependence, fill-in and reconstruction costs.
+
+Related work:
+- Smooth Feshbach Map and Operator-Theoretic Renormalization Group Methods: https://doi.org/10.1016/S0022-1236(03)00057-0
+- On the Smooth Feshbach-Schur Map: https://web.ma.utexas.edu/mp_arc/c/07/07-102.pdf
+
+Bibliographic metadata and applicability require primary-source audit.
+
+## 67. Certified contraction and quadratic defect reduction
+
+YM-001 research discussions report a conditional recurrence D_(j+1) <= 75 D_j^2 for nonnegative defects with D_0 <= 1/160, associated with T200 and Lean identifiers step_exact, chain_seq and uniform_gap_spectral. Audit exact statements, domains and assumptions.
+
+For this recurrence, induction gives D_j <= (75 D_0)^(2^j)/75. Since 75 D_0 <= 15/32 < 1, the bound decreases doubly exponentially in iteration count. This is a mathematical consequence of the assumed recurrence, not a proof that a CrocLearn operator satisfies it or that each iteration has low computational cost.
+
+Investigate whether compression residuals, invariant-subspace defects or learning updates admit independently proved contraction bounds. Define the defect, norm, entry condition, iteration cost and preserved semantics explicitly. A small defect is not automatically equivalent to predictive accuracy.
+
+Gram operators and fixed-time correlation inequalities provide additional research leads. Strict contraction on each finite family does not imply a uniform contraction over all families. YM-001's unresolved uniformity obligations must not be imported as established results.
+
+## 68. Multiscale computation and renormalization
+
+Investigate hierarchical aggregation of local states into effective operators, preserving declared observables and relevant boundary interactions. Use QICE and ACG to represent repeated local structures, PhysalisMe to search for admissible coarse-graining maps and RustedDuck to retain validated effective operators.
+
+Exact elimination may introduce nonlocal or dense couplings. Approximate truncation requires explicit error budgets and independent validation. Compare total cost across levels, including construction, retained interactions and reconstruction.
+
+Tensor-network renormalization is an established research direction; the proposed integration is not a claim of invention. Literature lead: https://arxiv.org/abs/1703.00365 (verify exact bibliographic identity before formal citation).
+
+## 69. Symmetry, spectral and local-interaction inventory
+
+Investigate Haar integration and Peter–Weyl decomposition for symmetry-adapted representations; group actions and invariant subspaces for redundancy elimination; Gram residual operators for certified reduction; Dobrushin and Birkhoff–Hopf contraction for stability under their respective hypotheses; transfer matrices and Wilson-graph-inspired local interactions for structured state evolution; tensor absorption and contraction for avoiding unnecessary materialization; variational principles for optimization; minimal polynomials for operator powers.
+
+Rational quaternion and polynomial representations of SU(2) are additional reuse leads. Rational parameterizations must not be assumed to cover every group element exactly or eliminate all irrational coefficients. Verify domains, normalization and arithmetic growth.
+
+Candidate RustedDuck source inventory: observable.rs, composition.rs, basis.rs, tensor.rs, quotient.rs and lib.rs. These names and reported capabilities require source-level confirmation. No new module should duplicate an existing implementation.
+
+## 70. Integration with AAC
+
+CrocPhysics supplies typed transformations and proof obligations to CrocALU. QICE selects mathematical representations; CrocQuantum provides compatible spectral and phase operations; applicable PNP-001 results support combinatorial reduction; ACG shares bases and operator graphs; CrocCache manages working sets; PhysalisMe searches for validated transformations; ACE and RustedDuck retain reusable capabilities; CrocCompile lowers accepted operations to Rust and native CPU instructions.
+
+Represent exact and approximate transformations separately. Require declared operator domains, invariants, reconstruction maps, resource budgets and dependency versions. Preserve scalar reference paths and SSE2 compatibility. No GPU, cloud service, quantum computer or additional database is required by design.
+
+## 71. Reuse-first validation and research boundaries
+
+Audit YM-001 and RustedDuck sources, exact Lean theorem statements, hypotheses, commits, licenses and tests before implementation. Prioritize exact Krylov closure, then structured Schur reduction, symmetry reduction and multiscale methods. Investigate contraction-based learning only after defining a suitable defect and proving its recurrence.
+
+Benchmark dense and sparse reference execution against reduced operators, including basis construction, repeated applications, memory, arithmetic growth, numerical conditioning, reconstruction, error and amortization. Include cases without useful invariant subspaces or with expensive elimination. Verify exact identities independently and report negative results.
+
+Version 0.8 adds a physics-inspired research design. It does not claim that the Yang–Mills mass gap is proved, that its conditional results transfer automatically, or that CrocPhysics is implemented or faster than existing methods. Scientific novelty and practical benefits require comparative validation.
