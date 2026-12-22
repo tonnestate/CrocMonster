@@ -1,7 +1,7 @@
 # CrocMonster
 ## CPU-Native Bitwise Intelligence
 
-**Architecture and Research Concept — Version 0.3**  
+**Architecture and Research Concept — Version 0.4**  
 **Repository:** github.com/tonnestate/CrocMonster  
 **Author:** Björn Tonn  
 **Date:** December 2026  
@@ -265,7 +265,7 @@ The system consists of seven cooperating architectural layers.
 | CrocSoup | Model consolidation |
 | CrocCompile | Native machine-code generation |
 
-All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions. Sections 28–34 introduce CrocQuantum as a cross-cutting quantum-inspired algebraic execution layer.
+All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions. Sections 28–34 introduce CrocQuantum as a cross-cutting quantum-inspired algebraic execution layer. Sections 35–42 specify CrocCUDA, a CPU-native parallel execution and compatibility layer.
 
 RustedDuck provides persistent storage and execution planning. PhysalisMe provides reusable algorithm discovery and optimization capabilities.
 
@@ -458,7 +458,7 @@ Formal verification of individual operations does not establish general intellig
 - SSE2 instruction support.
 - Windows and Linux.
 - No GPU.
-- No CUDA.
+- No mandatory NVIDIA CUDA runtime or GPU driver; supported CUDA/PTX programs may be translated for CPU execution.
 - No ROCm.
 - No dedicated NPU.
 - No mandatory cloud service.
@@ -816,3 +816,84 @@ The reuse audit precedes new implementation. The existing roadmap remains in for
 Quantum counting and amplitude amplification are research context only. Classical simulation does not inherit their quantum query complexity advantages. CrocQuantum makes no claim of general quantum speedup, efficient arbitrary quantum-state simulation, or a general solution to NP-complete problems.
 
 Version 0.3 adds a research architecture and validation plan. The historical source paths and implementation claims remain pending source-level verification. No CrocQuantum performance or training result is established by this document.
+
+## 35. CrocCUDA — GPU-independent parallel execution
+
+CrocCUDA is a proposed compiler and runtime layer that preserves useful CUDA programming abstractions while eliminating the requirement for physical GPU hardware. Its primary strategy is semantic translation and mathematical optimization, not instruction-by-instruction emulation of a GPU.
+
+The baseline remains x86-64 SSE2, with Rust and native assembly, on Windows and Linux. No NVIDIA driver, GPU, NPU, quantum computer or cloud service is required. Optional newer CPU instructions are selected through runtime feature detection.
+
+CUDA source and PTX compatibility are incremental research objectives, not claims of complete compatibility.
+
+## 36. Reuse-first research inventory
+
+Prior internal discussions identified OpenCUDA, OxiCUDA, CuPBoP, OpenPTXas and CUDA Tile IR as potential research or reuse leads. Audit their exact repositories, licenses, supported input formats, CPU backends, dependencies and current implementation status before selecting components. In particular, a CUDA compiler or open GPU runtime does not necessarily provide CPU execution.
+
+CuPBoP is a particularly relevant candidate for investigating CUDA-to-CPU translation. No dependency is approved until its CPU-only build and execution have been reproduced. Proprietary compiler tools must not become mandatory runtime dependencies.
+
+## 37. Translation pipeline
+
+1. Accept a documented subset of CUDA source or PTX through an audited frontend.
+2. Parse kernel control flow, types, address spaces, synchronization and memory effects into a typed intermediate representation.
+3. Identify parallel iteration spaces, reductions, scans, tiles and data dependencies.
+4. Apply verified QICE, PNP-001 and CrocQuantum transformations where their mathematical preconditions hold.
+5. Apply RustedDuck execution planning, layout selection, caching and safe kernel fusion.
+6. Lower independent work to scalar Rust, bitsliced execution, SIMD or bounded CPU worker threads.
+7. Generate native machine code through CrocCompile and validate against the reference interpreter.
+
+Unsupported instructions or semantics must produce explicit diagnostics rather than silently incorrect results. The native CrocMonster model path does not require CUDA input.
+
+## 38. Parallel execution semantics
+
+| CUDA abstraction | Proposed CPU lowering |
+|---|---|
+| Grid and blocks | Tiled iteration space and bounded worker pool |
+| Threads | Scalar iterations or SIMD lanes where legal |
+| Warp operations | Logical lane groups with explicit masks and shuffle semantics |
+| Shared memory | Block-local scratch storage with preserved visibility |
+| Block barriers | Dependency phases or synchronization |
+| Global memory | Typed host buffers with bounds and alias checks |
+| Atomics | CPU atomics or verified equivalent reductions |
+| Parallel reduction | SIMD and multicore reduction trees |
+| Prefix scan | Blocked prefix computation |
+| Tensor operations | Factored, tiled or bit-serial kernels |
+| Kernel fusion | Dependency-preserving native instruction graphs |
+
+SIMD lane width need not equal CUDA warp width. Divergent control flow requires masks or scalar fallback. Barriers, atomics, memory ordering and floating-point rounding must preserve the supported source semantics. Reassociation and approximate transformations require explicit numerical contracts.
+
+## 39. Mathematical optimization before execution
+
+CrocCUDA should avoid unnecessary computation rather than merely reproduce GPU workloads on a slower device.
+
+QICE provides candidate compressed representations. CrocQuantum provides structured algebraic transforms. PNP-001 supplies individually established reductions. RustedDuck selects execution plans and PhysalisMe searches for validated optimizations. ACE stores reusable kernels and their contracts.
+
+For each candidate transformation, compare total execution cost, including conversion, intermediate memory, compilation and synchronization. Dense fallback remains available within resource budgets. No universal compression or speedup is assumed.
+
+## 40. CPU resource balancing
+
+The runtime schedules work according to measured CPU capabilities, available memory, cache locality, task dependencies and estimated kernel costs. Avoid oversubscription and unnecessary copying. Prefer cache-resident tiles and fused execution where beneficial.
+
+Maintain separate scalar and SSE2 reference paths. Optional AVX, AVX2, AVX-512, POPCNT and BMI instructions are feature-gated. Native code generation must respect platform calling conventions, executable-memory protection and bounds checks.
+
+## 41. Compatibility and validation milestones
+
+- Establish a typed kernel IR and scalar reference executor.
+- Support independent integer and Boolean kernels.
+- Add reductions, scans, tiled matrix operations and block-local synchronization.
+- Add supported PTX/CUDA frontend translation after reuse audit.
+- Validate divergence, warp masks, atomics and memory ordering.
+- Compare optimized and reference results, including edge cases and numerical tolerances.
+- Run end-to-end CrocMonster training and inference on a CPU-only machine.
+- Measure translation overhead, latency, throughput, memory, energy where measurable and task accuracy.
+
+Compare against optimized native CPU baselines as well as published or separately measured GPU baselines where comparable. GPU hardware is not required for routine development, testing or operation.
+
+## 42. Architectural boundary and success criteria
+
+CrocCUDA is a cross-cutting execution layer, not a separate database or mandatory external runtime. It complements CrocLogic and CrocCompile. The core architecture remains functional without CUDA compatibility.
+
+The research succeeds initially when supported parallel kernels can be translated, optimized and executed correctly on baseline CPUs without GPU dependencies, and when the same infrastructure supports discrete CrocMonster learning.
+
+Full CUDA API coverage, binary compatibility with arbitrary CUDA applications and GPU-equivalent throughput are not established. The design seeks resource efficiency through algorithmic changes, compressed computation and native CPU execution, not a guarantee of matching GPU hardware on arbitrary dense workloads.
+
+Version 0.4 documents the proposed architecture. External project capabilities and licenses remain pending audit. No implementation or benchmark result is claimed.
