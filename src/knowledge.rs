@@ -125,16 +125,30 @@ impl Batch {
 
 /// Upper bound on objects changed by one batch. A relation counts twice.
 const MAX_KEYS: usize = 1 << 20;
-/// Limit for persistent data. It is not a memory limit.
+/// Limit for all files of the store together. It is not a memory limit.
 const PERSISTENT: usize = 100_000_000_000;
-/// Memory for stored contents. RustedDuck pages them in and out.
-const RESIDENT: usize = 64 << 20;
+/// One account for everything the store holds in memory: pages of contents,
+/// directories, lookup indexes and versions, open transactions, and versions
+/// since the last checkpoint. RustedDuck loads the rest on demand.
+/// The indexes of a [`View`] and prepared batches are outside of it.
+const MEMORY: usize = 64 << 20;
 
 fn limits() -> (DurableVersionLimits, ObjectTxLimits) {
-    let mut store = DurableVersionLimits { resident_bytes: RESIDENT, ..Default::default() };
+    let mut store = DurableVersionLimits {
+        memory_bytes: MEMORY,
+        resident_bytes: MEMORY,
+        persistent_bytes: PERSISTENT,
+        checkpoint_bytes: MEMORY / 4,
+        ..Default::default()
+    };
     store.json.max_edits = MAX_KEYS;
-    store.archive.max_file_bytes = PERSISTENT;
+    // `persistent_bytes` is the real limit. These count what an export of the
+    // whole history would hold, summed over all versions.
+    store.archive.max_file_bytes = usize::MAX;
     store.archive.max_decoded_payload_bytes = PERSISTENT;
+    store.archive.max_records = 1 << 30;
+    store.archive.max_snapshot_entries = usize::MAX;
+    store.archive.max_snapshot_key_bytes = usize::MAX;
     let transaction =
         ObjectTxLimits { max_keys: MAX_KEYS, max_key_bytes: 256 << 20, ..Default::default() };
     (store, transaction)
@@ -165,7 +179,7 @@ impl Knowledge {
     pub fn commit(&mut self, batch: Batch, message: &str) -> Result<CommitId, Error> {
         let (_, limits) = limits();
         // The view refers to stored contents; it does not load them.
-        let view = ReadViewLimits { max_payload_bytes: PERSISTENT, ..Default::default() };
+        let view = ReadViewLimits { max_objects: usize::MAX, max_payload_bytes: usize::MAX };
         let mut tx = self.db.begin_object_transaction(BRANCH, view, limits)?;
         for (key, bytes) in batch.objects {
             tx.put(key, bytes)?;

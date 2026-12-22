@@ -68,9 +68,9 @@ impl Graph {
         let relations = store.association_index(at, limits)?;
         let mut sources = BTreeMap::<ObjectKey, Vec<Occurrence>>::new();
         let commit = store.get_commit(at).map_err(AssociationError::from)?;
-        for (key, id) in commit.snapshot().iter().filter(|(k, _)| is_document(k)) {
-            let document = store.revision(at, key).map_err(AssociationError::from)?;
-            let parts = store.content(*id).and_then(manifest).ok_or(Error::Corrupt)?;
+        for (key, id) in commit.snapshot().select(is_document) {
+            let document = store.revision(at, &key).map_err(AssociationError::from)?;
+            let parts = store.content(id).and_then(manifest).ok_or(Error::Corrupt)?;
             for (bytes, segment) in parts {
                 let occurrence = Occurrence { document: document.clone(), bytes };
                 sources.entry(segment).or_default().push(occurrence);

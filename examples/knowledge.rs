@@ -1,7 +1,7 @@
 //! Measures every stage of the knowledge path on a directory of text files.
 //! Usage: cargo run --release --example knowledge -- <text dir> <new empty dir>
 //! With "--open" instead of the text directory, it only opens an existing
-//! store and prints the memory this takes.
+//! store and prints the memory that opening and the indexes of a view take.
 //! Times are the median [minimum, maximum] of 15 runs, unless marked "once".
 
 #[cfg(not(unix))]
@@ -78,8 +78,11 @@ mod unix {
             let k = once("open", || Knowledge::open(&output))?;
             let (after, store) = (resident()?, k.store()?);
             let commit = store.get_commit(k.head()?).map_err(|e| format!("{e:?}"))?;
-            let held: usize = commit.snapshot().iter().map(|(_, id)| store.content(*id).unwrap().len()).sum();
+            let held: usize = commit.snapshot().iter().map(|(_, id)| store.content(id).unwrap().len()).sum();
             println!("contents {held} bytes, resident memory grew by {} bytes", after - before);
+            let before = resident()?;
+            let view = once("build indexes, 8 axes", || k.view("lexical-v1"))?.ok_or("no map")?;
+            println!("view of {} segments, resident memory grew by {} bytes", view.atlas.len(), resident()? - before);
             return Ok(());
         }
         std::fs::create_dir(&output)?;
@@ -153,7 +156,7 @@ mod unix {
                     .unwrap_or("other");
                 let entry = parts.entry(class).or_default();
                 entry.0 += 1;
-                entry.1 += key.name.len() + store.content(*id).unwrap().len();
+                entry.1 += key.name.len() + store.content(id).unwrap().len();
             }
         }
         for (class, (count, bytes)) in parts {

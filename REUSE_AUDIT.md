@@ -121,7 +121,23 @@ Inputs were at most 1 MiB. The matrices were generated to have low rank in the t
 
 ## 8. Critical blocker: the version store keeps its history in RAM
 
-**State on 2026-12-22: partly solved.** Since RustedDuck `8929452d`, checkpointed contents stay in an append-only file and are paged in under one budget. Older stores open and are converted by the next checkpoint. Still open: version structures, the content directory and the digest lookup are held in RAM. Their size grows linearly with the number of contents and by a roughly constant amount for each doubling of the number of versions. Tests stopped processes; loss of power was not tested.
+**State on 2026-12-22: solved for the store, not for the indexes of a view.** Since RustedDuck `c1810ded`, contents, version structures, history, the content directory and the digest lookup all stay in files and are loaded on demand. One account of 64 MiB covers them together with open transactions and versions since the last checkpoint. A second limit of 100 GB covers all files.
+
+| Checked under a hard process limit of 80 MiB without swap | Result |
+|---|---|
+| Fixed allowance beside the account | 16 MiB, set before the test; independent of data and versions |
+| 12, 1,032 and 16,392 versions | Heap after opening stays the same; every byte of the newest version is correct |
+| 76 points at which the process was killed | Every acknowledged version recovered, every byte correct |
+| Growth towards 100 GB | In progress; the store passed 4 GiB |
+
+Compared with the previous revision, writing and opening became faster and random reads slower. Reads slow down further once the store is larger than the account.
+
+**Still open:**
+
+- `Knowledge::view` builds the Atlas and Graph indexes in RAM, outside the account. They grow with the number of segments, by more than the size of the indexed text.
+- Each region of a map is stored as one object and rewritten as a whole. Regions grow with the map, so a large map will at some point no longer fit into a transaction.
+- One batch must fit into the account. 8 MiB of text with two maps passed; 16 MiB was refused with an error and nothing was written. Split large imports.
+- Processes were killed; loss of power was not tested.
 
 The rest of this section describes the state before that change.
 

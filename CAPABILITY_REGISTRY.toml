@@ -844,13 +844,13 @@ integration = ["CogC", "CrocCore", "CrocMemory"]
 status = "experimentally-validated"
 evidence = "cargo test --release: 24 passed, 0 failed, 2026-12-22; includes 8 killed writer processes"
 benchmark = "IMPLEMENTATION_PLAN.md, section 4"
-note = "Critical blocker: version structures are resident; see memory.paged-versions."
+note = "Memory use: see memory.paged-versions."
 
 [[capability]]
 id = "memory.paged-versions"
 owner = "RustedDuck"
-interface = "RustedDuck DurableVersionLimits::resident_bytes"
-domain = "version contents larger than RAM"
+interface = "RustedDuck DurableVersionLimits::{memory_bytes, persistent_bytes}"
+domain = "version stores larger than RAM"
 input = "content id, memory budget"
 output = "verified bytes"
 exactness = "exact"
@@ -859,9 +859,9 @@ hardware = "to be defined"
 depends_on = ["persistence.versioned-store"]
 integration = ["CrocMemory", "CrocAtlas", "CrocSymbol", "CrocGraph"]
 status = "experimental"
-evidence = "RustedDuck 8929452d; tests/knowledge.rs store_grows_beyond_its_content_memory; REUSE_AUDIT.md, section 8"
+evidence = "RustedDuck c1810ded; tests/knowledge.rs store_grows_beyond_its_content_memory; REUSE_AUDIT.md, section 8"
 benchmark = "none recorded"
-note = "Incomplete: contents are paged, but version structures and lookup indexes still grow in RAM. Killed processes were tested, power loss was not."
+note = "The store keeps contents and management structures in one account. Incomplete: the run to 100 GB has not finished, and the indexes of Knowledge::view still grow in RAM. Killed processes were tested, power loss was not."
 
 [[capability]]
 id = "persistence.receipt-store"

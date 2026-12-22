@@ -321,11 +321,10 @@ impl Atlas {
         let mut postings = vec![];
         let prefix = map.region_prefix();
         let commit = store.get_commit(at).map_err(|_| Error::Corrupt)?;
-        for (key, id) in commit.snapshot().iter() {
-            if key.kind == ObjectKind::State && key.name.starts_with(&prefix) {
-                let bytes = store.content(*id).ok_or(Error::Corrupt)?;
-                postings.extend(map.decode_region(bytes).ok_or(Error::Corrupt)?);
-            }
+        let regions = |key: &ObjectKey| key.kind == ObjectKind::State && key.name.starts_with(&prefix);
+        for (_, id) in commit.snapshot().select(regions) {
+            let bytes = store.content(id).ok_or(Error::Corrupt)?;
+            postings.extend(map.decode_region(bytes).ok_or(Error::Corrupt)?);
         }
         let all = postings.len();
         postings.retain(|(_, r)| store.revision(at, &r.key).is_ok_and(|now| now == *r));

@@ -108,7 +108,7 @@ cargo run --release --example knowledge -- --open <that directory>
 
 100 GB of persistent data must not need 100 GB of RAM. This extends CrocMemory and RustedDuck; it is not a new engine.
 
-**State:** contents are paged and M5 runs on them. M8 is not complete: the version structures, the content directory and the digest lookup are still held in RAM and grow with contents and versions. The acceptance criterion covers the whole process, so it is not met yet.
+**State:** the store keeps all its data and management structures within one memory account, and M5 runs on it. M8 is not complete. The run to 100 GB has not finished, and the indexes of `Knowledge::view` still grow in RAM. The acceptance criterion covers the whole process, so it is not met yet. Details: REUSE_AUDIT.md, section 8.
 
 1. **First:** page version contents on demand, using RustedDuck's paged table storage and one memory budget with eviction. Keep transactions, crash recovery and old stores readable.
 2. **Then, each only if a measurement shows a benefit:** cache admission (TinyLFU), compression of cold contents, deltas between versions, prefetching, filters against needless reads.

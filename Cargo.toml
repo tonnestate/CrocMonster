@@ -7,6 +7,6 @@ publish = false
 
 [dependencies]
 # Private, proprietary repository: building requires access to it.
-rustedduck = { git = "https://github.com/tonnestate/RustedDuck", rev = "8929452dc5d8ff6d552b9d97c975ed1a3f4562c2" }
+rustedduck = { git = "https://github.com/tonnestate/RustedDuck", rev = "c1810ded35c0fd5b4f497cce355f1ed84f9486bd" }
 # "pure": Rust only, no C compiler; SSE2 up to AVX2 chosen at run time.
 blake3 = { version = "=1.8.9", features = ["pure"] }
