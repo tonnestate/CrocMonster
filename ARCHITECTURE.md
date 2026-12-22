@@ -1,7 +1,7 @@
 # CrocMonster
 ## CPU-Native Bitwise Intelligence
 
-**Architecture and Research Concept — Version 0.8**  
+**Architecture and Research Concept — Version 0.9**  
 **Repository:** github.com/tonnestate/CrocMonster  
 **Author:** Björn Tonn  
 **Date:** December 2026  
@@ -265,7 +265,7 @@ The system consists of seven cooperating architectural layers.
 | CrocSoup | Model consolidation |
 | CrocCompile | Native machine-code generation |
 
-All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions. Sections 28–34 introduce CrocQuantum as a cross-cutting quantum-inspired algebraic execution layer. Sections 35–42 specify CrocCUDA, a CPU-native parallel execution and compatibility layer. Sections 43–49 specify CrocCache and its proposed CrocALU interface. Sections 50–58 specify global algebraic compression, adaptive representations and Adaptive Algebraic Computing. Sections 59–63 establish related work, research differentiation and comparative validation. Sections 64–71 specify CrocPhysics and physics-inspired operator reduction.
+All layers operate through a shared binary intermediate representation. QICE is the proposed compressed representation layer; ACE is the proposed persistent capability layer. Sections 19–27 specify these extensions. Sections 28–34 introduce CrocQuantum as a cross-cutting quantum-inspired algebraic execution layer. Sections 35–42 specify CrocCUDA, a CPU-native parallel execution and compatibility layer. Sections 43–49 specify CrocCache and its proposed CrocALU interface. Sections 50–58 specify global algebraic compression, adaptive representations and Adaptive Algebraic Computing. Sections 59–63 establish related work, research differentiation and comparative validation. Sections 64–71 specify CrocPhysics and physics-inspired operator reduction. Sections 72–81 specify PNP-derived compression, CrocStream and CrocBounds.
 
 RustedDuck provides persistent storage and execution planning. PhysalisMe provides reusable algorithm discovery and optimization capabilities.
 
@@ -1215,3 +1215,85 @@ Audit YM-001 and RustedDuck sources, exact Lean theorem statements, hypotheses, 
 Benchmark dense and sparse reference execution against reduced operators, including basis construction, repeated applications, memory, arithmetic growth, numerical conditioning, reconstruction, error and amortization. Include cases without useful invariant subspaces or with expensive elimination. Verify exact identities independently and report negative results.
 
 Version 0.8 adds a physics-inspired research design. It does not claim that the Yang–Mills mass gap is proved, that its conditional results transfer automatically, or that CrocPhysics is implemented or faster than existing methods. Scientific novelty and practical benefits require comparative validation.
+
+## 72. PNP-derived computational compression
+
+AAC distinguishes data compression (encoded storage), semantic state compression (information required for future observations), and computation compression (operations avoided through valid transformations). Optimize their combined cost, including construction, decoding, metadata, verification and reconstruction.
+
+PNP-001 supplies candidate mathematical transformations and parameter-dependent resource bounds. Reuse does not require resolving P versus NP. The documented reduction chain does not establish a general polynomial algorithm for residual emptiness.
+
+## 73. Exact streaming state bounds
+
+For a deterministic exact streaming task at a fixed input position, define two reachable prefixes as equivalent if every admissible continuation produces the same required observable output, including any relevant termination behavior. If there are R distinguishable equivalence classes, a fixed-width state identifier requires at least ceil(log2 R) bits. A class identifier attains this information bound when the required transition and output functions are available. Their representation and computation costs, position tracking and other working storage must be accounted for separately.
+
+Historical PNP discussions report S_min(t) = ceil(log2(L_t + indicator(L_t < 2^t))). Retain this as a source-audit lead only: the exact meaning of L_t, the extra class, admissible prefixes and machine model must be recovered before using it as a theorem.
+
+CrocCache and ACG may share semantic states even when their raw bit patterns differ, provided the equivalence contract is established. Do not merge states merely because sampled continuations agree.
+
+## 74. Algebraic transformation catalogue
+
+Audit the historical PNP references T25, T38, T48, T52, T60, T66 and T74–T76 and the following candidate methods: USCCL, observable spaces, residual fibers, semantic quotients, affine substitution, exact rank reduction, polynomial factors, interface compression, tensor compression, hierarchical DAGs, algebraic absorption and reverse reconstruction.
+
+Include T371 residual-state compression, T372 bounded-treewidth multi-pinning, T384 affine recombination and T387/T388 AND/AIG structure as additional reuse leads. In particular, affine recombination must be restricted to the exact certified hypotheses; arbitrary Boolean solution sets need not be affine.
+
+Each transformation must declare domain, preconditions, observable preservation, exactness, reconstruction map where applicable, construction cost, output size and execution bounds. Implement shared typed CrocALU contracts rather than duplicate engines.
+
+## 75. Selection moments and non-materialized numerical execution
+
+For v_i = a + bi + c binom(i,2) and selection weights m_i, define M_0 = sum_i m_i, M_1 = sum_i i m_i and M_2 = sum_i binom(i,2)m_i. Then sum_i m_i v_i = a M_0 + b M_1 + c M_2 exactly in a suitable arithmetic domain.
+
+Compute moments incrementally from masks or structured selections without materializing the numerical sequence. Generalize to declared polynomial bases only when their arithmetic and cost contracts are established.
+
+One million explicit 64-bit values occupy 8,000,000 bytes; three 64-bit coefficients occupy 24 bytes before length, indexing, metadata and arithmetic-width requirements. This example applies only to exactly representable sequences. Arbitrary masks still require processing unless additional structure is available. Verify overflow and intermediate precision.
+
+Audit RustedDuck SelectionMoments and existing SIMD mask kernels before implementation.
+
+## 76. TSP work accounting and parameter-dependent bounds
+
+Historical TSP discussions report a work decomposition of the form W_total = W_poly + sum_j sum_i 2^(dim J_i) 3^(nu_i*) poly(...), together with Space-Lifting, Fast-Forwarding, Rado-Kernel, Union Compression and Interface-Tree decomposition. Recover the exact theorem, parameter definitions, polynomial factors and aggregation assumptions before treating this expression as a certified bound.
+
+Likewise, T368 is a reuse lead for a reported O(n^3 2^rho) quotient algorithm. Verify the definition of rho, computational model and hypotheses. At fixed polynomial factor, decreasing rho by one halves the exponential factor; this is not a measured runtime improvement.
+
+Account for all iterations, branching, residual emptiness tests, arithmetic bit complexity, preprocessing, output and reconstruction. A polynomial cost per transformation does not imply polynomial total work. T350 and its reported multi-million-step experiment are audit leads for this distinction.
+
+## 77. Space-lifting and exact rank reduction
+
+For Boolean variables x_i, multilinear monomials of degree at most two span a formal feature space of dimension 1+n+binom(n,2), using x_i^2=x_i. At n=1000 this dimension is 500501.
+
+Quadratic Boolean constraints can be represented as linear coefficient equations in lifted coordinates over the appropriate field. Exact row reduction removes redundant linear equations. The lifted coordinates must still satisfy product consistency; linearization alone does not solve general Boolean feasibility.
+
+Investigate sparse and streamed basis construction, bit-packed GF(2) elimination, rank-adaptive representation and avoidance of dense lifted matrices. Measure construction, fill-in, rank and reconstruction costs. Apply analogous techniques over other domains only with their own algebraic contracts.
+
+## 78. CrocStream — Incremental bounded-resource execution
+
+CrocStream is an integrated execution strategy for RustedDuck, CrocCache and CrocALU, not an additional engine. Process input streams incrementally, eliminate admissible redundancies, retain sufficient residual states, share common structures through ACG, execute supported operations in encoded form and reconstruct only requested outputs.
+
+Declare pass count, input order, online or offline access, exactness, output delay, maximum live state, external storage and I/O costs. Include buffers, dictionaries, indexes, transition tables and temporary workspace in resource accounting. Streaming does not guarantee sublinear memory or low latency for arbitrary tasks.
+
+Use bounded queues, backpressure, versioned checkpoints and safe spill-to-disk where required. Preserve deterministic reference behavior and explicit resource-limit diagnostics. Audit T350 and prior streaming-transducer work before creating new implementations.
+
+## 79. Lighthouse — Observable-relevant computation elimination
+
+For a finite matrix M and vectors l,r, consider the directed support graph with edge j to i when M_ij is nonzero. Let S contain the vertices lying on directed walks from the support of r to the support of l, including length-zero walks. Let P_S be the coordinate projection onto S, represented in the original ambient space.
+
+For every nonnegative integer k, l^T M^k r = (P_S l)^T (P_S M P_S)^k (P_S r). This follows by expanding the matrix product into walks: every potentially contributing walk lies entirely in S. The statement assumes exact arithmetic over a suitable ring; floating-point exceptional values and evaluation-order effects require separate contracts.
+
+This support-based reduction is conservative: cancellation can make additional states irrelevant. Do not infer semantic equivalence from reachability alone. Integrate with CrocPhysics invariant-subspace reduction, CrocReason relevance analysis, CrocCache block skipping and CrocCompile dead-code elimination. Historical Lighthouse provenance requires source audit.
+
+## 80. CrocBounds — Certified resource planning
+
+CrocBounds is a cross-cutting planning and verification interface, not a new database or execution engine. Maintain separate lower bounds, proven upper bounds, conditional estimates and empirical measurements for memory, distinguishable state count, rank, interface information, streaming workspace, operation count, arithmetic bit complexity, I/O, reconstruction and approximation error.
+
+Every bound records its model, parameters, assumptions, units, proof or provenance, applicability and invalidation conditions. Distinguish asymptotic bounds from concrete resource guarantees. Unknown bounds remain unknown. Do not treat lower bounds as achievable costs or benchmark estimates as proofs.
+
+Use admissible bounds to reject infeasible plans, select representations and allocate optimization budgets. Include PhysalisMe search, compilation, verification and amortization costs. Runtime resource guards remain necessary even when theoretical bounds are available.
+
+## 81. Integration and evaluation gates
+
+CrocBounds evaluates candidate plans; CrocStream schedules incremental execution; PNP-derived transformations reduce semantic states and computation; CrocPhysics and CrocQuantum supply compatible operator transformations; QICE and ACG select and share representations; CrocCache and RustedDuck manage working sets; PhysalisMe, Lean and ACE discover, verify and retain capabilities; CrocALU and CrocCompile lower execution to Rust and native CPU instructions.
+
+First audit exact PNP-001 theorem statements, Lean files, Rust implementations, commits, licenses and tests. Historical identifiers and formulas above are research leads unless independently verified. Prioritize exact residual equivalence, selection moments, support-graph elimination and streaming resource accounting.
+
+Benchmark raw versus compressed states, materialized versus moment-based execution, full versus observable-reduced operators, fixed versus adaptive rank and batch versus streaming execution. Measure peak live memory, total storage, I/O, operation counts, latency, throughput, reconstruction, verification and amortization. Include adverse inputs and report bound violations or failed optimizations.
+
+Version 0.9 adds a research architecture for data, state and computation compression with explicit resource contracts. It does not claim general optimal compression, polynomial-time feasibility, a resolution of P versus NP or measured performance. CPU-only operation and reuse-first remain mandatory.
