@@ -3,7 +3,6 @@
 use crate::ir::{input_digest, Error as IrError, Hash, Program, Value};
 use crate::BitVector;
 use rustedduck::database::{DatabaseError, DurableDatabase, Limits, ResultSet, Value as Sql};
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 /// Identifies one execution and the digest of its stored result.
@@ -88,7 +87,7 @@ impl Store {
         let receipt = Receipt {
             program: program.hash(),
             inputs: input_digest(inputs),
-            result: Sha256::digest(&bytes).into(),
+            result: blake3::hash(&bytes).into(),
         };
         let (p, i, r) = (hex(&receipt.program), hex(&receipt.inputs), hex(&receipt.result));
         if let Some(old) =
@@ -131,7 +130,7 @@ impl Store {
             .text(&format!("SELECT value FROM croc_result WHERE digest='{r}'"))?
             .ok_or(Error::Corrupt)?;
         let bytes = unhex(&value).ok_or(Error::Corrupt)?;
-        if Hash::from(Sha256::digest(&bytes)) != receipt.result {
+        if Hash::from(blake3::hash(&bytes)) != receipt.result {
             return Err(Error::Corrupt);
         }
         Value::decode(&bytes).map(Some).ok_or(Error::Corrupt)
@@ -279,7 +278,7 @@ mod tests {
                 let receipt = Receipt {
                     program: hamming(65).hash(),
                     inputs: input_digest(&input),
-                    result: Sha256::digest(&bytes).into(),
+                    result: blake3::hash(&bytes).into(),
                 };
                 assert_eq!(s.load(&receipt).unwrap(), Some(Value::Count(on.len() as u64)));
             }

@@ -4,7 +4,6 @@
 //! identifies and sequences operations.
 
 use rustedduck::gf2::dynamic::BitVector;
-use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -186,8 +185,8 @@ impl Builder {
 
     pub fn finish(self, output: Node) -> Result<Program, Error> {
         self.ty(output)?;
-        let mut h = Sha256::new();
-        h.update(b"crocir-v1\0");
+        let mut h = blake3::Hasher::new();
+        h.update(b"crocir-v2\0");
         for op in &self.ops {
             let (tag, a, b): (u8, u64, u64) = match *op {
                 Op::Input(w) => (0, w as u64, 0),
@@ -195,13 +194,13 @@ impl Builder {
                 Op::And(a, b) => (2, a.0.into(), b.0.into()),
                 Op::Popcount(a) => (3, a.0.into(), 0),
             };
-            h.update([tag]);
-            h.update(a.to_le_bytes());
-            h.update(b.to_le_bytes());
+            h.update(&[tag]);
+            h.update(&a.to_le_bytes());
+            h.update(&b.to_le_bytes());
         }
-        h.update([255]);
-        h.update(output.0.to_le_bytes());
-        Ok(Program { ops: self.ops, output, hash: h.finalize().into() })
+        h.update(&[255]);
+        h.update(&output.0.to_le_bytes());
+        Ok(Program { ops: self.ops, output, hash: *h.finalize().as_bytes() })
     }
 }
 
@@ -273,21 +272,21 @@ enum Slot<'a> {
 
 /// Digest of an ordered input list.
 pub fn input_digest(inputs: &[BitVector]) -> Hash {
-    let mut h = Sha256::new();
-    h.update(b"crocin-v1\0");
+    let mut h = blake3::Hasher::new();
+    h.update(b"crocin-v2\0");
+    let mut block = [0u8; 16384];
     for v in inputs {
         // The width precedes the words, so the list encoding is unambiguous.
-        h.update((v.width() as u64).to_le_bytes());
-        // Hash in blocks: one update call per word costs more than the hash setup.
-        for chunk in v.words().chunks(512) {
-            let mut block = [0u8; 4096];
+        h.update(&(v.width() as u64).to_le_bytes());
+        // 16 KiB blocks let BLAKE3 hash several chunks at once.
+        for chunk in v.words().chunks(2048) {
             for (out, w) in block.chunks_exact_mut(8).zip(chunk) {
                 out.copy_from_slice(&w.to_le_bytes());
             }
             h.update(&block[..chunk.len() * 8]);
         }
     }
-    h.finalize().into()
+    *h.finalize().as_bytes()
 }
 
 #[cfg(test)]
@@ -390,7 +389,7 @@ mod tests {
     }
 
     /// Stored receipts depend on these encodings. The expected digests were
-    /// computed independently with Python's hashlib.
+    /// computed by a separate implementation of the BLAKE3 specification.
     #[test]
     fn digests_keep_their_format() {
         let hex = |h: Hash| h.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -400,20 +399,22 @@ mod tests {
         let n = p.popcount(d).unwrap();
         assert_eq!(
             hex(p.finish(n).unwrap().hash()),
-            "e5f28f68acd9cdef80fa47b4c037b9ad3344816e36b0b17485351736aa28f0d0"
+            "f16a7ca50c7f72934ffe7f04045816ec3f09dc1caf4325a1b3fc55fea117e6cb"
         );
         let v = |on: &[usize]| BitVector::from_indices(65, on).unwrap();
         assert_eq!(
             hex(input_digest(&[v(&[0, 1, 64]), v(&[1, 2])])),
-            "b8827ea8f677ef94007ee51c65437c877e0a0b5a36bfd90f05b03b7144cf665e"
+            "fe7edbd2e27b82eb5c3924f6dd755b53beebe72a8e604e1c032e32c69ecdf8d7"
         );
-        // Block boundary: 513 words are hashed exactly like single words.
-        let long = BitVector::from_words(513 * 64, (0..513).collect()).unwrap();
-        let mut h = Sha256::new();
-        h.update(b"crocin-v1\0");
-        h.update((513u64 * 64).to_le_bytes());
-        (0..513u64).for_each(|w| h.update(w.to_le_bytes()));
-        assert_eq!(input_digest(&[long]), Hash::from(h.finalize()));
+        // Block boundary: 2049 words are hashed exactly like single words.
+        let long = BitVector::from_words(2049 * 64, (0..2049).collect()).unwrap();
+        let mut h = blake3::Hasher::new();
+        h.update(b"crocin-v2\0");
+        h.update(&(2049u64 * 64).to_le_bytes());
+        for w in 0..2049u64 {
+            h.update(&w.to_le_bytes());
+        }
+        assert_eq!(input_digest(&[long]), *h.finalize().as_bytes());
     }
 
     #[test]

@@ -15,8 +15,7 @@ All 13 architecture documents were read in full. Sources were then compared by c
 | PhysalisMe | `448a3b1`; unmerged `7cb1bcc`, `8cd8aee` | Source structure; tests not run |
 | PNP-001 | file hashes in the registry | Lean text of four files; not rebuilt |
 | YM-001 | `577f0bc` | Register entries; not rebuilt |
-| QICE | FruitStack-Eval `35db8d45fb` | Files located, contents not audited |
-| ACG | FruitStack-Eval `e6ebe19215` | One related commit located, code not identified |
+| QICE, ACG | FruitStack-Eval `e28a9d75`, `projects/HutterPrize` | Documents and interfaces read, tests run, measured (section 7) |
 | ACE | CherryMe, PlumMe | Handoff note only; it calls itself a proposal, not a release |
 | ZOMBIE | `9cf6ad7` | README: a prompt-injection test harness, not an inference corrector |
 
@@ -76,10 +75,10 @@ Some titles cited in the architecture differ from the PNP-001 files, for example
 ## 5. Gaps and blockers
 
 1. **RustedDuck revision:** decided by the owner on 2026-12-22: use the newest version. That is `d80fcd0e` on `integrate/tests-20261210`. `main` (`ae0eddf3`) is one day newer but adds only a document and lacks 31 commits, including the native kernels.
-2. **Licence:** RustedDuck is private and proprietary, while CrocMonster is public. The public repository may refer to it but must not contain its code.
-3. **Licences not detected:** PhysalisMe, PNP-001, YM-001, FruitStack-Eval and ZOMBIE. No code may be copied from them before this is settled.
+2. **Licence:** no decision needed for now; the owner uses CrocMonster privately (2026-12-22). RustedDuck code must still not be copied into this public repository.
+3. **Licences not detected:** PhysalisMe, PNP-001, YM-001, FruitStack-Eval and ZOMBIE. Settle this before any code is published for others.
 4. **Windows and SSE2:** the durable database refuses to open on non-Unix systems. An SSE2-only build was not tested.
-5. **QICE and ACG:** contents were not audited. Parts in PNP-001 were skipped at the owner's direction.
+5. **QICE and ACG:** audited in FruitStack-Eval. Parts in PNP-001 were skipped at the owner's direction.
 6. **Not confirmed:** spatial indexes, strongly connected components, community detection and CPU affinity. Some text matches remain unexamined, so absence is not proved.
 7. **Models:** no model has been selected.
 
@@ -89,6 +88,26 @@ Some titles cited in the architecture differ from the PNP-001 files, for example
 |---|---|
 | Adopt | GF(2), GF(3), tensor trains, graphs, retrieval, context planning, persistence |
 | Extend the owner | AND and popcount, SSE2 kernels, narrow exports for private modules |
-| Reference only | CogC Python, PhysalisMe, Lean sources |
-| Hold | QICE, ACG, ACE |
+| Reference only | CogC Python, PhysalisMe, Lean sources, QICE, ACG |
+| Hold | ACE |
 | Build after approval | CrocIR, hardware profile, resource bounds, tokenizer, inference, attention state |
+
+## 7. QICE and ACG
+
+Both exist as working Rust code in the HutterPrize experiment. Their documents still describe them as never compiled. On 2026-12-22 the code was built and 45 of 46 tests passed. The one failure is an index error inside the external `cmix-rs` library, not in QICE or ACG.
+
+Compressed size divided by original size (lower is better):
+
+| Input | GF(2) tiles | QICE | ACG phrases | xz -9 |
+|---|---|---|---|---|
+| Architecture text | 0.934 | 0.934 | 0.810 | **0.277** |
+| Rust source | 0.955 | 0.955 | 0.790 | **0.174** |
+| Executable | 0.859 | 0.756 | 0.995 | **0.321** |
+| 64-bit counter column | 0.238 | 0.210 | 1.000 | **0.066** |
+| Bit matrix, rank 4 | **0.129** | **0.129** | 1.000 | 0.898 |
+| Bit matrix, rank 16 | **0.504** | **0.504** | 1.000 | 1.000 |
+| Random bytes | 1.002 | 1.002 | 1.000 | 1.000 |
+
+Inputs were at most 1 MiB. The matrices were generated to have low rank in the tile layout, so they show the best case. The GF(3) extension never improved on QICE here. ACG was measured only as its phrase stage, not as a codec chain.
+
+**Conclusion:** QICE is not a general compressor for CrocMonster. Its value lies in low-rank bit matrices, and plain GF(2) factorisation already captured all of it at a fraction of the encoding time. If CrocMonster meets such data, build this one step on the rank functions in RustedDuck instead of porting QICE. No such data has been identified yet.

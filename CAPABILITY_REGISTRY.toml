@@ -1,5 +1,5 @@
 # CrocMonster Global Capability Registry (DEVELOPMENT.md, section 2)
-# status: implemented | formally-verified | experimentally-validated | partially-implemented | research-only | unaudited | missing
+# status: implemented | formally-verified | experimentally-validated | partially-implemented | research-only | missing
 # experimentally-validated means tests passed. It says nothing about speed.
 # "missing" entries reserve an ID and an owner. They are not implementations.
 
@@ -7,7 +7,7 @@ schema_version = 1
 audit_date = "2026-12-22"
 architecture_revision = "e3373d2d10cdab778e91eb596d866dd746c78b6a"
 audit_complete = false
-audit_gaps = ["QICE and ACG contents", "ACE implementation", "PNP-001 parts of QICE/ACG (skipped at owner direction)", "Windows and SSE2-only builds", "graph community and component algorithms"]
+audit_gaps = ["ACE implementation", "PNP-001 parts of QICE/ACG (skipped at owner direction)", "Windows and SSE2-only builds", "graph community and component algorithms"]
 
 [[capability]]
 id = "algebra.gf2.bitvector"
@@ -596,21 +596,42 @@ note = "Conditional result. Not a runtime capability."
 id = "compression.qice"
 owner = "QICE"
 repository = "FruitStack-Eval"
-revision = "35db8d45fb"
+revision = "e28a9d756c7c17f87ae49482b4fe70b315d0df76"
 license = "none detected"
-paths = ["projects/HutterPrize/QICE.md", "projects/HutterPrize/GF3_QICE.md", "projects/HutterPrize/chain-lab/src/qice.rs"]
-interface = "not audited"
-domain = "compression"
-input = "not audited"
-output = "not audited"
-exactness = "not audited"
-precision = "not audited"
+paths = ["projects/HutterPrize/chain-lab/src/qice.rs", "projects/HutterPrize/chain-lab/src/gf2_bitmap.rs", "projects/HutterPrize/chain-lab/src/gf3_bitmap.rs", "projects/HutterPrize/QICE.md"]
+interface = "encode(data, cap), decode(src, expected)"
+domain = "64x64 bit tiles: rank, Walsh and Kronecker forms over GF(2) and GF(3)"
+input = "bytes, output limit"
+output = "compressed bytes; exact inverse"
+exactness = "exact"
+precision = "exact"
 hardware = "none (portable Rust)"
 integration = ["CrocSymbol", "CrocMemory"]
-status = "unaudited"
-evidence = "files and commits located on main; contents and tests not audited"
-benchmark = "none recorded"
-note = "Must consume algebra.gf2.* and algebra.gf3.*, never own copies."
+status = "experimentally-validated"
+evidence = "module tests passed on 2026-12-22 (qice, gf2_bitmap, gf3_bitmap); round trip verified on 7 inputs"
+benchmark = "REUSE_AUDIT.md, section 7"
+note = "Reference, not adopted. Contains its own GF(2) and GF(3) elimination; a port must use the RustedDuck owners."
+
+[[capability]]
+id = "compression.acg"
+owner = "ACG"
+repository = "FruitStack-Eval"
+revision = "e28a9d756c7c17f87ae49482b4fe70b315d0df76"
+license = "none detected"
+paths = ["projects/HutterPrize/chain-lab/src/phrase_graph.rs", "projects/HutterPrize/chain-lab/src/compression_graph.rs", "projects/HutterPrize/ALGEBRAIC_COMPRESSION_GRAPH.md"]
+interface = "phrase_graph::{encode, decode}, compression_graph::optimize"
+domain = "phrase dictionary; bounded search over codec chains"
+input = "bytes, codec names, limits"
+output = "compressed bytes; best chain found"
+exactness = "exact"
+precision = "exact"
+hardware = "none (portable Rust)"
+bounds = "256 phrases of at most 64 bytes; search limits set by the caller"
+integration = ["CrocSymbol"]
+status = "experimentally-validated"
+evidence = "module tests passed on 2026-12-22 (phrase_graph, compression_graph); phrase stage round trip verified on 7 inputs"
+benchmark = "REUSE_AUDIT.md, section 7"
+note = "Reference, not adopted. The phrase dictionary is a pattern for CrocSymbol."
 
 [[capability]]
 id = "algebra.gf2.and-popcount"
@@ -657,7 +678,7 @@ owner = "CrocIR"
 interface = "ir::{Builder, Program, Value, Limits}"
 domain = "XOR, AND and population count over GF(2)^n"
 input = "typed operations, BitVector inputs"
-output = "Program with SHA-256 identity; Value"
+output = "Program with BLAKE3 identity; Value"
 exactness = "exact"
 precision = "1 bit per coordinate; u64 count"
 hardware = "none (portable Rust)"

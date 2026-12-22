@@ -16,7 +16,7 @@ This uses the existing `BitVector` and `DurableDatabase`. It tests ownership, ex
 
 | Step | Work | Depends on | Done when |
 |---|---|---|---|
-| M0 | Use RustedDuck `d80fcd0e` (newest, decided); set up the dependency; settle licence terms | owner decision on licence | A clean checkout builds against one named commit |
+| M0 | Use RustedDuck `d80fcd0e` (newest, decided); dependency set up; licence deferred by the owner | done | A clean checkout builds against one named commit |
 | M1 | Portable end-to-end foundation | M0 | All M1 checks below pass on Linux |
 | M2 (deferred) | SSE2 backend in RustedDuck as handwritten assembly | M1, and a workload where bit operations dominate | Results equal portable Rust; path counters prove the native path ran; benchmark recorded |
 | M3 | Durable storage on Windows in RustedDuck, then the Windows build | M1, a Windows test machine | M1 checks pass on Windows, including interrupted writes |
@@ -25,7 +25,7 @@ This uses the existing `BitVector` and `DurableDatabase`. It tests ownership, ex
 | M6 | CrocCompile over existing code generation | M4 | Compiled and interpreted results are equal |
 | M7 | Tokenizer, inference and attention contracts | M4, M5, model decision | One selected model has a reference result to test against |
 
-The QICE and ACG audit must finish before any compression work. PhysalisMe stays offline and is not needed for M1–M6.
+QICE and ACG are not adopted; see [REUSE_AUDIT.md](REUSE_AUDIT.md), section 7. PhysalisMe stays offline and is not needed for M1–M6.
 
 ## 3. First milestone: M1
 
@@ -59,9 +59,9 @@ cargo run --release --example foundation -- /tmp/foundation.db
 
 **What the baseline changed (2026-12-22, two runs of `examples/baseline.rs`)**
 
-- **M2 is deferred.** Population count took less than 1 % of every stored execution, from 256 to 16 million bits. A faster kernel would not be noticeable there.
+- **M2 is deferred.** Population count takes about 1 % of a stored execution or less up to 1 million bits, and about 2–3 % at 16 million bits. A faster kernel would hardly be noticeable.
 - **Interpreter copies removed.** It now borrows its inputs, which made it about six times faster at 16 million bits.
-- **The next bottleneck is the SHA-256 input digest.** It takes over 90 % of a stored execution at 16 million bits. For small inputs, the durable write dominates. Changing the digest would change stored identities, so it needs a decision first. The assembly option of the current SHA-256 library was tested and not adopted: it gained only 10–26 %.
+- **Input digests now use BLAKE3 instead of SHA-256.** At 16 million bits, the digest had taken over 90 % of a stored execution. It is now about six times faster, and the whole execution two to three times. It uses the Rust-only variant, which also runs on SSE2. For small inputs, the durable write still dominates.
 - **M3 is smaller than assumed.** RustedDuck and CrocMonster both pass `cargo check` for `x86_64-pc-windows-gnu`. What is missing is the durable database: positioned reads and a durable replacement of the manifest file. Nothing has been run on Windows.
 
 ## 4. Benchmark rules
