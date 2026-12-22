@@ -1,7 +1,7 @@
 # CrocMonster
 ## CPU-Native Bitwise Intelligence
 
-**Architecture and Research Concept — Version 1.1**  
+**Architecture and Research Concept — Version 1.2**  
 **Repository:** github.com/tonnestate/CrocMonster  
 **Author:** Björn Tonn  
 **Date:** December 2026  
@@ -1466,3 +1466,91 @@ CrocHAL discovers hardware; CrocBounds evaluates costs; CrocScheduler assigns de
 Reuse-first audit existing RustedDuck assembly, SIMD, scheduling and execution-cache implementations before adding modules. Benchmark scalar and SSE2 reference paths, optional ISA extensions, static versus adaptive worker allocation, locality-aware scheduling, register fusion, precompiled versus JIT kernels and cold versus warm execution. Include bandwidth-bound, serial, irregular and small workloads. Measure end-to-end inference and adaptation, not only isolated bit operations.
 
 Version 1.1 specifies adaptive CPU execution, not a new physical processor or operating-system kernel. No GPU-equivalent throughput, autonomous safe machine-code synthesis or measured multicore scaling is claimed. The 100 GB deployment cap, CPU-only adaptation path, single persistence layer and previous validation requirements remain binding. CrocScheduler, CrocHAL and CrocJIT are integrated architectural responsibilities, not mandatory separate services.
+
+## 100. CrocIR — Unified mathematical intermediate representation
+
+CrocIR is the shared typed representation connecting pretrained model graphs, mathematical operations, RustedDuck execution plans and supported CUDA/PTX frontends to CrocALU and native CPU execution. It extends the existing shared IR design rather than introducing a competing compiler or database.
+
+Represent types, shapes, domains, precision, layouts, effects, aliasing, dependencies, resource contracts, exactness and provenance explicitly. Support progressive lowering from mathematical operators to tensor and scalar operations, scheduled blocks and machine instructions. Preserve semantic contracts across levels. Audit existing IRs and multi-level compiler infrastructure before selecting implementation dependencies.
+
+DEVELOPMENT.md governs ownership, reuse-first and semantic deduplication. Every public capability has one canonical contract; hardware-specific backends remain behind that interface.
+
+## 101. Equality saturation and shared equivalence classes
+
+Investigate e-graphs to represent alternative equivalent expressions without committing prematurely to one rewrite sequence. Use typed, guarded rewrite rules and congruence closure, followed by cost-aware extraction. For example, a(b+c), ab+ac and ac+ab are equivalent in an appropriate exact commutative ring; this does not establish equivalence under arbitrary floating-point evaluation.
+
+Primary reference: egg: Fast and Extensible Equality Saturation, POPL 2021, https://arxiv.org/abs/2004.03082. Rust implementation: https://github.com/egraphs-good/egg.
+
+Audit egg before implementing a new e-graph engine. Bound saturation time, iterations, node count and memory. Account for extraction complexity, cyclic representations, sharing and global costs. E-graphs do not decide arbitrary program equivalence; only justified equalities may be merged.
+
+## 102. Persistent multi-level equivalence knowledge
+
+Investigate retaining verified rewrite rules, equivalence witnesses, reusable subgraphs and extraction decisions in RustedDuck and ACG. Persist versioned semantic contracts, assumptions, provenance, dependencies and applicable hardware profiles. Revalidate or invalidate records when contracts change. Do not require the entire transient e-graph to remain resident or persist every explored expression.
+
+Literature lead: E-Graphs as a Persistent Compiler Abstraction, https://arxiv.org/abs/2602.16707. Verify bibliographic metadata and exact claims against the primary source before formal citation.
+
+The proposed persistent integration with PNP, QICE, CrocPhysics, CrocQuantum and ACE is a research hypothesis, not a demonstrated novelty claim. Distinguish semantic equivalence records from hardware-specific performance decisions.
+
+## 103. Tensor graph superoptimization
+
+Reference: Equality Saturation for Tensor Graph Superoptimization (Tensat), https://arxiv.org/abs/2101.01332.
+
+Investigate graph-level rewrites before weight compression, kernel generation and scheduling. Include fusion, contraction ordering, layout changes, redundant operations and valid algebraic factorizations. Preserve shape, numerical and model-quality contracts. Approximate transformations must remain separate from exact equivalence classes unless represented with an explicit sound error relation.
+
+Compare against optimized conventional graph compilers and report optimization overhead, peak memory and end-to-end inference or adaptation performance. Do not transfer published benchmark gains directly to CrocMonster.
+
+## 104. I/O complexity and memory scheduling
+
+Use the Hong–Kung red-blue pebble game as a mathematical model for computation DAGs with limited fast storage and transfers to slower storage. Reference: I/O Complexity: The Red-Blue Pebble Game, STOC 1981, https://doi.org/10.1145/800076.802486.
+
+Additional literature lead: I/O Complexity and Pebble Games with Partial Computations, https://doi.org/10.1016/j.ipl.2026.106637; verify bibliographic details and assumptions.
+
+Extend CrocBounds and CrocScheduler with explicit trade-offs among storing, recomputing, spilling, loading and retaining intermediate results. Model registers, caches, RAM and persistent storage with appropriate multi-level extensions; a two-level pebble model alone does not describe the complete hardware hierarchy. Account for bandwidth, latency, cache sharing, transfer granularity and dependency constraints.
+
+Investigate communication-avoiding algorithms and cache-oblivious algorithms. Distinguish proven I/O bounds under a declared model from measured hardware behavior.
+
+## 105. Learned execution planning and compiler search
+
+Reference: Ansor: Generating High-Performance Tensor Programs for Deep Learning, OSDI 2020, https://www.usenix.org/conference/osdi20/presentation/zheng.
+
+Reuse applicable ideas from evolutionary search, learned cost models, program measurement and scheduling. PhysalisMe searches candidate plans; CrocHAL supplies hardware measurements; CrocBounds enforces admissibility and budgets; CrocCompile generates validated kernels. Do not create a second independent optimizer.
+
+Investigate polyhedral compilation for suitable affine loop nests, work-span analysis for dependency-aware parallel execution and partial evaluation for known inputs. Use bounded search, deterministic fallback, explicit amortization and hardware-specific cache invalidation. Evaluate against established compiler baselines.
+
+## 106. Incremental computation and differential dataflow
+
+Reference: Differential Dataflow, CIDR 2013, https://www.cidrdb.org/cidr2013/Papers/CIDR13_Paper111.pdf.
+
+Investigate incremental maintenance of derived results, iterative computations and dependency-aware updates. Connect CrocStream, CrocCache, RustedDuck and CrocLearn through shared versioned dependency graphs. Recompute only affected regions where the semantics permit it.
+
+XOR deltas provide reversible bitwise checkpoint representations; differential dataflow updates have their own algebraic semantics and must not be conflated with XOR. Account for retained state, update propagation, deletions, iteration convergence and invalidation. Compare full recomputation against incremental execution on both sparse and widespread changes.
+
+## 107. Additional scientific foundations and reuse inventory
+
+Audit primary literature and implementations for multi-level intermediate representations (MLIR), abstract interpretation, partial evaluation and Futamura projections, hash consing, binary decision diagrams, succinct data structures, communication-avoiding algorithms, cache-oblivious algorithms, work-span theory and proof-carrying code.
+
+Investigate Kolmogorov complexity as a theoretical limitation on universal algorithmic compression, not as a computable general-purpose optimal compressor.
+
+Each candidate requires a documented semantic contract, applicability, license, source revision, existing internal equivalents, implementation cost and validation plan. These research areas are inventory leads, not commitments to introduce new dependencies or separate modules.
+
+## 108. Shared constrained optimization objective
+
+For an admissible execution plan p, investigate minimizing
+
+J(p) = alpha T(p) + beta M(p) + gamma I(p) + delta E(p) + eta C(p),
+
+where T is execution time, M peak working memory, I data movement, E energy and C optimization/compilation cost. Normalize quantities to compatible dimensionless scales or use weights with explicit units. Choose weights according to workload and hardware; distinguish one-time costs from recurring costs and include expected reuse.
+
+Hard constraints include final deployment size at most 100 GB (decimal), no mandatory GPU or cloud, CPU-only adaptation path, declared semantic or model-quality requirements, hardware compatibility, resource limits and canonical public capability ownership under DEVELOPMENT.md.
+
+Use proven bounds to prune infeasible plans and measured costs to compare feasible plans. Do not claim global optimality unless proved for the specified search space and cost model. Track uncertainty and retain Pareto trade-offs where a scalar objective is insufficient.
+
+## 109. Unified optimization pipeline and validation
+
+Input model, mathematical program or supported CUDA/PTX -> typed CrocIR -> guarded equivalence exploration -> PNP/QICE/CrocPhysics/CrocQuantum transformations -> ACG sharing -> PhysalisMe search -> CrocBounds constrained extraction -> CrocScheduler/CrocStream/CrocCache planning -> CrocALU/CrocCompile/CrocJIT lowering -> CrocHAL dispatch -> CPU execution -> validation and persistent reuse.
+
+All stages share semantic contracts and capability ownership. Exact proofs, approximate quality evidence and performance measurements remain distinct. Preserve a reference path, bounded search, rollback and explicit unsupported-operation diagnostics.
+
+Prioritize a minimal typed IR and a small verified rewrite set; then compare e-graph extraction, persistent reuse, I/O-aware scheduling and incremental updates through ablation experiments. Measure compilation time, graph growth, peak RAM, deployment footprint, memory traffic, latency, throughput, quality and amortization. Include adverse cases where optimization is more expensive than execution.
+
+Version 1.2 is an architectural research specification. The cited literature leads require bibliographic and source-level audit, and library choices remain open. No implementation, measured speedup, exhaustive novelty claim or universal optimality is established. DEVELOPMENT.md remains binding; no additional database or independent duplicate compiler is introduced.
