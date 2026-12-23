@@ -533,19 +533,11 @@ impl Costs {
 
     /// Predicted nanoseconds for one application.
     pub fn apply(&self, form: Form, s: Shape) -> f64 {
-        self.apply_to(form, s, usize::MAX)
-    }
-
-    /// As `apply`, when the same `vectors` distinct vectors are applied over and over: a table is then
-    /// touched only in about 2^g (1 - (1 - 2^-g)^vectors) entries per group (H62b).
-    pub fn apply_to(&self, form: Form, s: Shape, vectors: usize) -> f64 {
         let (m, n, r) = (s.rows, s.cols, s.rank);
-        let touched = |group: usize| (1.0 - (1.0 - 0.5f64.powi(group as i32)).powf(vectors as f64)).min(1.0);
         let dots = |count: usize, width: usize| count as f64 * at(&self.dot, width, count * bytes(width));
         let table = |rows: usize, cols: usize, group: usize| {
             let count = cols.div_ceil(group);
-            let memory = ((count << group) * bytes(rows)) as f64 * touched(group);
-            count as f64 * at(&self.lookup[group / 8], rows, memory as usize)
+            count as f64 * at(&self.lookup[group / 8], rows, (count << group) * bytes(rows))
         };
         let rest = s.rest as f64 * self.rest;
         match form {

@@ -63,6 +63,11 @@ mod unix {
         (t.elapsed().as_secs_f64() * 1e3, r)
     }
 
+    /// Distinct vectors per measurement in the validation. 64 vectors applied over and over touched about
+    /// 14 MB of an 8-column table, at the edge of the shared 16 MiB L3, and its time varied by 65 % between
+    /// runs (ledger/q1_prediction.md, H65). Real use applies each vector once.
+    const VECTORS: usize = 4096;
+
     /// Median of five timed calls and the last result: one-time costs vary between runs by more than 20 %
     /// when measured once (ledger/q1_prediction.md, H63).
     fn ms5<T>(mut f: impl FnMut() -> T) -> (f64, T) {
@@ -395,8 +400,7 @@ mod unix {
             let shape = Shape { rows: m, cols: n, rank, rest: (noise * (m * n) as f64) as usize };
             let max_rank = costs.max_rank(m, n, MAX_BYTES);
             let forms = [Form::Dense, Form::Table4, Form::Table8, Form::Factors];
-            // The harness applies the same 64 vectors throughout (H62b).
-            let single: Vec<f64> = forms.iter().map(|f| costs.apply_to(*f, shape, 64)).collect();
+            let single: Vec<f64> = forms.iter().map(|f| costs.apply(*f, shape)).collect();
             let build = [0.0, costs.table(shape, 4), costs.table(shape, 8)];
             let p = if rank == 0 {
                 (single, vec![prepare(Shape { rows: max_rank + 1, cols: n, rank: max_rank, rest: 0 }, SEARCH)], vec![])
@@ -420,7 +424,7 @@ mod unix {
         for ((id, m, n, rank, noise), (single, once, even)) in unseen.into_iter().zip(plan) {
             let mut seed = (0xe0e0_0000 + u64::from(id.as_bytes()[0]) * 104_729) ^ salt;
             let a = matrix(m, n, rank, noise, &mut seed);
-            let xs: Vec<_> = (0..64).map(|_| random(n, &mut seed)).collect();
+            let xs: Vec<_> = (0..VECTORS).map(|_| random(n, &mut seed)).collect();
             let x = Matrix::new(1024, (0..n).map(|_| random(1024, &mut seed)).collect()).unwrap();
             let (max_rank, tolerance) = (costs.max_rank(m, n, MAX_BYTES), costs.tolerance(m, n));
             let (find, f) = ms(|| Factors::find(&a, max_rank, tolerance));
@@ -432,7 +436,7 @@ mod unix {
             let mut time1 = vec![];
             for (k, op) in ops.iter().enumerate() {
                 assert!(xs.iter().zip(&want).all(|(x, y)| op.apply(x) == *y));
-                let (ns, lo, hi, share) = time(64, || xs.iter().for_each(|x| { black_box(op.apply(x)); }));
+                let (ns, lo, hi, share) = time(VECTORS, || xs.iter().for_each(|x| { black_box(op.apply(x)); }));
                 println!("single {:?} {ns:.0} ns [{lo:.0}, {hi:.0}] {} build {:.2} ms cpu/wall {share:.2}", FORMS[k], score.add(1, single[k], ns), build[k]);
                 time1.push(ns);
             }
@@ -445,7 +449,7 @@ mod unix {
             };
             let op = Operator::Factors(f.clone());
             assert!(xs.iter().zip(&want).all(|(x, y)| op.apply(x) == *y));
-            let (fac, lo, hi, share) = time(64, || xs.iter().for_each(|x| { black_box(op.apply(x)); }));
+            let (fac, lo, hi, share) = time(VECTORS, || xs.iter().for_each(|x| { black_box(op.apply(x)); }));
             println!("single Factors {fac:.0} ns [{lo:.0}, {hi:.0}] {} cpu/wall {share:.2}", score.add(1, single[3], fac));
             let (check, ok) = ms(|| f.equals(&a));
             assert!(ok);
@@ -484,14 +488,14 @@ mod unix {
                     plain.push(ms(|| {
                         let table = match i { 0 => None, 1 => Some(Operator::table(&a, 4)), _ => Some(Operator::table(&a, 8)) };
                         let op = table.as_ref().unwrap_or(&dense);
-                        (0..count).for_each(|i| { black_box(op.apply(&xs[i % 64])); });
+                        (0..count).for_each(|i| { black_box(op.apply(&xs[i % VECTORS])); });
                     }).0);
                     ours.push(ms(|| {
                         let f = Factors::find(&a, max_rank, tolerance).unwrap();
                         assert!(f.equals(&a));
                         let (_, _, back) = keep(dir, &format!("{id}-{salt}-{share}-{round}"), &f.encode());
                         let op = Operator::Factors(Factors::decode(&back).unwrap());
-                        (0..count).for_each(|i| { black_box(op.apply(&xs[i % 64])); });
+                        (0..count).for_each(|i| { black_box(op.apply(&xs[i % VECTORS])); });
                     }).0);
                 }
                 plain.sort_by(f64::total_cmp);
