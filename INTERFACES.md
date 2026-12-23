@@ -18,7 +18,7 @@ Status: **proposed**, 2026-12-22. These parts exist in code: CrocIR (`src/ir.rs`
 | `Value` | bits, trits, integers or floats, with shape and width | CrocIR, using RustedDuck `BitVector` and `TritVector` |
 | `Program` | typed operations, inputs, outputs, content hash | CrocIR |
 | `Profile` | instruction sets, cores, memory, disk | CrocHAL |
-| `Bounds` | limits for time, memory, disk and selection depth | CrocBounds |
+| `Bounds` | limits for time, memory, disk and selection depth; costs also cover energy, each value marked as measured, estimated or not available | CrocBounds |
 | `Candidate` | exact revision, distance, source documents with byte ranges, exact bytes | CrocAtlas |
 | `Symbol` | lexical bytes, semantic text, algebraic `Value` or executable `Program` | CrocSymbol |
 | `Map` | name, mapping, exactness, axes, precision, region size | CrocAtlas |

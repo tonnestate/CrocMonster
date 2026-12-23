@@ -131,6 +131,21 @@ The owner has authorised changes to RustedDuck for this. Foundational functions 
 
 No speed targets are stated yet.
 
+**Energy is a permanent cost dimension** (owner, 2026-12-23), next to time, memory and data movement. Each benchmark records:
+
+| Quantity | Rule |
+|---|---|
+| Execution time and CPU time | always measured, reported separately |
+| Average power | only where the machine exposes a counter |
+| Energy per completed equivalent task | same input, same checked output |
+| Energy saved against the baseline | measured, or marked as a conditional estimate |
+| Energy of discovery, transformation, verification and execution | one value each, and the total |
+
+- CPU package energy (for example RAPL) and energy of the whole system are different quantities. State which one was measured; never derive one from the other without saying so.
+- **Development machine (checked 2026-12-23):** a KVM guest. The RAPL modules are loaded, but there is no `powercap` RAPL domain, the `power` device of `perf` has no events, and there are no power sensors and no IPMI. Neither package nor system energy can be measured here.
+- **Conditional estimate where nothing can be measured:** if both variants draw the same average power per busy core, the energy ratio equals the CPU time ratio. Wide vector units can break this assumption. Report the ratio as "estimated, equal power assumed" and never in joules.
+- Finished M8 tests are not repeated for energy values.
+
 ## 7. Constraints kept
 
 CPU first, x86-64 with SSE2 as the baseline, optional newer instructions, Linux and Windows, at most 100 GB persistent data, and RustedDuck as the only persistence engine. GPU, cloud, Python and MCP remain optional or offline.
