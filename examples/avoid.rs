@@ -63,6 +63,20 @@ mod unix {
         (t.elapsed().as_secs_f64() * 1e3, r)
     }
 
+    /// Median of five timed calls and the last result: one-time costs vary between runs by more than 20 %
+    /// when measured once (ledger/q1_prediction.md, H63).
+    fn ms5<T>(mut f: impl FnMut() -> T) -> (f64, T) {
+        let mut t = vec![];
+        let mut last = None;
+        for _ in 0..5 {
+            let (ms, r) = ms(&mut f);
+            t.push(ms);
+            last = Some(r);
+        }
+        t.sort_by(f64::total_cmp);
+        (t[2], last.unwrap())
+    }
+
     /// Commits the bytes durably to a store of their own, reopens it and reads them back.
     fn keep(dir: &Path, name: &str, bytes: &[u8]) -> (f64, f64, Vec<u8>) {
         let dir = &dir.join(name);
@@ -237,7 +251,7 @@ mod unix {
             let x = Matrix::new(1024, (0..n).map(|_| random(1024, &mut seed)).collect()).unwrap();
             let (max_rank, tolerance) = (costs.max_rank(m, n, MAX_BYTES), costs.tolerance(m, n));
             let cpu = cpu_ns();
-            let (find, f) = ms(|| Factors::find(&a, max_rank, tolerance));
+            let (find, f) = ms5(|| Factors::find(&a, max_rank, tolerance));
             let find_cpu = (cpu_ns() - cpu) / 1e6;
             println!("== {id}: {m}x{n} rank {rank} noise {noise}; found {:?}; search {find:.2} ms (cpu {find_cpu:.2})", f.as_ref().map(|f| (f.rank(), f.rest())));
             let dense = Operator::Dense(a.clone());
@@ -262,12 +276,16 @@ mod unix {
             let (fac, lo, hi, share) = time(64, || xs.iter().for_each(|x| { black_box(op.apply(x)); }));
             println!("single Factors {fac:.0} ns [{lo:.0}, {hi:.0}] {} cpu/wall {share:.2}", score.add(1, single[3], fac));
             let cpu = cpu_ns();
-            let (check, ok) = ms(|| f.equals(&a));
+            let (check, ok) = ms5(|| f.equals(&a));
             let check_cpu = (cpu_ns() - cpu) / 1e6;
             assert!(ok);
             let bytes = f.encode();
-            let (store, load, back) = keep(dir, &format!("{id}-{salt}"), &bytes);
-            let (decode, again) = ms(|| Factors::decode(&back).unwrap());
+            let mut kept: Vec<_> = (0..5).map(|k| keep(dir, &format!("{id}-{salt}-{k}"), &bytes)).collect();
+            let mid = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v[2] };
+            let store = mid(&mut kept.iter().map(|k| k.0).collect());
+            let load = mid(&mut kept.iter().map(|k| k.1).collect());
+            let back = kept.pop().unwrap().2;
+            let (decode, again) = ms5(|| Factors::decode(&back).unwrap());
             assert_eq!(again, f);
             let measured = [find, check, store, load + decode];
             for (k, name) in ["search", "verify", "store", "load+decode"].iter().enumerate() {
@@ -377,7 +395,8 @@ mod unix {
             let shape = Shape { rows: m, cols: n, rank, rest: (noise * (m * n) as f64) as usize };
             let max_rank = costs.max_rank(m, n, MAX_BYTES);
             let forms = [Form::Dense, Form::Table4, Form::Table8, Form::Factors];
-            let single: Vec<f64> = forms.iter().map(|f| costs.apply(*f, shape)).collect();
+            // The harness applies the same 64 vectors throughout (H62b).
+            let single: Vec<f64> = forms.iter().map(|f| costs.apply_to(*f, shape, 64)).collect();
             let build = [0.0, costs.table(shape, 4), costs.table(shape, 8)];
             let p = if rank == 0 {
                 (single, vec![prepare(Shape { rows: max_rank + 1, cols: n, rank: max_rank, rest: 0 }, SEARCH)], vec![])
@@ -409,7 +428,7 @@ mod unix {
             let dense = Operator::Dense(a.clone());
             let want: Vec<_> = xs.iter().map(|v| dense.apply(v)).collect();
             let ops = [Operator::Dense(a.clone()), Operator::table(&a, 4), Operator::table(&a, 8)];
-            let build = [0.0, ms(|| Operator::table(&a, 4)).0, ms(|| Operator::table(&a, 8)).0];
+            let build = [0.0, ms5(|| Operator::table(&a, 4)).0, ms5(|| Operator::table(&a, 8)).0];
             let mut time1 = vec![];
             for (k, op) in ops.iter().enumerate() {
                 assert!(xs.iter().zip(&want).all(|(x, y)| op.apply(x) == *y));

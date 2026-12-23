@@ -81,6 +81,20 @@ pub fn mul(a: &Matrix, x: &Matrix, group: usize) -> Matrix {
     Matrix { rows: y, cols: width }
 }
 
+fn flip(v: &mut BitVector, k: usize) {
+    let bit = v.get(k) == Some(true);
+    v.set(k, !bit).expect("index in range");
+}
+
+/// Whether `a + b` has at most `limit` ones; stops counting early.
+fn within(a: &BitVector, b: &BitVector, limit: usize) -> bool {
+    let mut count = 0;
+    a.words().iter().zip(b.words()).all(|(x, y)| {
+        count += (x ^ y).count_ones() as usize;
+        count <= limit
+    })
+}
+
 fn ones(v: &BitVector) -> impl Iterator<Item = usize> + '_ {
     v.words().iter().enumerate().flat_map(|(i, &w)| {
         std::iter::successors((w != 0).then_some(w), |w| Some(w & (w - 1)).filter(|w| *w != 0))
@@ -138,42 +152,152 @@ pub struct Factors {
 impl Factors {
     /// Elimination that keeps a remainder of at most `tolerance` ones as part of R.
     /// Stops with `None` as soon as the rank exceeds `max_rank`.
+    ///
+    /// Robust to a few flipped bits (ledger/q1_prediction.md, H64). A flip on the leading position of a
+    /// basis row would make the reduction add that row wrongly and turn a light remainder into a new basis
+    /// row; before adding one, the remainder is tried with each such correction, which by linearity is
+    /// `reduce(e_lead) + e_lead`. A flip inside a row that became a basis row shows as a column of R shared
+    /// by that row's users; the row is then moved to the end and the elimination repeated, so that a clean
+    /// row is chosen instead. Every result is an exact identity whichever rows are chosen.
     pub fn find(a: &Matrix, max_rank: usize, tolerance: usize) -> Option<Self> {
-        // Basis row, its leading position, and the combination used per row of A.
+        let mut defer: Vec<usize> = vec![];
+        let mut later = vec![false; a.rows.len()];
+        for pass in 0.. {
+            let order: Vec<usize> = (0..a.rows.len()).filter(|&i| !later[i]).chain(defer.iter().copied()).collect();
+            let (f, mine, source) = Self::eliminate(a, &order, max_rank, tolerance)?;
+            let dirty = if pass < 3 { f.dirty_sources(&mine, &source) } else { vec![] };
+            let fresh: Vec<usize> = dirty.into_iter().filter(|&i| !later[i]).collect();
+            if fresh.is_empty() {
+                return Some(f);
+            }
+            for i in fresh {
+                later[i] = true;
+                defer.push(i);
+            }
+        }
+        unreachable!()
+    }
+
+    /// One elimination in the given row order. Also returns, per row of A, its basis rows (as bits),
+    /// and the row of A each basis row came from.
+    fn eliminate(a: &Matrix, order: &[usize], max_rank: usize, tolerance: usize) -> Option<(Self, Vec<BitVector>, Vec<usize>)> {
+        let width = max_rank + 1;
         let mut basis: Vec<(usize, BitVector)> = vec![];
-        let mut used: Vec<Vec<usize>> = Vec::with_capacity(a.rows.len());
+        // Per basis row k: reduce(e_lead_k) + e_lead_k, and the basis rows it is the sum of.
+        let mut fix: Vec<(BitVector, BitVector)> = vec![];
+        let mut source = vec![];
+        let mut mine = vec![BitVector::zero(width); a.rows.len()];
         let mut rest = vec![];
-        for (i, row) in a.rows.iter().enumerate() {
-            let mut row = row.clone();
-            let mut mine = vec![];
+        for &i in order {
+            let mut row = a.rows[i].clone();
+            let used = &mut mine[i];
             for (k, (lead, b)) in basis.iter().enumerate() {
                 if row.get(*lead) == Some(true) {
                     row.xor_assign(b).expect("equal widths");
-                    mine.push(k);
+                    flip(used, k);
+                }
+            }
+            if row.count_ones() > tolerance as u64 {
+                if let Some((v, c)) = fix.iter().find(|(v, _)| within(&row, v, tolerance)) {
+                    row.xor_assign(v).expect("equal widths");
+                    used.xor_assign(c).expect("equal widths");
                 }
             }
             if row.count_ones() <= tolerance as u64 {
                 rest.extend(ones(&row).map(|j| (i as u32, j as u32)));
-            } else {
-                if basis.len() == max_rank {
-                    return None;
-                }
-                mine.push(basis.len());
-                basis.push((row.highest().expect("not zero"), row));
+                continue;
             }
-            used.push(mine);
+            if basis.len() == max_rank {
+                return None;
+            }
+            let (k, lead) = (basis.len(), row.highest().expect("not zero"));
+            flip(used, k);
+            for (v, c) in fix.iter_mut() {
+                if v.get(lead) == Some(true) {
+                    v.xor_assign(&row).expect("equal widths");
+                    flip(c, k);
+                }
+            }
+            basis.push((lead, row));
+            source.push(i);
+            // reduce(e_lead) over all basis rows, then + e_lead: the sum of the basis rows used.
+            let mut e = BitVector::zero(a.cols);
+            e.set(lead, true).expect("index in range");
+            let mut c = BitVector::zero(width);
+            for (kk, (l, b)) in basis.iter().enumerate() {
+                if e.get(*l) == Some(true) {
+                    e.xor_assign(b).expect("equal widths");
+                    flip(&mut c, kk);
+                }
+            }
+            flip(&mut e, lead);
+            fix.push((e, c));
         }
         let mut left = vec![BitVector::zero(a.rows.len()); basis.len()];
-        for (i, mine) in used.iter().enumerate() {
-            for &k in mine {
+        for (i, used) in mine.iter().enumerate() {
+            for k in ones(used) {
                 left[k].set(i, true).expect("index in range");
             }
         }
-        Some(Self {
+        rest.sort_unstable();
+        let f = Self {
             left: Matrix { rows: left, cols: a.rows.len() },
             right: Matrix { rows: basis.into_iter().map(|(_, b)| b).collect(), cols: a.cols },
             rest,
-        })
+        };
+        Some((f, mine, source))
+    }
+
+    /// Rows of A that became basis rows although a flipped bit inside them shows as a column of R
+    /// shared by the rows that, written over the source rows, use them (PNP-001 T97: such an entry
+    /// would otherwise be a further pivot). Empty for factors without such a column.
+    fn dirty_sources(&self, mine: &[BitVector], source: &[usize]) -> Vec<usize> {
+        let (m, r) = (self.left.cols, self.rank());
+        let mut count = vec![0usize; self.right.cols];
+        self.rest.iter().for_each(|&(_, j)| count[j as usize] += 1);
+        let heavy = 8 + 4 * self.rest.len() / self.right.cols.max(1);
+        let columns: Vec<usize> = (0..count.len()).filter(|&j| count[j] > heavy).collect();
+        if columns.is_empty() {
+            return vec![];
+        }
+        // Basis row k as a sum of source rows, then each row of A as a sum of source rows.
+        let width = mine.first().map_or(0, BitVector::width);
+        let mut expand: Vec<BitVector> = Vec::with_capacity(r);
+        for k in 0..r {
+            let mut e = BitVector::zero(width);
+            flip(&mut e, k);
+            for kk in ones(&mine[source[k]]).filter(|&kk| kk != k) {
+                e.xor_assign(&expand[kk]).expect("equal widths");
+            }
+            expand.push(e);
+        }
+        let mut users = vec![BitVector::zero(m); r];
+        for (i, used) in mine.iter().enumerate() {
+            let mut x = BitVector::zero(width);
+            for k in ones(used) {
+                x.xor_assign(&expand[k]).expect("equal widths");
+            }
+            for k in ones(&x) {
+                users[k].set(i, true).expect("index in range");
+            }
+        }
+        let mut dirty = vec![];
+        for j in columns {
+            let mut carry = BitVector::zero(m);
+            self.rest.iter().filter(|e| e.1 as usize == j).for_each(|e| carry.set(e.0 as usize, true).expect("index in range"));
+            let best = (0..r).map(|k| {
+                let mut both = users[k].clone();
+                both.and_assign(&carry).expect("equal widths");
+                let inter = both.count_ones() as f64;
+                (inter / (users[k].count_ones() as f64 + carry.count_ones() as f64 - inter).max(1.0), k)
+            }).max_by(|x, y| x.0.total_cmp(&y.0));
+            if let Some((_, k)) = best.filter(|b| b.0 > 0.5) {
+                dirty.push(source[k]);
+            }
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+        dirty
     }
 
     pub fn rank(&self) -> usize {
@@ -329,7 +453,9 @@ pub struct Shape {
 
 const WORDS: [usize; 5] = [1, 4, 16, 64, 128];
 /// 16 MiB is the size of L3 here; without it the model interpolated across that step.
-const BYTES: [usize; 5] = [16 << 10, 256 << 10, 4 << 20, 16 << 20, 64 << 20];
+// 8 MiB: between 4 and 16 MiB the cost is flat up to about 6 MiB and then linear, not linear in the
+// logarithm (ledger/q1_prediction.md, H62c).
+const BYTES: [usize; 6] = [16 << 10, 256 << 10, 4 << 20, 8 << 20, 16 << 20, 64 << 20];
 
 type Grid = [[f64; WORDS.len()]; BYTES.len()];
 
@@ -407,11 +533,19 @@ impl Costs {
 
     /// Predicted nanoseconds for one application.
     pub fn apply(&self, form: Form, s: Shape) -> f64 {
+        self.apply_to(form, s, usize::MAX)
+    }
+
+    /// As `apply`, when the same `vectors` distinct vectors are applied over and over: a table is then
+    /// touched only in about 2^g (1 - (1 - 2^-g)^vectors) entries per group (H62b).
+    pub fn apply_to(&self, form: Form, s: Shape, vectors: usize) -> f64 {
         let (m, n, r) = (s.rows, s.cols, s.rank);
+        let touched = |group: usize| (1.0 - (1.0 - 0.5f64.powi(group as i32)).powf(vectors as f64)).min(1.0);
         let dots = |count: usize, width: usize| count as f64 * at(&self.dot, width, count * bytes(width));
         let table = |rows: usize, cols: usize, group: usize| {
             let count = cols.div_ceil(group);
-            count as f64 * at(&self.lookup[group / 8], rows, (count << group) * bytes(rows))
+            let memory = ((count << group) * bytes(rows)) as f64 * touched(group);
+            count as f64 * at(&self.lookup[group / 8], rows, memory as usize)
         };
         let rest = s.rest as f64 * self.rest;
         match form {
@@ -658,6 +792,20 @@ mod tests {
         let bit = other.rows[95].get(127).unwrap();
         other.rows[95].set(127, !bit).unwrap();
         assert!(!f.equals(&other));
+    }
+
+    #[test]
+    fn flipped_bits_do_not_raise_the_rank() {
+        // ledger/q1_prediction.md, H64: before, 8 of 100 such matrices kept rank 16 (Python prototype).
+        let (mut kept, mut high) = (0, 0);
+        for k in 0..20 {
+            let a = sample(256, 256, 16, 40, &mut (900 + k));
+            let f = Factors::find(&a, 32, 12).unwrap();
+            assert!(f.equals(&a));
+            kept += usize::from(f.rank() == 16);
+            high += usize::from(f.rest() > 120);
+        }
+        assert!(kept >= 18 && high <= 1, "kept {kept} high {high}");
     }
 
     #[test]
