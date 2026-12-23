@@ -159,7 +159,7 @@ The first of these commit changes alone missed its prediction: it was expected t
 **Limits and open points**
 
 - Searches in small stores that fit into memory are 8 to 24 times slower than with the former index in RAM. With 17,000 segments and eight axes, a linear scan is faster. In return, opening builds nothing.
-- Memory stays constant with size, time does not. From 500,000 to 5,000,000 segments, adding a segment became about 6 times slower and a search about 13 times (alone on the machine). Keys are hashes, so each new entry reads tree pages at random places, and the number of requests the disk can serve per second becomes the limit. Fewer requests need another page layout. That is later work.
+- Memory stays constant with size, time does not. From 500,000 to 5,000,000 segments, adding a segment became about 6 times slower and a search about 13 times (alone on the machine). Measured: about 8 to 9 read requests per new segment instead of 1, most of them for tree pages. Likely explanation, not proven: keys are hashes, so new entries reach tree pages at random places that no longer fit into memory. Another page layout or larger batches could reduce this; neither was tested. That is later work.
 - Three quarters of the requests of a search in the large store only locate blocks of the index.
 - Short paragraphs need about 10 times their size on disk at 500,000 segments and 14 times at 5,000,000, because every segment has its own version entry and addresses, and each commit rewrites tree paths.
 - Files are only appended. Merged runs and the pieces of an interrupted conversion are not reclaimed.
