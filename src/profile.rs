@@ -71,7 +71,9 @@ impl Profile {
         Self { signature, entries: vec![] }
     }
 
+    /// Add an entry; a re-measured name replaces the old value.
     pub fn add(&mut self, name: &str, value: f64, unit: &str, label: Label) {
+        self.entries.retain(|e| e.name != name);
         self.entries.push(Entry { name: name.into(), value, unit: unit.into(), label });
     }
 
@@ -159,6 +161,8 @@ mod tests {
         p.add("clock", 2.379, "GHz", Label::Inferred);
         p.add("chase 96 KiB", 5.07, "ns", Label::Measured);
         p.add("odd", 0.1 + 0.2, "x", Label::Measured);
+        p.add("clock", 2.38, "GHz", Label::Inferred);
+        assert_eq!((p.get("clock"), p.entries.len()), (Some(2.38), 3), "re-measuring replaces");
         assert_eq!(Profile::decode(&p.encode()).unwrap(), p, "exact round trip, also for inexact decimals");
         assert!(p.revalidate(&[("clock", 2.3), ("chase 96 KiB", 5.5)], 0.15).is_empty());
         assert_eq!(p.revalidate(&[("clock", 1.8), ("missing", 1.0)], 0.15), ["clock", "missing"]);

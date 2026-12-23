@@ -322,12 +322,18 @@ fn m4rm_body<const W: usize, const K: usize>(a: &[u64], aw: usize, m: usize, x: 
     }
 }
 
-fn kernels() {
+fn kernels(dir: Option<String>) {
+    use crocmonster::profile::{host_facts, persist, signature, Label, Profile};
+    let sig = signature(&host_facts());
+    let mut prof = dir.as_ref().map(|d| persist::load(std::path::Path::new(d), &sig).unwrap().unwrap_or_else(|| Profile::new(sig.clone())));
     use crocmonster::linear::{mul, Matrix};
     use crocmonster::BitVector;
     let mut s = 0x5132_0002u64;
     const W: usize = 16;
-    for (id, m, n) in [("u", 3584usize, 3584usize), ("x", 4608, 4608), ("y", 2560, 2560)] {
+    for (id, m, n) in [("u", 3584usize, 3584usize), ("x", 4608, 4608), ("y", 2560, 2560), ("p", 4096, 4096)] {
+        let key = format!("choice m4rm {m}x{n}x1024 k");
+        if let Some(k) = prof.as_ref().and_then(|p| p.get(&key)) { println!("kernels {id}: stored choice k={k} for this hardware signature"); }
+        let mut best = (f64::INFINITY, 0usize);
         let aw = n.div_ceil(64);
         let a: Vec<u64> = (0..m * aw).map(|i| if (i % aw + 1) * 64 > n { next(&mut s) & ((1u64 << (n % 64)) - 1).max(u64::MAX * u64::from(n % 64 == 0)) } else { next(&mut s) }).collect();
         let x: Vec<u64> = (0..n * W).map(|_| next(&mut s)).collect();
@@ -347,6 +353,7 @@ fn kernels() {
             for i in 0..m { assert_eq!(&y[i * W..(i + 1) * W], want.rows()[i].words(), "{id} k={k} row {i}"); }
             let ns = median(steps, || { row(k, &mut y, &mut t); black_box(&y); });
             line += &format!("; contiguous k={k} {ns:.2}");
+            if ns < best.0 { best = (ns, k); }
         }
         m4rm_sse2::<W, 1>(&a, aw, m, &x, n, &mut y, &mut t);
         for i in 0..m { assert_eq!(&y[i * W..(i + 1) * W], want.rows()[i].words(), "{id} sse2 row {i}"); }
@@ -364,7 +371,9 @@ fn kernels() {
         });
         line += &format!("; packing A and X {pack:.2}");
         println!("{line}");
+        if let Some(p) = prof.as_mut() { p.add(&key, best.1 as f64, "k", Label::Measured); p.add(&format!("m4rm {m}x{n}x1024 best ns"), best.0, "ns", Label::Measured); }
     }
+    if let (Some(d), Some(p)) = (dir, prof) { persist::save(std::path::Path::new(&d), &p).unwrap(); println!("saved choices under {}", p.signature); }
 }
 
 /// Raw Linux system call with up to six arguments (no libc dependency in this crate).
@@ -395,7 +404,7 @@ fn quartiles(ops: usize, batch: usize, mut f: impl FnMut(usize)) -> (f64, f64, f
 
 /// T_reload per 4 KiB at random page offsets, the three cases of H20 kept apart: RAM copy, page cache (pread; and a minor
 /// fault on a fresh shared mapping, MADV_RANDOM), device (O_DIRECT). The file is only read.
-fn reload(path: &str) {
+fn reload(path: &str) -> Vec<(String, f64)> {
     use std::os::unix::fs::{FileExt, OpenOptionsExt};
     use std::os::fd::AsRawFd;
     const P: usize = 4096;
@@ -405,16 +414,17 @@ fn reload(path: &str) {
     let mut s = 0x5132_0005u64;
     let mut order: Vec<usize> = (0..pages).collect();
     for i in (1..pages).rev() { order.swap(i, (next(&mut s) % (i as u64 + 1)) as usize); }
-    let show = |name: &str, (a, b, c): (f64, f64, f64)| println!("reload {name}: p25 {a:.0} p50 {b:.0} p75 {c:.0} ns per 4 KiB");
+    let mut out: Vec<(String, f64)> = Vec::new();
+    let show = |out: &mut Vec<(String, f64)>, name: &str, (a, b, c): (f64, f64, f64)| { println!("reload {name}: p25 {a:.0} p50 {b:.0} p75 {c:.0} ns per 4 KiB"); out.push((format!("reload {} p50 ns", name.split(" (").next().unwrap()), b)); };
     // RAM: a buffer of the file's size, copied page by page in random order (working set far above L3).
     let ram: Vec<u8> = (0..len).map(|i| i as u8).collect();
     let mut buf = vec![0u8; P];
-    show("RAM copy", quartiles(pages.min(60_000), 16, |i| { let o = order[i] * P; buf.copy_from_slice(&ram[o..o + P]); black_box(&buf); }));
+    show(&mut out, "RAM copy", quartiles(pages.min(60_000), 16, |i| { let o = order[i] * P; buf.copy_from_slice(&ram[o..o + P]); black_box(&buf); }));
     drop(ram);
     // Page cache: warm the file, then pread.
     let mut all = vec![0u8; 1 << 20];
     for o in (0..len).step_by(1 << 20) { file.read_at(&mut all, o as u64).unwrap(); }
-    show("page cache pread", quartiles(pages.min(60_000), 16, |i| { file.read_at(&mut buf, (order[i] * P) as u64).unwrap(); black_box(&buf); }));
+    show(&mut out, "page cache pread", quartiles(pages.min(60_000), 16, |i| { file.read_at(&mut buf, (order[i] * P) as u64).unwrap(); black_box(&buf); }));
     // Minor fault: fresh mapping per sample, every page touched once (cached file, so no device read).
     for rep in 0..3 {
         let addr = unsafe { sys(9, [0, len, 1, 1, file.as_raw_fd() as usize, 0]) }; // PROT_READ, MAP_SHARED
@@ -425,15 +435,35 @@ fn reload(path: &str) {
         unsafe { sys(11, [addr as usize, len, 0, 0, 0, 0]); }
         let faults = minflt() - f0;
         let touched = pages.min(60_000) as f64;
-        show(&format!("minor fault (mapping {rep}, madvise {adv}, {:.3} faults per touch; per fault p50 {:.0})", faults as f64 / touched, q.1 * touched / faults.max(1) as f64), q);
+        show(&mut out, &format!("minor fault touch (mapping {rep}, madvise {adv}, {:.3} faults per touch; per fault p50 {:.0})", faults as f64 / touched, q.1 * touched / faults.max(1) as f64), q);
+        if rep == 2 { out.push(("minor fault per fault p50 ns".into(), q.1 * touched / faults.max(1) as f64)); out.push(("fault-around pages".into(), touched / faults.max(1) as f64)); }
     }
     // Device: O_DIRECT reads into an aligned buffer; offsets not read in this run before.
     let direct = std::fs::OpenOptions::new().read(true).custom_flags(0o40000).open(path).expect("O_DIRECT");
     let layout = std::alloc::Layout::from_size_align(P, P).unwrap();
     let ptr = unsafe { std::alloc::alloc(layout) };
     let dbuf = unsafe { std::slice::from_raw_parts_mut(ptr, P) };
-    show("device O_DIRECT", quartiles(4000.min(pages), 4, |i| { direct.read_at(dbuf, (order[pages - 1 - i] * P) as u64).unwrap(); black_box(&dbuf); }));
+    show(&mut out, "device O_DIRECT", quartiles(4000.min(pages), 4, |i| { direct.read_at(dbuf, (order[pages - 1 - i] * P) as u64).unwrap(); black_box(&dbuf); }));
     unsafe { std::alloc::dealloc(ptr, layout); }
+    out
+}
+
+/// Synchronization costs: uncontended `lock xadd` (dependent chain) and a cache-line round trip between two threads.
+fn sync() -> Vec<(String, f64)> {
+    use std::sync::atomic::{AtomicU64, Ordering::*};
+    use std::sync::Arc;
+    let a = AtomicU64::new(0);
+    let xadd = median(ITERS, || { for _ in 0..ITERS { a.fetch_add(1, AcqRel); } });
+    let flag = Arc::new(AtomicU64::new(0));
+    let f2 = Arc::clone(&flag);
+    const N: u64 = 200_000;
+    let t = std::thread::spawn(move || { for i in 0..N { while f2.load(Acquire) != 2 * i + 1 {} f2.store(2 * i + 2, Release); } });
+    let clock = Instant::now();
+    for i in 0..N { flag.store(2 * i + 1, Release); while flag.load(Acquire) != 2 * i + 2 {} }
+    let rt = clock.elapsed().as_nanos() as f64 / N as f64;
+    t.join().unwrap();
+    println!("sync: lock xadd uncontended {xadd:.2} ns; cache-line round trip between two threads {rt:.0} ns (vCPU placement not pinned)");
+    vec![("lock xadd ns".into(), xadd), ("line round trip 2 threads ns".into(), rt)]
 }
 
 /// The M8 read trace (tests/paged_contents.rs: 5 rounds of 50000 xorshift64 keys) as page numbers of 4 KiB payloads stored
@@ -546,8 +576,9 @@ fn payload_rank() {
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
-    if mode == "kernels" { return kernels(); }
-    if mode == "reload" { return reload(&std::env::args().nth(2).expect("file")); }
+    if mode == "kernels" { return kernels(std::env::args().nth(2)); }
+    if mode == "reload" { reload(&std::env::args().nth(2).expect("file")); return; }
+    if mode == "sync" { sync(); return; }
     if mode == "evict" { payload_rank(); return evict(); }
     if mode == "paged" { return paged(&std::env::args().nth(2).expect("store directory")); }
     if mode == "profile" || mode == "check" {
@@ -567,6 +598,11 @@ fn main() {
             for (n, l, t) in [("popcnt", popcnt_lat(), popcnt_tp()), ("pext", pext_lat(), pext_tp()), ("pdep", pdep_lat(), pdep_tp())] {
                 p.add(&format!("{n} latency cycles"), l / ns_add, "cycles", Label::Inferred);
                 p.add(&format!("{n} reciprocal throughput cycles"), t / ns_add, "cycles", Label::Inferred);
+            }
+            // R-i: synchronization and OS overhead; access-pattern costs of a file if one is given (read only).
+            for (n, v) in sync() { p.add(&n, v, "ns", Label::Measured); }
+            if let Some(f) = std::env::args().nth(3) {
+                for (n, v) in reload(&f) { let l = if n.contains("per fault") || n.contains("pages") { Label::Inferred } else { Label::Measured }; p.add(&n, v, if n.contains("pages") { "pages" } else { "ns" }, l); }
             }
             persist::save(&dir, &p).unwrap();
             println!("saved profile {} with {} entries; facts:\n{facts}", p.signature, p.entries.len());
