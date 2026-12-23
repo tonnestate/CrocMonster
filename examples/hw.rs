@@ -274,8 +274,102 @@ fn quick(ns_add: f64, s: &mut u64) -> Vec<(&'static str, f64)> {
 
 fn fastest_clock() -> f64 { clock().min(clock()).min(clock()).min(xor_lat()) }
 
+/// M4RM on contiguous row-major words: `k` tables of 256 entries (groups of 8 columns of A) per pass, each output row
+/// read and written once per pass. `w` words per row of X and Y. Measurement prototype for D5, not a library kernel.
+#[target_feature(enable = "avx2")]
+unsafe fn m4rm_k<const W: usize, const K: usize>(a: &[u64], aw: usize, m: usize, x: &[u64], n: usize, y: &mut [u64], t: &mut [u64]) {
+    m4rm_body::<W, K>(a, aw, m, x, n, y, t)
+}
+
+/// The same body in the SSE2 baseline build, to separate instruction set from layout.
+fn m4rm_sse2<const W: usize, const K: usize>(a: &[u64], aw: usize, m: usize, x: &[u64], n: usize, y: &mut [u64], t: &mut [u64]) {
+    m4rm_body::<W, K>(a, aw, m, x, n, y, t)
+}
+
+#[inline(always)]
+fn m4rm_body<const W: usize, const K: usize>(a: &[u64], aw: usize, m: usize, x: &[u64], n: usize, y: &mut [u64], t: &mut [u64]) {
+    y.fill(0);
+    let groups = n.div_ceil(8);
+    let mut g0 = 0;
+    while g0 < groups {
+        let k = K.min(groups - g0);
+        for j in 0..k {
+            let g = g0 + j;
+            let tab = &mut t[j * 256 * W..(j + 1) * 256 * W];
+            tab[..W].fill(0);
+            for e in 1..256usize {
+                let low = e & (e - 1);
+                let r = g * 8 + e.trailing_zeros() as usize;
+                for wd in 0..W {
+                    let src = if r < n { x[r * W + wd] } else { 0 };
+                    tab[e * W + wd] = tab[low * W + wd] ^ src;
+                }
+            }
+        }
+        for i in 0..m {
+            let row = &a[i * aw..(i + 1) * aw];
+            let mut acc = [0u64; W];
+            for j in 0..k {
+                let g = g0 + j;
+                let e = (row[g * 8 / 64] >> (g * 8 % 64) & 255) as usize;
+                let tab = &t[(j * 256 + e) * W..(j * 256 + e + 1) * W];
+                for wd in 0..W { acc[wd] ^= tab[wd]; }
+            }
+            let out = &mut y[i * W..(i + 1) * W];
+            for wd in 0..W { out[wd] ^= acc[wd]; }
+        }
+        g0 += k;
+    }
+}
+
+fn kernels() {
+    use crocmonster::linear::{mul, Matrix};
+    use crocmonster::BitVector;
+    let mut s = 0x5132_0002u64;
+    const W: usize = 16;
+    for (id, m, n) in [("u", 3584usize, 3584usize), ("x", 4608, 4608), ("y", 2560, 2560)] {
+        let aw = n.div_ceil(64);
+        let a: Vec<u64> = (0..m * aw).map(|i| if (i % aw + 1) * 64 > n { next(&mut s) & ((1u64 << (n % 64)) - 1).max(u64::MAX * u64::from(n % 64 == 0)) } else { next(&mut s) }).collect();
+        let x: Vec<u64> = (0..n * W).map(|_| next(&mut s)).collect();
+        let am = Matrix::new(n, (0..m).map(|i| BitVector::from_words(n, a[i * aw..(i + 1) * aw].to_vec()).unwrap()).collect()).unwrap();
+        let xm = Matrix::new(W * 64, (0..n).map(|r| BitVector::from_words(W * 64, x[r * W..(r + 1) * W].to_vec()).unwrap()).collect()).unwrap();
+        let want = mul(&am, &xm, 8);
+        let steps = (m * n.div_ceil(8)) as u64;
+        let base = median(steps, || { black_box(mul(&am, &xm, 8)); });
+        let mut y = vec![0u64; m * W];
+        let mut t = vec![0u64; 8 * 256 * W];
+        let row = |k: usize, y: &mut Vec<u64>, t: &mut Vec<u64>| unsafe { match k {
+            1 => m4rm_k::<W, 1>(&a, aw, m, &x, n, y, t), 2 => m4rm_k::<W, 2>(&a, aw, m, &x, n, y, t),
+            4 => m4rm_k::<W, 4>(&a, aw, m, &x, n, y, t), _ => m4rm_k::<W, 8>(&a, aw, m, &x, n, y, t) } };
+        let mut line = format!("kernels {id} {m}x{n}x1024: linear::mul (row allocations) {base:.2} ns/step");
+        for k in [1usize, 2, 4, 8] {
+            row(k, &mut y, &mut t);
+            for i in 0..m { assert_eq!(&y[i * W..(i + 1) * W], want.rows()[i].words(), "{id} k={k} row {i}"); }
+            let ns = median(steps, || { row(k, &mut y, &mut t); black_box(&y); });
+            line += &format!("; contiguous k={k} {ns:.2}");
+        }
+        m4rm_sse2::<W, 1>(&a, aw, m, &x, n, &mut y, &mut t);
+        for i in 0..m { assert_eq!(&y[i * W..(i + 1) * W], want.rows()[i].words(), "{id} sse2 row {i}"); }
+        let ns = median(steps, || { m4rm_sse2::<W, 1>(&a, aw, m, &x, n, &mut y, &mut t); black_box(&y); });
+        line += &format!("; contiguous k=1 SSE2 build {ns:.2}");
+        m4rm_sse2::<W, 8>(&a, aw, m, &x, n, &mut y, &mut t);
+        for i in 0..m { assert_eq!(&y[i * W..(i + 1) * W], want.rows()[i].words(), "{id} sse2 k=8 row {i}"); }
+        let ns = median(steps, || { m4rm_sse2::<W, 8>(&a, aw, m, &x, n, &mut y, &mut t); black_box(&y); });
+        line += &format!("; contiguous k=8 SSE2 build {ns:.2}");
+        // Packing: rows of A and X (per-row BitVectors) into the contiguous buffers, per step of one product.
+        let pack = median(steps, || {
+            let pa: Vec<u64> = am.rows().iter().flat_map(|r| r.words().iter().copied()).collect();
+            let px: Vec<u64> = xm.rows().iter().flat_map(|r| r.words().iter().copied()).collect();
+            black_box((pa, px));
+        });
+        line += &format!("; packing A and X {pack:.2}");
+        println!("{line}");
+    }
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
+    if mode == "kernels" { return kernels(); }
     if mode == "paged" { return paged(&std::env::args().nth(2).expect("store directory")); }
     if mode == "profile" || mode == "check" {
         use crocmonster::profile::{host_facts, persist, signature, Label, Profile};
