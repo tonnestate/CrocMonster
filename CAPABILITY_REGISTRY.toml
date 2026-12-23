@@ -907,4 +907,4 @@ integration = ["CrocBounds", "CrocSelect"]
 status = "experimentally-validated"
 evidence = "cargo test --release: 36 passed, 0 failed, 2026-12-23; IMPLEMENTATION_PLAN.md, section 8"
 benchmark = "examples/avoid.rs"
-note = "Batched products (mul, Factors::product) follow the M4RI table method without Strassen. Cost predictions, including one-time costs, missed the 20 % limit in 2 of 2 runs (64 % and 79 % within it); decisions taken from them were right in 12 of 12 new cases."
+note = "Batched products (mul, Factors::product) follow the M4RI table method without Strassen; M4RI itself is 1.7 to 2.3 times faster. Cost predictions missed the 20 % limit in 4 of 4 runs (64 to 79 % within it); decisions taken from them were right in 38 of 42 whole-path tests on new matrices."

@@ -179,10 +179,19 @@ CPU first, x86-64 with SSE2 as the baseline, optional newer instructions, Linux 
 - **Predicted in advance, on new matrices:** the model now also predicts search, verification, storing and loading, and the break-even. Of all predictions, 64 % and 79 % were within 20 % (required: 80 %). Causes: the calibration varies by up to 40 % between runs on this shared machine; the search is underestimated by 22 to 50 % because allocations per row are not modelled; loading varies with the file system; tables remain hard to predict.
 - **Decisions were right:** in all 12 new cases the decision taken from the predictions alone was correct. In the 10 cases with factors, the whole path was slower at a quarter of the predicted break-even and faster at four times it; both random matrices were rejected.
 
-**Status:** of the five conditions set for Q1, three hold: the transformation is proposed automatically, it is now quantified in advance including one-time costs, and the total cost beats the reference. Accuracy within the limit was missed twice. Correctness was checked against an independent way of computing, but only by the author; no third party has reproduced the results. Q1 is therefore not complete.
+**Third and fourth round: real M4RI, PLE, a better model** (2026-12-23; M4RI built from source only as a measuring tool, no code taken):
+
+- **Against M4RI itself:** M4RI's multiplication is 1.7 to 2.3 times faster than CrocMonster's own batched reference. Batched factors still beat it: 2.0 to 34 times at 4096 vectors, 3.4 to 10.7 times on new matrices at 1024 vectors. All results agreed bit for bit.
+- **Algorithm, not implementation:** inside M4RI, U (V X) is 4 to 48 times faster than A X. The gain comes from the algebra. CrocMonster's factored form is 1.4 to 1.9 times slower than the same computation in M4RI, which leaves room in the implementation.
+- **PLE decomposition for finding the rank:** cheaper than the own search only for an exact rank above about 100 (up to 3 times). It is more expensive for low rank and 25 times more expensive for a random matrix, since it cannot stop early. For matrices with a few changed bits it finds only the full exact rank. It was therefore not adopted.
+- **Model:** the calibration now warms up first; the variation between runs came from the grid row measured first. The one-time costs are fitted to earlier measurements only. They improved from 33 to 52 % of predictions within 20 % to 74 %, and batched execution reached 85 %. A further calibration point at the size of the L3 cache did not help the tables.
+- **Accuracy still missed:** on 12 new matrices, 70 % and 72 % of all predictions were within 20 % (required: 80 %). Causes: tables accessed at random over several MiB are overestimated by up to 100 % on this shared machine; the break-even inherits that error; the number of entries of R in a matrix with changed bits is random, because a changed bit in an early basis row spreads into about half of the later rows.
+- **Decisions:** taken from the predictions alone, they were right in 38 of 42 whole-path tests at 0.25, 0.8, 1.25 and 4 times the predicted break-even. All four wrong ones were at 0.8 times, where the transformation already paid off earlier than predicted.
+
+**Status:** the transformation is proposed automatically, quantified in advance including one-time costs, and its total cost beats the strongest measured reference. The quantitative accuracy required was missed in four runs, and no third party has checked the results yet. Q1 is therefore not complete.
 
 **Limits**
 
 - The matrices were made to have low rank. Whether matrices of real workloads do is not shown.
-- The reference is the best of three own forms. M4RI itself and Strassen multiplication were not measured; with them the batched reference could be up to about 1.3 to 2 times faster.
+- The reference is the best of three own forms. M4RI was measured with SSE2 on one thread; it was not tuned further.
 - **Energy:** not measurable on this machine. In every form, processor time equals execution time within about 1 %, so per product the estimated energy ratio equals the speedup if both forms draw equal average power. This is a conditional estimate for the processor, not a statement about the whole system.
