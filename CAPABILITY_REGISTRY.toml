@@ -886,3 +886,25 @@ status = "experimentally-validated"
 evidence = "cargo test --release: 23 passed, 0 failed, 2026-12-22; includes 8 killed writer processes"
 benchmark = "none recorded"
 note = "Adapter only; RustedDuck stays the sole persistence engine. Power loss was not tested."
+
+[[capability]]
+id = "algebra.gf2.linear-operator"
+owner = "CrocMonster"
+repository = "CrocMonster"
+revision = "commit that contains this entry"
+license = "none detected"
+paths = ["src/linear.rs"]
+interface = "linear::{Matrix, Factors, Operator, Costs, Form, Shape}"
+domain = "y = A x over GF(2) for a fixed matrix"
+input = "Matrix, BitVector"
+output = "BitVector; predicted cost per form; chosen form"
+exactness = "exact"
+precision = "1 bit per coordinate"
+hardware = "inherited from algebra.gf2.bitvector"
+bounds = "caller gives the memory limit; rank at most 1/8 of the smaller side"
+depends_on = ["algebra.gf2.bitvector", "algebra.gf2.and-popcount"]
+integration = ["CrocBounds", "CrocSelect"]
+status = "experimentally-validated"
+evidence = "cargo test --release: 35 passed, 0 failed, 2026-12-23; IMPLEMENTATION_PLAN.md, section 8"
+benchmark = "examples/avoid.rs"
+note = "Cost predictions miss their limit of 20 % for tables. Factors pay only for matrices of low rank and many products."

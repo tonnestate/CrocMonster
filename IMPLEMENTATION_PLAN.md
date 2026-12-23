@@ -149,3 +149,30 @@ No speed targets are stated yet.
 ## 7. Constraints kept
 
 CPU first, x86-64 with SSE2 as the baseline, optional newer instructions, Linux and Windows, at most 100 GB persistent data, and RustedDuck as the only persistence engine. GPU, cloud, Python and MCP remain optional or offline.
+
+## 8. Q1: exact computation avoidance over GF(2)
+
+**Question:** `y = A x` for one matrix and many vectors. Which work disappears through an exact rewrite, and from how many products on does it pay, with all costs counted? Code: `src/linear.rs`, experiment: `examples/avoid.rs`.
+
+| Step | What was done |
+|---|---|
+| Discover, abstract | A matrix of low rank has the form `A = U V + R` with few ones in R. An elimination finds it and stops as soon as the rank leaves no gain |
+| Transform, select | Four forms: dense, table over 4 or 8 columns, factors. A cost model, calibrated once per machine, chooses |
+| Verify | Factors are multiplied out and compared with every bit of A; every output is compared with the dense form |
+| Reuse | Factors are stored in RustedDuck and read back; all bit operations are RustedDuck's existing kernels |
+
+**Results** (2026-12-23, one core, single vectors; synthetic matrices with 1024 to 8192 rows; two valid runs of 7 matrices each, 15 samples per value):
+
+- **Exactly low rank, no noise (10 matrices, rank 16 to 480):** a product is 3.6 to 84 times faster than the best form without factors. Search, verification, storing and loading are paid back after 86 to 1,246 products. Measured over the whole path, the rewrite loses at a quarter of that number (ratio 0.12 to 0.41) and wins at four times it (1.2 to 6.3).
+- **Low rank with few changed bits (2 matrices):** 10 % faster in one case, not selected in the other. The changed bits spread through the elimination and fill R.
+- **Random matrices (2):** no factors found. The search stopped after the cost of about 60 products.
+- **Rejected:** tables for U and V on top of the factors. They were 1.3 to 22 times slower than the factors alone in all six cases, so the form was removed.
+- **Not reached:** the cost model had to be within 20 % for 80 % of the predictions. It reached 64 %, and 67 % on new matrices after one correction. Dense and factored forms were mostly within the limit; the tables were not. The choice was still the fastest form in 13 of 14 cases, and 5 % off in the other.
+
+**Status:** four of the five conditions set for Q1 hold (proposed automatically, quantified in advance per product, checked independently, total cost beats the reference). One-time costs were measured, not predicted. The fifth, prediction within the limit, does not. Q1 is therefore not complete.
+
+**Limits**
+
+- The matrices were made to have low rank. Whether matrices of real workloads do is not shown.
+- The reference is the best of three own forms. M4RI and products with many vectors at once were not measured; blocking many vectors could favour the reference.
+- **Energy:** not measurable on this machine. In every form, processor time equals execution time within about 1 %, so per product the estimated energy ratio equals the speedup if both forms draw equal average power. This is a conditional estimate for the processor, not a statement about the whole system.
