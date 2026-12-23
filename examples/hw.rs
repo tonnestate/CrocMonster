@@ -360,6 +360,16 @@ fn stream() -> Vec<(String, f64)> {
     let line = median((words / 8) as u64, || { black_box(buf.iter().step_by(8).fold(0u64, |a, &v| a.wrapping_add(v))); });
     let page = median((words / 512) as u64, || { black_box(buf.iter().step_by(512).fold(0u64, |a, &v| a.wrapping_add(v))); });
     let gbs = 8.0 / seq;
+    // Q4: aggregate read bandwidth with 1, 2, 4, 8 threads over disjoint slices of the same buffer.
+    let par: Vec<(usize, f64)> = [1usize, 2, 4, 8].iter().map(|&th| {
+        let best = (0..5).map(|_| {
+            let t = Instant::now();
+            std::thread::scope(|sc| for c in buf.chunks(words / th) { sc.spawn(move || black_box(c.iter().fold(0u64, |a, &v| a.wrapping_add(v)))); });
+            t.elapsed().as_secs_f64()
+        }).fold(f64::INFINITY, f64::min);
+        (th, (words * 8) as f64 / best / 1e9)
+    }).collect();
+    println!("stream: parallel read {} (GB/s, best of 5, 256 MiB, unpinned)", par.iter().map(|(t, g)| format!("{t} thr {g:.2}")).collect::<Vec<_>>().join(", "));
     #[repr(align(64))]
     struct Line(AtomicU64);
     const OPS: u64 = 1_000_000;
@@ -377,7 +387,7 @@ fn stream() -> Vec<(String, f64)> {
     println!("stream: sequential {gbs:.2} GB/s ({seq:.3} ns per 8 B); one load per 64 B line {line:.2} ns; one per 4 KiB page {page:.2} ns (page/line {:.1}x); AnonHugePages {huge} kB", page / line);
     println!("stream: fetch_add, 8 threads x {OPS}: one shared line {one:.1} ns per op per thread, separate lines {sep:.1} ns ({:.1}x; best of 3, unpinned)", one / sep);
     vec![("sequential read GB/s".into(), gbs), ("load per line sequential ns".into(), line), ("load per page sequential ns".into(), page),
-         ("fetch_add 8 threads shared ns".into(), one), ("fetch_add 8 threads separate ns".into(), sep)]
+         ("parallel read 8 threads GB/s".into(), par[3].1), ("fetch_add 8 threads shared ns".into(), one), ("fetch_add 8 threads separate ns".into(), sep)]
 }
 
 fn kernels(dir: Option<String>) {
