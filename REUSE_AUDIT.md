@@ -137,9 +137,9 @@ Inputs were at most 1 MiB. The matrices were generated to have low rank in the t
 | | Storage only (RustedDuck) | Whole CrocMonster process |
 |---|---|---|
 | Limit | 80 MiB for the process, no swap | the same |
-| Size tested | growth to 100 GB: in progress | 5,000 to 500,000 segments, also as two documents of 250,000 each |
+| Size tested | growth to 100 GB: in progress | 5,000 to 5,000,000 segments; also two documents of 250,000 segments each |
 | Memory | within the limit so far | within the limit in import, search, sources, recall, ranking, reading and reopening |
-| Correctness | every byte compared | search finds the exact paragraph, all sources, all documents equal byte for byte |
+| Correctness | every byte compared | search finds the exact paragraph and all sources; documents equal byte for byte (all of them up to 500,000 segments, 2,000 of 100,000 at 5,000,000) |
 | Killed processes | 76 points | 76 points during an import, 33 during the conversion of an old store |
 
 **What made it faster, measured on an import of 500,000 segments (four runs, mean time ratio to the first bounded version: 0.52)**
@@ -159,7 +159,9 @@ The first of these commit changes alone missed its prediction: it was expected t
 **Limits and open points**
 
 - Searches in small stores that fit into memory are 8 to 24 times slower than with the former index in RAM. With 17,000 segments and eight axes, a linear scan is faster. In return, opening builds nothing.
-- Short paragraphs need about ten times their size on disk, because every segment has its own version entry and addresses.
+- Memory stays constant with size, time does not. From 500,000 to 5,000,000 segments, adding a segment became about 6 times slower and a search about 13 times (alone on the machine). Keys are hashes, so each new entry reads tree pages at random places, and the number of requests the disk can serve per second becomes the limit. Fewer requests need another page layout. That is later work.
+- Three quarters of the requests of a search in the large store only locate blocks of the index.
+- Short paragraphs need about 10 times their size on disk at 500,000 segments and 14 times at 5,000,000, because every segment has its own version entry and addresses, and each commit rewrites tree paths.
 - Files are only appended. Merged runs and the pieces of an interrupted conversion are not reclaimed.
 - Ranking needs temporary files of about 28 % of the store. The 100 GB limit does not count them.
 - `Map::count` is exact because writers add no address twice. This holds for all writes through CrocMonster, not for direct writes to its objects.
