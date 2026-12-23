@@ -4,7 +4,7 @@
 # "missing" entries reserve an ID and an owner. They are not implementations.
 
 schema_version = 1
-audit_date = "2026-12-22"
+audit_date = "2026-12-23"
 architecture_revision = "e3373d2d10cdab778e91eb596d866dd746c78b6a"
 audit_complete = false
 audit_gaps = ["ACE implementation", "PNP-001 parts of QICE/ACG (skipped at owner direction)", "Windows and SSE2-only builds", "graph community and component algorithms"]
@@ -280,10 +280,10 @@ benchmark = "none recorded"
 id = "graph.personalised-pagerank"
 owner = "RustedDuck"
 repository = "RustedDuck"
-revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+revision = "88f86f09335f5f2b9fdcb4ac8e29abb92d217cbe"
 license = "proprietary; owner approval needed"
-paths = ["src/graph.rs", "src/graph/resolvent.rs"]
-interface = "PprOptions, PprResult::ranked"
+paths = ["src/graph.rs", "src/graph/external.rs", "src/graph/resolvent.rs"]
+interface = "PprOptions, PprResult::ranked; StreamedGraphBuilder, StreamedGraph for graphs larger than memory"
 domain = "graph ranking"
 input = "graph, weighted seeds"
 output = "ranked nodes"
@@ -295,6 +295,7 @@ integration = ["CrocGraph", "CrocAtlas"]
 status = "experimentally-validated"
 evidence = "RustedDuck lib tests, filter graph: 52 passed, 0 failed, 2026-12-22"
 benchmark = "none recorded"
+note = "The streamed form uses the same recurrence, dangling rule and stop rule; compared with the form in memory by tests."
 
 [[capability]]
 id = "retrieval.hybrid"
@@ -380,7 +381,7 @@ note = "Canonical native owner. Carries criticality classes C0-C5."
 id = "persistence.versioned-store"
 owner = "RustedDuck"
 repository = "RustedDuck"
-revision = "d80fcd0e5858bb11c65f6674c3944170a00eab2f"
+revision = "88f86f09335f5f2b9fdcb4ac8e29abb92d217cbe"
 license = "proprietary; owner approval needed"
 paths = ["src/version.rs", "src/version/merkle.rs"]
 interface = "VersionStore::{commit, get_commit, snapshot_digest}"
@@ -392,8 +393,9 @@ precision = "exact"
 hardware = "none (portable Rust)"
 integration = ["CrocMemory", "CrocAtlas", "CrocCompile"]
 status = "experimentally-validated"
-evidence = "RustedDuck lib tests, filter version::merkle: 6 passed, 0 failed, 2026-12-22"
+evidence = "RustedDuck lib tests: 3206 passed, 0 failed, 2026-12-23"
 benchmark = "none recorded"
+note = "Commits build shared parents once per batch; a test checks that no built node is discarded."
 
 [[capability]]
 id = "persistence.durable-sql"
@@ -780,7 +782,7 @@ note = "No implementation found."
 [[capability]]
 id = "spatial.index"
 owner = "CrocAtlas"
-interface = "src/atlas.rs: atlas::{Map, Atlas, morton}; Atlas::{within, nearest}"
+interface = "src/atlas.rs: atlas::{Map, Atlas, morton}; Atlas::{within, nearest, count}"
 domain = "points on a grid with 1 to 8 axes and at most 128 code bits"
 input = "map definition, points, boxes or a query point"
 output = "symbol revisions with squared grid distance"
@@ -790,14 +792,14 @@ hardware = "none (portable Rust)"
 depends_on = ["persistence.versioned-store"]
 integration = ["CrocSymbol", "CrocGraph", "CrocSelect"]
 status = "experimentally-validated"
-evidence = "cargo test --release: 23 passed, 0 failed, 2026-12-22"
+evidence = "cargo test --release: 32 passed, 0 failed, 2026-12-23"
 benchmark = "IMPLEMENTATION_PLAN.md, section 4"
-note = "Index is rebuilt in memory for each view. The lexical-v1 mapping is only a reference and finds too few wanted segments."
+note = "Index: sorted runs in versioned objects (src/runs.rs), read on demand. Slower than the former index in RAM for small stores. The lexical-v1 mapping is only a reference and finds too few wanted segments."
 
 [[capability]]
 id = "symbol.typed"
 owner = "CrocSymbol"
-interface = "src/symbol.rs: symbol::{Symbol, Document, reconstruct}"
+interface = "src/symbol.rs: symbol::{Symbol, Document, reconstruct, reconstruct_to}"
 domain = "lexical, semantic, algebraic and executable symbols; segmented documents"
 input = "bytes, text, Value or Program"
 output = "versioned RustedDuck objects; exact original"
@@ -807,7 +809,7 @@ hardware = "none (portable Rust)"
 depends_on = ["persistence.versioned-store", "ir.croc"]
 integration = ["CrocGraph", "CrocAtlas", "CogC", "CrocCompile"]
 status = "experimentally-validated"
-evidence = "cargo test --release: 23 passed, 0 failed, 2026-12-22"
+evidence = "cargo test --release: 32 passed, 0 failed, 2026-12-23"
 benchmark = "IMPLEMENTATION_PLAN.md, section 4"
 note = "Algebraic symbols hold bit vectors and counts only."
 
@@ -824,32 +826,32 @@ hardware = "none (portable Rust)"
 depends_on = ["graph.weighted-csr", "graph.personalised-pagerank", "persistence.versioned-store"]
 integration = ["CrocAtlas", "CogC", "CrocSelect"]
 status = "experimentally-validated"
-evidence = "cargo test --release: 23 passed, 0 failed, 2026-12-22"
+evidence = "cargo test --release: 32 passed, 0 failed, 2026-12-23"
 benchmark = "IMPLEMENTATION_PLAN.md, section 4"
-note = "Adapter over RustedDuck associations and PageRank. Relation types are never mixed unless the caller lists them."
+note = "Adapter over RustedDuck associations and PageRank. Relation types are never mixed unless the caller lists them. Large rankings use temporary files."
 
 [[capability]]
 id = "knowledge.path"
 owner = "CrocAtlas"
-interface = "src/knowledge.rs: knowledge::{Knowledge, Batch, View, Candidate}"
+interface = "src/knowledge.rs: knowledge::{Knowledge, Batch, Place, View, Candidate}; Knowledge::import"
 domain = "ingestion, addressing, retrieval and reconstruction"
-input = "documents, symbols, relations, points"
+input = "documents of any size as streams, symbols, relations, points"
 output = "one atomic version; candidates with source range and exact bytes"
 exactness = "exact bytes and sources; candidate choice depends on the map"
 precision = "exact bytes"
 hardware = "Unix (RustedDuck durable version store)"
-bounds = "128 MiB of contents per store (RustedDuck view limit)"
+bounds = "64 MiB account, 100 GB of store files; tested with 500,000 segments in a process of 80 MiB"
 depends_on = ["symbol.typed", "graph.typed-relations", "spatial.index"]
 integration = ["CogC", "CrocCore", "CrocMemory"]
 status = "experimentally-validated"
-evidence = "cargo test --release: 24 passed, 0 failed, 2026-12-22; includes 8 killed writer processes"
+evidence = "cargo test --release: 32 passed, 0 failed, 2026-12-23; 76 kill points during import, 33 during conversion; REUSE_AUDIT.md, section 8"
 benchmark = "IMPLEMENTATION_PLAN.md, section 4"
-note = "Memory use: see memory.paged-versions."
+note = "An import commits in steps; each document appears as a whole. Memory use: see memory.paged-versions."
 
 [[capability]]
 id = "memory.paged-versions"
 owner = "RustedDuck"
-interface = "RustedDuck DurableVersionLimits::{memory_bytes, persistent_bytes}"
+interface = "RustedDuck DurableVersionLimits::{memory_bytes, persistent_bytes}; VersionStore::{prefetch, has_payloads, payload_by_digest}; reserve_memory"
 domain = "version stores larger than RAM"
 input = "content id, memory budget"
 output = "verified bytes"
@@ -859,9 +861,9 @@ hardware = "to be defined"
 depends_on = ["persistence.versioned-store"]
 integration = ["CrocMemory", "CrocAtlas", "CrocSymbol", "CrocGraph"]
 status = "experimental"
-evidence = "RustedDuck c1810ded; tests/knowledge.rs store_grows_beyond_its_content_memory; REUSE_AUDIT.md, section 8"
+evidence = "RustedDuck 88f86f09: 3206 library and 95 integration tests passed, 0 failed; 76 kill points; REUSE_AUDIT.md, section 8"
 benchmark = "none recorded"
-note = "The store keeps contents and management structures in one account. Incomplete: the run to 100 GB has not finished, and the indexes of Knowledge::view still grow in RAM. Killed processes were tested, power loss was not."
+note = "One account for contents, management structures, indexes and buffers. The storage run to 100 GB has not finished. Killed processes were tested, power loss was not."
 
 [[capability]]
 id = "persistence.receipt-store"

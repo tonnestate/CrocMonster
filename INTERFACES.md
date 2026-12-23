@@ -90,7 +90,6 @@ An error or cancellation before step 4 leaves no durable change.
 | CIR to CrocIR | Which context objects may refer to executable programs |
 | Hardware profile and bounds | Fields, units and measurement rules |
 | Windows persistence | Durability guarantees and tests |
-| RAM and persistent data | How the Atlas and Graph indexes of a view join the memory account that already covers the whole store (REUSE_AUDIT.md, section 8) |
 | Receipts and knowledge | They use two RustedDuck stores; `UnifiedDatabase` could commit both together |
-| 100 GB limit | What counts: models, indexes, caches and temporary files |
+| 100 GB limit | All files of the store count, indexes included. Open: temporary files of a ranking, models and caches |
 | Cancellation and permissions | Who may stop or start an operation |

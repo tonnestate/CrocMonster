@@ -121,22 +121,49 @@ Inputs were at most 1 MiB. The matrices were generated to have low rank in the t
 
 ## 8. Critical blocker: the version store keeps its history in RAM
 
-**State on 2026-12-22: solved for the store, not for the indexes of a view.** Since RustedDuck `c1810ded`, contents, version structures, history, the content directory and the digest lookup all stay in files and are loaded on demand. One account of 64 MiB covers them together with open transactions and versions since the last checkpoint. A second limit of 100 GB covers all files.
+**State on 2026-12-23: solved for the store and for a view.** Since RustedDuck `c1810ded`, contents, version structures, history, the content directory and the digest lookup stay in files and are loaded on demand. One account of 64 MiB covers them together with open transactions and versions since the last checkpoint. A second limit of 100 GB covers all files of the store. The indexes of the Atlas and the Graph are now ordinary versioned objects in the same store and use the same account.
 
-| Checked under a hard process limit of 80 MiB without swap | Result |
+| Part | How it works now | Reused from |
+|---|---|---|
+| Atlas and Graph indexes | Sorted runs of fixed-size records in objects of at most 32 KiB (`src/runs.rs`), merged in bounded steps | RustedDuck versions, paging and recovery |
+| Search | Branch and bound over the runs; reads only the parts it visits | Morton order of the former regions |
+| Updates | Each transaction adds a run; no region is rewritten as a whole | |
+| Import | `Knowledge::import` reads streams of any length and commits about every 10 MiB; a document appears only when it is complete | |
+| Ranking | Edges and scores in temporary files, one block in memory | recurrence, dangling rule and stop rule of RustedDuck's PageRank |
+| Old stores | Converted once when opened; an interrupted attempt starts over | |
+
+**Two kinds of acceptance, kept apart**
+
+| | Storage only (RustedDuck) | Whole CrocMonster process |
+|---|---|---|
+| Limit | 80 MiB for the process, no swap | the same |
+| Size tested | growth to 100 GB: in progress | 5,000 to 500,000 segments, also as two documents of 250,000 each |
+| Memory | within the limit so far | within the limit in import, search, sources, recall, ranking, reading and reopening |
+| Correctness | every byte compared | search finds the exact paragraph, all sources, all documents equal byte for byte |
+| Killed processes | 76 points | 76 points during an import, 33 during the conversion of an old store |
+
+**What made it faster, measured on an import of 500,000 segments (four runs, mean time ratio to the first bounded version: 0.52)**
+
+| Change | Kind of gain |
 |---|---|
-| Fixed allowance beside the account | 16 MiB, set before the test; independent of data and versions |
-| 12, 1,032 and 16,392 versions | Heap after opening stays the same; every byte of the newest version is correct |
-| 76 points at which the process was killed | Every acknowledged version recovered, every byte correct |
-| Growth towards 100 GB | In progress; the store passed 4 GiB |
+| Count of a map comes from the catalogue of its index | computation and reads eliminated |
+| A commit builds common parents in the version tree once per batch | computation eliminated: 70 % of the parent hashes for 4,096 keys in a tree of 100,000 |
+| Whether a segment exists is asked of the small digest lookup first | data movement eliminated: about a third of all page reads |
+| No repeated reads at commit when nobody else committed | computation eliminated |
+| Reading a document finds segments through the content directory, in batches, and not through the version tree | data movement eliminated: 96 % of the tree page reads; one sixth of the read requests, one seventh of the time |
+| Prefetching skips pages that the parent already loaded | administration reduced: 85 % fewer kernel calls |
+| Prefetching in batches | unavoidable reads run in parallel; nothing is saved |
 
-Compared with the previous revision, writing and opening became faster and random reads slower. Reads slow down further once the store is larger than the account.
+The first of these commit changes alone missed its prediction: it was expected to halve the time and saved about a quarter. Most page reads came from the existence check and not from the commit.
 
-**Still open:**
+**Limits and open points**
 
-- `Knowledge::view` builds the Atlas and Graph indexes in RAM, outside the account. They grow with the number of segments, by more than the size of the indexed text.
-- Each region of a map is stored as one object and rewritten as a whole. Regions grow with the map, so a large map will at some point no longer fit into a transaction.
-- One batch must fit into the account. 8 MiB of text with two maps passed; 16 MiB was refused with an error and nothing was written. Split large imports.
+- Searches in small stores that fit into memory are 8 to 24 times slower than with the former index in RAM. With 17,000 segments and eight axes, a linear scan is faster. In return, opening builds nothing.
+- Short paragraphs need about ten times their size on disk, because every segment has its own version entry and addresses.
+- Files are only appended. Merged runs and the pieces of an interrupted conversion are not reclaimed.
+- Ranking needs temporary files of about 28 % of the store. The 100 GB limit does not count them.
+- `Map::count` is exact because writers add no address twice. This holds for all writes through CrocMonster, not for direct writes to its objects.
+- Earlier CrocMonster versions can open a store but do not maintain the new indexes. Do not write with them.
 - Processes were killed; loss of power was not tested.
 
 The rest of this section describes the state before that change.

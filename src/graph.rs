@@ -1,20 +1,39 @@
 //! CrocGraph: typed relations and ranking over one stored version.
 //!
-//! Relations, freshness and traversal are RustedDuck associations; ranking is
-//! RustedDuck's personalised PageRank. Which segment belongs to which document
-//! is read from the manifests, so it is never stored twice. Scores order
-//! candidates; they prove nothing.
+//! Relations and their freshness are RustedDuck associations; ranking is
+//! RustedDuck's personalised PageRank. One sorted index in the store leads
+//! from an object to its relations and from a segment to its documents. What
+//! it points to is checked against the current version when it is read, so
+//! nothing is loaded in advance. Scores order candidates; they prove nothing.
 
-use crate::symbol::{is_document, manifest};
-use rustedduck::graph::{Edge, GraphError, PprOptions, Seed, WeightedGraph};
-use rustedduck::version::{
-    AssociationError, AssociationIndex, AssociationLimits, CommitId, ObjectKey, Revision, VersionStore,
+use crate::runs::{Corrupt, Index, Merged, Record, BATCH};
+use crate::symbol::{entry_len, hex, is_segment, segment_key, Entry, Manifest, Object};
+use rustedduck::graph::{
+    GraphError, NodeName, PprOptions, StreamedGraph, StreamedGraphBuilder, StreamedGraphError,
 };
-use std::collections::{BTreeMap, HashMap};
+use rustedduck::version::{
+    Association, AssociationDirection, AssociationError, AssociationHit, AssociationIndexStats,
+    AssociationRecall, CommitId, KnowledgeLimits, ObjectKey, ObjectKind, ReviewState, Revision, VersionDigest,
+    VersionStore,
+};
+#[cfg(unix)]
+use rustedduck::version::{DurableVersionError, DurableVersionStore, MemoryReservation};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ops::Range;
 
 /// Built-in relation from a document to each of its segments.
 pub const CONTAINS: &str = "contains";
+/// Most sources that [`Graph::sources`] returns.
+pub const SOURCES: usize = 256;
+/// Memory for the ranking of one graph; larger graphs use temporary files.
+const RANKING: usize = 16 << 20;
+/// Name of the index. Records: class, first half of the node name, then a
+/// relation digest or a place.
+pub(crate) const LINKS: &str = "links";
+const DOCUMENT: u8 = 0;
+const OUTGOING: u8 = 1;
+const INCOMING: u8 = 2;
+const HELD: u8 = 3;
 
 /// Where a segment occurs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,8 +55,11 @@ pub struct Follow<'a> {
 #[derive(Debug)]
 pub enum Error {
     Relations(AssociationError),
-    Ranking(GraphError),
-    /// A document manifest is invalid.
+    Ranking(StreamedGraphError),
+    /// The memory account of the store has no room for a ranking.
+    #[cfg(unix)]
+    Memory(DurableVersionError),
+    /// A document manifest or the index is invalid.
     Corrupt,
 }
 impl From<AssociationError> for Error {
@@ -45,121 +67,396 @@ impl From<AssociationError> for Error {
         Error::Relations(e)
     }
 }
-impl From<GraphError> for Error {
-    fn from(e: GraphError) -> Self {
+impl From<StreamedGraphError> for Error {
+    fn from(e: StreamedGraphError) -> Self {
         Error::Ranking(e)
     }
 }
-
-#[derive(Debug)]
-pub struct Graph {
-    relations: AssociationIndex,
-    sources: BTreeMap<ObjectKey, Vec<Occurrence>>,
+impl From<Corrupt> for Error {
+    fn from(_: Corrupt) -> Self {
+        Error::Corrupt
+    }
 }
 
-impl Graph {
-    pub fn load(store: &VersionStore, at: CommitId) -> Result<Self, Error> {
-        // RustedDuck's own knowledge limits (objects, edges, bytes) still apply.
-        let limits = AssociationLimits {
-            max_records: 1_000_000,
-            max_record_bytes: 256 << 20,
-            ..Default::default()
-        };
-        let relations = store.association_index(at, limits)?;
-        let mut sources = BTreeMap::<ObjectKey, Vec<Occurrence>>::new();
-        let commit = store.get_commit(at).map_err(AssociationError::from)?;
-        for (key, id) in commit.snapshot().select(is_document) {
-            let document = store.revision(at, &key).map_err(AssociationError::from)?;
-            let parts = store.content(id).and_then(manifest).ok_or(Error::Corrupt)?;
-            for (bytes, segment) in parts {
-                let occurrence = Occurrence { document: document.clone(), bytes };
-                sources.entry(segment).or_default().push(occurrence);
+/// Name of an object in the index and in rankings. A segment is named by its
+/// digest, anything else by a hash of its key.
+pub(crate) fn node(key: &ObjectKey) -> NodeName {
+    let digest = key.name.rsplit(':').next().filter(|_| is_segment(key));
+    if let Some(digest) = digest.filter(|d| d.len() == 64 && d.is_ascii()) {
+        let mut name = [0; 32];
+        let ok = name.iter_mut().zip(digest.as_bytes().chunks(2)).all(|(b, pair)| {
+            let n = std::str::from_utf8(pair).ok().and_then(|p| u8::from_str_radix(p, 16).ok());
+            n.map(|n| *b = n).is_some()
+        });
+        if ok && segment_key(&name) == *key {
+            return name;
+        }
+    }
+    *blake3::hash(format!("{:?}:{}", key.kind, key.name).as_bytes()).as_bytes()
+}
+
+fn record(class: u8, node: &NodeName, rest: &[u8; 32]) -> Record {
+    let mut r = [0; 49];
+    r[0] = class;
+    r[1..17].copy_from_slice(&node[..16]);
+    r[17..].copy_from_slice(rest);
+    r
+}
+
+/// Records of a relation, one per end.
+pub(crate) fn relation_records(relation: &Association, digest: &VersionDigest) -> [Record; 2] {
+    [
+        record(OUTGOING, &node(&relation.source.key), digest),
+        record(INCOMING, &node(&relation.target.key), digest),
+    ]
+}
+
+/// A document in the index: its record, and the object that keeps its name.
+pub(crate) fn document_record(document: &ObjectKey) -> (Record, Object) {
+    let node = node(document);
+    (record(DOCUMENT, &node, &node), (name_key(&node), document.name.as_bytes().to_vec()))
+}
+
+fn name_key(place: &[u8]) -> ObjectKey {
+    ObjectKey::new(ObjectKind::State, format!("croc:name:{}", hex(&place[..28])))
+}
+
+/// Records from segments to one part of a document, without those that the
+/// same part had `before`.
+pub(crate) fn part_records(document: &ObjectKey, part: u32, new: &[Entry], before: &[Entry], out: &mut Vec<Record>) {
+    let before: HashSet<&[u8]> = before.iter().map(|e| &e[..32]).collect();
+    let mut place = node(document);
+    place[28..].copy_from_slice(&part.to_be_bytes());
+    for e in new.iter().filter(|e| !before.contains(&e[..32])) {
+        out.push(record(HELD, e[..32].try_into().expect("32 bytes"), &place));
+    }
+}
+
+/// Relations and documents of one version, read on demand.
+#[derive(Debug)]
+pub struct Graph<'a> {
+    store: &'a VersionStore,
+    at: CommitId,
+    links: Index<'a>,
+    #[cfg(unix)]
+    db: &'a DurableVersionStore,
+    /// Private directory for the temporary files of a ranking.
+    directory: &'a std::path::Path,
+}
+
+fn usable(state: ReviewState) -> bool {
+    matches!(state, ReviewState::Current | ReviewState::Untracked)
+}
+
+impl<'a> Graph<'a> {
+    #[cfg(unix)]
+    pub(crate) fn load(
+        db: &'a DurableVersionStore,
+        store: &'a VersionStore,
+        at: CommitId,
+        directory: &'a std::path::Path,
+    ) -> Result<Self, Error> {
+        Ok(Self { store, at, links: Index::load(store, at, LINKS)?, db, directory })
+    }
+
+    fn get(&self, key: &ObjectKey) -> Option<&'a [u8]> {
+        self.store.get(self.at, key).ok().flatten()
+    }
+
+    /// Current documents that contain a segment, by name and position: the
+    /// first [`SOURCES`] found. [`Graph::each_source`] visits all of them.
+    pub fn sources(&self, segment: &ObjectKey) -> Result<Vec<Occurrence>, Error> {
+        let mut found = vec![];
+        self.each_source(segment, |o| {
+            found.push(o);
+            found.len() < SOURCES
+        })?;
+        found.sort_by(|a, b| (&a.document.key, a.bytes.start).cmp(&(&b.document.key, b.bytes.start)));
+        Ok(found)
+    }
+
+    /// Visits every place of a segment in a current document until `f`
+    /// returns false.
+    pub fn each_source(&self, segment: &ObjectKey, mut f: impl FnMut(Occurrence) -> bool) -> Result<(), Error> {
+        let segment = node(segment);
+        let mut places = self.links.prefixed(&record(HELD, &segment, &[0; 32])[..17])?;
+        // Most callers need one place, few need thousands.
+        let (mut most, mut waiting) = (1, VecDeque::new());
+        loop {
+            if waiting.is_empty() {
+                let records = places.batch(most)?;
+                waiting.extend(self.documents(&records)?.into_iter().zip(records));
+                most = BATCH.min(most * 8);
+            }
+            let Some((key, r)) = waiting.pop_front() else { break };
+            let part = u32::from_be_bytes(r[45..].try_into().expect("4 bytes"));
+            // The document may have lost the segment, or the whole part.
+            let Ok(document) = self.store.revision(self.at, &key) else { continue };
+            let manifest = self.get(&key).and_then(Manifest::parse).ok_or(Error::Corrupt)?;
+            if part >= manifest.parts() {
+                continue;
+            }
+            let (mut start, entries) = manifest.part(part, |k| self.get(k)).ok_or(Error::Corrupt)?;
+            for e in entries {
+                let end = start + entry_len(e) as u64;
+                if e[..32] == segment {
+                    let bytes = start as usize..end as usize;
+                    if !f(Occurrence { document: document.clone(), bytes }) {
+                        return Ok(());
+                    }
+                }
+                start = end;
             }
         }
-        Ok(Self { relations, sources })
+        Ok(())
     }
 
-    /// Stored relations: traversal with provenance, counts, stale records.
-    pub fn relations(&self) -> &AssociationIndex {
-        &self.relations
+    /// Whether a current document contains the segment.
+    pub fn has_source(&self, segment: &ObjectKey) -> Result<bool, Error> {
+        let mut found = false;
+        self.each_source(segment, |_| {
+            found = true;
+            false
+        })?;
+        Ok(found)
     }
 
-    /// Current documents containing a segment; empty once none does.
-    pub fn sources(&self, segment: &ObjectKey) -> &[Occurrence] {
-        self.sources.get(segment).map_or(&[], Vec::as_slice)
+    fn document(&self, place: &[u8]) -> Result<ObjectKey, Error> {
+        let name = self.get(&name_key(place)).ok_or(Error::Corrupt)?;
+        Ok(ObjectKey::new(ObjectKind::State, std::str::from_utf8(name).map_err(|_| Error::Corrupt)?))
+    }
+
+    /// The documents of several records, whose contents are read together.
+    fn documents(&self, records: &[Record]) -> Result<Vec<ObjectKey>, Error> {
+        let names: Vec<_> = records.iter().map(|r| name_key(&r[17..])).collect();
+        self.store.prefetch(self.at, &names, true).map_err(AssociationError::from)?;
+        let keys = records.iter().map(|r| self.document(&r[17..])).collect::<Result<Vec<_>, _>>()?;
+        self.store.prefetch(self.at, &keys, true).map_err(AssociationError::from)?;
+        Ok(keys)
+    }
+
+    /// Visits relations of the index, which are read together, until `f`
+    /// returns false.
+    fn relations(
+        &self,
+        mut edges: Merged,
+        mut f: impl FnMut(Association, bool, Revision) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        loop {
+            let records = edges.batch(BATCH)?;
+            let keys: Vec<_> =
+                records.iter().map(|r| Association::key_of(&r[17..].try_into().expect("32 bytes"))).collect();
+            self.store.prefetch_associations(self.at, &keys)?;
+            for r in &records {
+                let (a, active, revision) = self.relation(r)?;
+                if !f(a, active, revision)? {
+                    return Ok(());
+                }
+            }
+            if records.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// One relation of the index and whether it is active.
+    fn relation(&self, r: &Record) -> Result<(Association, bool, Revision), Error> {
+        let digest = r[17..].try_into().expect("32 bytes");
+        let key = Association::key_of(&digest);
+        let (relation, active) =
+            self.store.association(self.at, &key, KnowledgeLimits::default())?.ok_or(Error::Corrupt)?;
+        Ok((relation, active, Revision { key, digest }))
+    }
+
+    /// Counts all stored relations. Reads each of them.
+    pub fn stats(&self) -> Result<AssociationIndexStats, Error> {
+        let mut stats = AssociationIndexStats::default();
+        self.relations(self.links.prefixed(&[OUTGOING])?, |_, active, revision| {
+            stats.records += 1;
+            stats.active += usize::from(active);
+            stats.inactive += usize::from(!active);
+            stats.record_bytes += self.get(&revision.key).map_or(0, <[u8]>::len);
+            Ok(true)
+        })?;
+        Ok(stats)
+    }
+
+    /// Breadth-first retrieval along active relations, nearest first, then by
+    /// key of the neighbour and of the relation. A parent is the seed or an
+    /// earlier hit. Memory depends on `limit` alone.
+    pub fn recall(
+        &self,
+        seed: &ObjectKey,
+        direction: AssociationDirection,
+        label: Option<&str>,
+        depth: usize,
+        limit: usize,
+    ) -> Result<AssociationRecall, Error> {
+        let state = self.store.review_state(self.at, seed, KnowledgeLimits::default());
+        let state = state.map_err(AssociationError::from)?;
+        if !usable(state) {
+            return Err(AssociationError::ReviewRequired(seed.clone(), state).into());
+        }
+        let revision = self.store.revision(self.at, seed).map_err(AssociationError::from)?;
+        let mut result = AssociationRecall { at: self.at, seed: revision, hits: vec![], edge_visits: 0 };
+        let mut seen = BTreeSet::from([seed.clone()]);
+        let mut queue = VecDeque::from([(seed.clone(), 0)]);
+        while let Some((parent, distance)) = queue.pop_front() {
+            if distance >= depth || result.hits.len() >= limit {
+                break;
+            }
+            // Only the first of the new neighbours can still become hits.
+            let room = limit - result.hits.len();
+            let mut next = BTreeMap::<(ObjectKey, ObjectKey), AssociationHit>::new();
+            let name = node(&parent);
+            for (class, forward) in [(OUTGOING, true), (INCOMING, false)] {
+                if direction == if forward { AssociationDirection::Incoming } else { AssociationDirection::Outgoing } {
+                    continue;
+                }
+                let edges = self.links.prefixed(&record(class, &name, &[0; 32])[..17])?;
+                self.relations(edges, |a, active, relation| {
+                    result.edge_visits += 1;
+                    let (from, to) = if forward { (a.source, a.target) } else { (a.target, a.source) };
+                    if !active || from.key != parent || label.is_some_and(|l| l != a.label) || seen.contains(&to.key) {
+                        return Ok(true);
+                    }
+                    let order = (to.key.clone(), relation.key.clone());
+                    // One entry per neighbour, by its first relation.
+                    let twin = next.range((to.key.clone(), least_key())..).next().filter(|n| n.0 .0 == to.key);
+                    match twin.map(|n| n.0.clone()) {
+                        Some(old) if old < order => return Ok(true),
+                        Some(old) => drop(next.remove(&old)),
+                        None => {}
+                    }
+                    let hit = AssociationHit {
+                        revision: to,
+                        distance: distance + 1,
+                        parent: parent.clone(),
+                        relation,
+                        label: a.label,
+                        forward,
+                    };
+                    next.insert(order, hit);
+                    if next.len() > room {
+                        next.pop_last();
+                    }
+                    Ok(true)
+                })?;
+            }
+            for hit in next.into_values() {
+                seen.insert(hit.revision.key.clone());
+                queue.push_back((hit.revision.key.clone(), distance + 1));
+                result.hits.push(hit);
+            }
+        }
+        Ok(result)
     }
 
     /// Transition graph for one relation policy, reusable for many seeds.
-    pub fn ranking(&self, policy: &[Follow]) -> Result<Ranking, Error> {
-        let mut nodes = Nodes::default();
-        let mut edges = vec![];
-        let mut add = |a: &ObjectKey, b: &ObjectKey, f: &Follow| {
-            let (source, target) = (nodes.id(a), nodes.id(b));
-            for (source, target, weight) in [(source, target, f.forward), (target, source, f.backward)] {
-                if weight != 0.0 {
-                    edges.push(Edge { source, target, weight });
-                }
-            }
+    pub fn ranking(&self, policy: &[Follow]) -> Result<Ranking<'_, 'a>, Error> {
+        // The builder's buffers and those of its files.
+        #[cfg(unix)]
+        let held = self.db.reserve_memory(RANKING + (4 << 20)).map_err(Error::Memory)?;
+        let mut builder = StreamedGraphBuilder::new(self.directory, RANKING);
+        let mut add = |a: &NodeName, b: &NodeName, f: &Follow| {
+            builder.push(*a, *b, f.forward)?;
+            builder.push(*b, *a, f.backward)
         };
-        for follow in policy {
-            if follow.label == CONTAINS {
-                for (segment, places) in &self.sources {
-                    for place in places {
-                        add(&place.document.key, segment, follow);
+        for follow in policy.iter().filter(|f| f.label == CONTAINS) {
+            let mut documents = self.links.prefixed(&[DOCUMENT])?;
+            loop {
+                let records = documents.batch(BATCH)?;
+                if records.is_empty() {
+                    break;
+                }
+                for key in self.documents(&records)? {
+                    let Some(bytes) = self.get(&key) else { continue };
+                    let manifest = Manifest::parse(bytes).ok_or(Error::Corrupt)?;
+                    let document = node(&key);
+                    for n in 0..manifest.parts() {
+                        for e in manifest.part(n, |k| self.get(k)).ok_or(Error::Corrupt)?.1 {
+                            add(&document, e[..32].try_into().expect("32 bytes"), follow)?;
+                        }
                     }
                 }
             }
-            for (a, b, label, _) in self.relations.edges() {
-                if label == follow.label {
-                    add(a, b, follow);
+        }
+        if policy.iter().any(|f| f.label != CONTAINS) {
+            self.relations(self.links.prefixed(&[OUTGOING])?, |a, active, _| {
+                for follow in policy.iter().filter(|f| active && f.label == a.label) {
+                    add(&node(&a.source.key), &node(&a.target.key), follow)?;
+                }
+                Ok(true)
+            })?;
+        }
+        let graph = builder.finish()?;
+        Ok(Ranking {
+            graph,
+            links: self,
+            #[cfg(unix)]
+            _held: held,
+        })
+    }
+
+    /// The key behind a node name.
+    fn key(&self, name: &NodeName) -> Result<ObjectKey, Error> {
+        let segment = segment_key(name);
+        if self.get(&segment).is_some() {
+            return Ok(segment);
+        }
+        if let Ok(document) = self.document(name) {
+            if node(&document) == *name {
+                return Ok(document);
+            }
+        }
+        for class in [OUTGOING, INCOMING] {
+            let mut edges = self.links.prefixed(&record(class, name, &[0; 32])[..17])?;
+            while let Some(r) = edges.next()? {
+                let (a, ..) = self.relation(&r)?;
+                let key = if class == OUTGOING { a.source.key } else { a.target.key };
+                if node(&key) == *name {
+                    return Ok(key);
                 }
             }
         }
-        let ids: Vec<i64> = (0..nodes.keys.len() as i64).collect();
-        Ok(Ranking { graph: WeightedGraph::new(&ids, &edges)?, nodes })
+        Err(Error::Corrupt)
     }
 }
 
-#[derive(Debug, Default)]
-struct Nodes {
-    keys: Vec<ObjectKey>,
-    ids: HashMap<ObjectKey, i64>,
-}
-
-impl Nodes {
-    fn id(&mut self, key: &ObjectKey) -> i64 {
-        if let Some(&id) = self.ids.get(key) {
-            return id;
-        }
-        let id = self.keys.len() as i64;
-        self.keys.push(key.clone());
-        self.ids.insert(key.clone(), id);
-        id
-    }
+/// Not greater than any key of an object.
+fn least_key() -> ObjectKey {
+    ObjectKey::new(ObjectKind::Fact, "")
 }
 
 #[derive(Debug)]
-pub struct Ranking {
-    graph: WeightedGraph,
-    nodes: Nodes,
+pub struct Ranking<'g, 'a> {
+    graph: StreamedGraph,
+    links: &'g Graph<'a>,
+    #[cfg(unix)]
+    _held: MemoryReservation,
 }
 
-impl Ranking {
-    /// Personalised PageRank around weighted seeds. Seeds without any followed
+impl Ranking<'_, '_> {
+    /// Personalised PageRank around weighted seeds, best first. Among equal
+    /// scores segments are ordered by digest. Seeds without any followed
     /// relation are skipped; without a usable seed the result is empty.
-    pub fn rank(&self, seeds: &[(&ObjectKey, f64)], limit: usize) -> Result<Vec<(&ObjectKey, f64)>, Error> {
-        let seeds: Vec<Seed> = seeds
-            .iter()
-            .filter_map(|&(key, weight)| Some(Seed { node: *self.nodes.ids.get(key)?, weight }))
-            .collect();
-        if seeds.is_empty() {
+    pub fn rank(&self, seeds: &[(&ObjectKey, f64)], limit: usize) -> Result<Vec<(ObjectKey, f64)>, Error> {
+        let mut usable = vec![];
+        for (key, weight) in seeds {
+            let name = node(key);
+            if self.graph.contains(&name).map_err(StreamedGraphError::Io)? {
+                usable.push((name, *weight));
+            }
+        }
+        if usable.is_empty() {
             return Ok(vec![]);
         }
-        let result = self.graph.personalized_pagerank(&seeds, PprOptions::default())?;
+        // Any graph size: the number of iterations is limited, not the work.
+        let options = PprOptions { max_work: usize::MAX, ..PprOptions::default() };
+        let result = self.graph.personalized_pagerank(&usable, options, limit)?;
         if !result.converged {
-            return Err(GraphError::NumericalFailure.into());
+            return Err(StreamedGraphError::Graph(GraphError::NumericalFailure).into());
         }
-        let key = |node: i64| &self.nodes.keys[node as usize];
-        Ok(result.ranked(limit).into_iter().map(|r| (key(r.node), r.score)).collect())
+        result.ranked.iter().map(|(name, score)| Ok((self.links.key(name)?, *score))).collect()
     }
 }

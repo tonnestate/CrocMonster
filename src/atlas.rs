@@ -2,13 +2,13 @@
 //!
 //! A map assigns grid points to symbol revisions. The Morton code of a point
 //! is its address; every code prefix is a cell, so coarse regions and fine
-//! cells need no extra structure. Points are stored as one RustedDuck object
-//! per coarse region. Coordinates only propose candidates: they are neither
-//! identity nor evidence.
+//! cells need no extra structure. The addresses of a map form one sorted
+//! index in the store, read on demand. Coordinates only propose candidates:
+//! they are neither identity nor evidence.
 
-use crate::symbol::{hex, Object, SEGMENT};
+use crate::runs::{BATCH, Corrupt, Index, Range, Record};
+use crate::symbol::{hex, is_segment, segment_key, Object, SEGMENT};
 use rustedduck::version::{CommitId, ObjectKey, ObjectKind, Revision, VersionDigest, VersionStore};
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 
 pub const MAX_DIMS: usize = 8;
@@ -25,7 +25,8 @@ pub struct Map {
     pub domain: Vec<(f64, f64)>,
     /// Precision: grid steps per axis are 2^bits.
     pub bits: u32,
-    /// Length of the code prefix that names a stored region.
+    /// Length of the code prefix that named a region object in the first
+    /// storage format. Kept because it is part of stored definitions.
     pub region_bits: u32,
 }
 
@@ -48,6 +49,11 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl From<Corrupt> for Error {
+    fn from(_: Corrupt) -> Self {
+        Error::Corrupt
+    }
+}
 
 type Grid = [u32; MAX_DIMS];
 
@@ -62,11 +68,36 @@ pub fn morton(point: &[u32], bits: u32) -> u128 {
     code
 }
 
+/// Bit j of a byte in byte j of a word.
+const SPREAD: [u64; 256] = {
+    let mut table = [0; 256];
+    let mut value = 0;
+    while value < 256 {
+        let mut bit = 0;
+        while bit < 8 {
+            table[value] |= ((value >> bit & 1) as u64) << (8 * bit);
+            bit += 1;
+        }
+        value += 1;
+    }
+    table
+};
+
+/// Inverse of [`morton`]; `bits` levels of `dims` interleaved bits, eight
+/// levels at a time.
 fn unmorton(code: u128, dims: usize, bits: u32) -> Grid {
     let mut grid = [0; MAX_DIMS];
-    for level in 0..dims * bits as usize {
-        let bit = (code >> (dims * bits as usize - 1 - level)) as u32 & 1;
-        grid[level % dims] = grid[level % dims] << 1 | bit;
+    let mut left = bits as usize;
+    while left > 0 {
+        let levels = (left - 1) % 8 + 1;
+        let mut lanes = 0;
+        for _ in 0..levels {
+            left -= 1;
+            lanes = lanes << 1 | SPREAD[(code >> (left * dims)) as usize & ((1 << dims) - 1)];
+        }
+        for (axis, x) in grid[..dims].iter_mut().enumerate() {
+            *x = *x << levels | (lanes >> (8 * (dims - 1 - axis))) as u32 & 0xff;
+        }
     }
     grid
 }
@@ -150,77 +181,75 @@ impl Map {
         Ok(Some(map))
     }
 
-    fn region_prefix(&self) -> String {
-        format!("croc:region:{}:", self.name)
+    /// Name of the index with the addresses of this map.
+    pub(crate) fn index(&self) -> String {
+        format!("atlas:{}", self.name)
     }
 
-    /// Region objects after adding `points`. `old` returns the stored bytes.
-    pub(crate) fn regions(
+    /// Second index of those records whose symbol is not a segment. Only
+    /// they can become stale.
+    pub(crate) fn pinned(&self) -> String {
+        format!("pinned:{}", self.name)
+    }
+
+    /// Index record of an address, and the object it refers to unless the
+    /// symbol is a segment.
+    pub(crate) fn posting(&self, code: u128, revision: &Revision) -> (Record, Option<Object>) {
+        let mut record = [0; 49];
+        record[..16].copy_from_slice(&self.packed(code).to_be_bytes());
+        if is_segment(&revision.key) && revision.key == segment_key(&revision.digest) {
+            record[17..].copy_from_slice(&revision.digest);
+            return (record, None);
+        }
+        let mut pin = vec![kind_tag(revision.key.kind)];
+        pin.extend(revision.digest);
+        pin.extend(revision.key.name.as_bytes());
+        record[16] = 1;
+        record[17..].copy_from_slice(blake3::hash(&pin).as_bytes());
+        (record, Some((pin_key(&record), pin)))
+    }
+
+    /// A code aligned to the left, so that prefixes compare as bytes.
+    fn packed(&self, code: u128) -> u128 {
+        code.checked_shl(128 - self.code_bits()).unwrap_or(code)
+    }
+
+    /// Postings of a region object of the first storage format: code, kind,
+    /// name length, name, digest. Length 0xFFFF marks a segment, whose name is
+    /// its digest. False if the bytes are invalid.
+    pub(crate) fn decode_region<E>(
         &self,
-        points: &[(u128, Revision)],
-        mut old: impl FnMut(&ObjectKey) -> Option<Vec<u8>>,
-    ) -> Result<Vec<Object>, Error> {
-        let mut regions = BTreeMap::<u128, Vec<Posting>>::new();
-        for (code, revision) in points {
-            let region = code.checked_shr(self.code_bits() - self.region_bits).unwrap_or(0);
-            regions.entry(region).or_default().push((*code, revision.clone()));
-        }
-        regions
-            .into_iter()
-            .map(|(region, mut postings)| {
-                let key = ObjectKey::new(
-                    ObjectKind::State,
-                    format!("{}{region:04x}", self.region_prefix()),
-                );
-                if let Some(bytes) = old(&key) {
-                    postings.extend(self.decode_region(&bytes).ok_or(Error::Corrupt)?);
-                }
-                sort(&mut postings);
-                postings.dedup();
-                Ok((key, self.encode_region(&postings)))
-            })
-            .collect()
-    }
-
-    /// Posting: code, kind, name length, name, digest. Length 0xFFFF marks a
-    /// segment, whose name is its digest and is therefore not repeated.
-    fn encode_region(&self, postings: &[Posting]) -> Vec<u8> {
-        let mut out = vec![];
-        for (code, r) in postings {
-            out.extend(&code.to_be_bytes()[16 - self.code_bytes()..]);
-            out.push(kind_tag(r.key.kind));
-            if r.key.name.strip_prefix(SEGMENT) == Some(hex(&r.digest).as_str()) {
-                out.extend(u16::MAX.to_le_bytes());
-            } else {
-                out.extend((r.key.name.len() as u16).to_le_bytes());
-                out.extend(r.key.name.as_bytes());
-            }
-            out.extend(r.digest);
-        }
-        out
-    }
-
-    fn decode_region(&self, mut bytes: &[u8]) -> Option<Vec<Posting>> {
-        let mut out = vec![];
+        mut bytes: &[u8],
+        mut f: impl FnMut(u128, Revision) -> Result<(), E>,
+    ) -> Result<bool, E> {
         while !bytes.is_empty() {
-            let (head, rest) = bytes.split_at_checked(self.code_bytes() + 3)?;
-            let (code, tail) = head.split_at(self.code_bytes());
-            let code = code.iter().fold(0u128, |c, &b| c << 8 | u128::from(b));
-            let kind = *KINDS.get(tail[0] as usize)?;
-            let len = u16::from_le_bytes([tail[1], tail[2]]);
-            let stored = if len == u16::MAX { 0 } else { len as usize };
-            let (name, rest) = rest.split_at_checked(stored)?;
-            let (digest, rest) = rest.split_at_checked(32)?;
-            let digest: VersionDigest = digest.try_into().ok()?;
-            let name = match len {
-                u16::MAX => format!("{SEGMENT}{}", hex(&digest)),
-                _ => std::str::from_utf8(name).ok()?.to_owned(),
+            let one = || {
+                let (head, rest) = bytes.split_at_checked(self.code_bytes() + 3)?;
+                let (code, tail) = head.split_at(self.code_bytes());
+                let code = code.iter().fold(0u128, |c, &b| c << 8 | u128::from(b));
+                let kind = *KINDS.get(tail[0] as usize)?;
+                let len = u16::from_le_bytes([tail[1], tail[2]]);
+                let stored = if len == u16::MAX { 0 } else { len as usize };
+                let (name, rest) = rest.split_at_checked(stored)?;
+                let (digest, rest) = rest.split_at_checked(32)?;
+                let digest: VersionDigest = digest.try_into().ok()?;
+                let name = match len {
+                    u16::MAX => format!("{SEGMENT}{}", hex(&digest)),
+                    _ => std::str::from_utf8(name).ok()?.to_owned(),
+                };
+                Some((code, Revision { key: ObjectKey::new(kind, name), digest }, rest))
             };
-            out.push((code, Revision { key: ObjectKey::new(kind, name), digest }));
+            let Some((code, revision, rest)) = one() else { return Ok(false) };
+            f(code, revision)?;
             bytes = rest;
         }
-        Some(out)
+        Ok(true)
     }
+}
+
+/// Object that names the exact revision behind a posting.
+fn pin_key(record: &Record) -> ObjectKey {
+    ObjectKey::new(ObjectKind::State, format!("croc:pin:{}", hex(&record[17..])))
 }
 
 /// Approximate reference mapping: a signed random projection of the word
@@ -262,7 +291,6 @@ pub fn lexical_point(text: &[u8]) -> [f64; MAX_DIMS] {
     point.map(|x| x / norm / (1.0 + (x / norm).abs()))
 }
 
-type Posting = (u128, Revision);
 /// Only these kinds are symbols or documents and can be placed.
 const KINDS: [ObjectKind; 5] = [
     ObjectKind::Source,
@@ -280,12 +308,6 @@ pub(crate) fn placeable(key: &ObjectKey) -> bool {
     KINDS.contains(&key.kind) && key.name.len() < u16::MAX as usize
 }
 
-fn sort(postings: &mut [Posting]) {
-    postings.sort_unstable_by(|a, b| {
-        (a.0, &a.1.key, &a.1.digest).cmp(&(b.0, &b.1.key, &b.1.digest))
-    });
-}
-
 /// A symbol near the query. Squared distance in grid steps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
@@ -293,161 +315,241 @@ pub struct Hit {
     pub distance: u128,
 }
 
-/// Rebuildable in-memory index of one map at one commit.
+/// The addresses of one map at one commit, read on demand.
 #[derive(Debug)]
-pub struct Atlas {
+pub struct Atlas<'a> {
     map: Map,
-    /// Sorted by code; the implicit binary trie over the codes is the index.
-    postings: Vec<Posting>,
-    grid: Vec<Grid>,
-    stale: usize,
+    store: &'a VersionStore,
+    at: CommitId,
+    index: Index<'a>,
 }
 
-/// A code prefix, its corner points and its slice of the postings.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// A code prefix, its corner points and its part of every run.
+#[derive(Debug)]
 struct Cell {
-    level: usize,
-    start: usize,
-    end: usize,
+    level: u32,
+    code: u128,
     low: Grid,
     high: Grid,
+    ranges: Vec<Range>,
 }
 
-const LEAF: usize = 32;
+const LEAF: u64 = 32;
+/// Candidates of a search that are read at the same time.
+const TOGETHER: usize = 16;
 
-impl Atlas {
-    /// Postings whose symbol has changed or disappeared are left out.
-    pub fn load(store: &VersionStore, at: CommitId, map: Map) -> Result<Self, Error> {
-        let mut postings = vec![];
-        let prefix = map.region_prefix();
-        let commit = store.get_commit(at).map_err(|_| Error::Corrupt)?;
-        let regions = |key: &ObjectKey| key.kind == ObjectKind::State && key.name.starts_with(&prefix);
-        for (_, id) in commit.snapshot().select(regions) {
-            let bytes = store.content(id).ok_or(Error::Corrupt)?;
-            postings.extend(map.decode_region(bytes).ok_or(Error::Corrupt)?);
-        }
-        let all = postings.len();
-        postings.retain(|(_, r)| store.revision(at, &r.key).is_ok_and(|now| now == *r));
-        let stale = all - postings.len();
-        Ok(Self::build(map, postings, stale))
-    }
-
-    fn build(map: Map, mut postings: Vec<Posting>, stale: usize) -> Self {
-        sort(&mut postings);
-        let grid = postings.iter().map(|p| unmorton(p.0, map.domain.len(), map.bits)).collect();
-        Self { map, postings, grid, stale }
+impl<'a> Atlas<'a> {
+    pub fn load(store: &'a VersionStore, at: CommitId, map: Map) -> Result<Self, Error> {
+        let index = Index::load(store, at, &map.index())?;
+        Ok(Self { map, store, at, index })
     }
 
     pub fn map(&self) -> &Map {
         &self.map
     }
 
-    pub fn len(&self) -> usize {
-        self.postings.len()
+    /// The symbol revision a posting was made for.
+    fn revision(&self, record: &Record) -> Result<Revision, Error> {
+        let digest: VersionDigest = record[17..].try_into().expect("32 bytes");
+        if record[16] == 0 {
+            return Ok(Revision { key: segment_key(&digest), digest });
+        }
+        let pin = self.store.get(self.at, &pin_key(record)).ok().flatten().ok_or(Error::Corrupt)?;
+        let parse = || {
+            let (head, name) = pin.split_at_checked(33)?;
+            let key = ObjectKey::new(*KINDS.get(head[0] as usize)?, std::str::from_utf8(name).ok()?);
+            Some(Revision { key, digest: head[1..].try_into().ok()? })
+        };
+        parse().ok_or(Error::Corrupt)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.postings.is_empty()
+    /// The current ones among the symbols of some records. A segment never
+    /// changes and is stored in the same transaction as its address, so
+    /// there is nothing to look up for it.
+    fn current(&self, records: &[Record]) -> Result<Vec<Option<Revision>>, Error> {
+        let pins: Vec<_> = records.iter().filter(|r| r[16] != 0).map(pin_key).collect();
+        let _ = self.store.prefetch(self.at, &pins, true);
+        let revisions = records.iter().map(|r| self.revision(r)).collect::<Result<Vec<_>, _>>()?;
+        if !pins.is_empty() {
+            let named = records.iter().zip(&revisions).filter(|r| r.0[16] != 0);
+            let keys: Vec<_> = named.map(|r| r.1.key.clone()).collect();
+            let _ = self.store.prefetch(self.at, &keys, false);
+        }
+        let current = |(r, revision): (&Record, Revision)| (r[16] == 0 || self.is_current(&revision)).then_some(revision);
+        Ok(records.iter().zip(revisions).map(current).collect())
     }
 
-    /// Postings ignored because their symbol changed after placement.
-    pub fn stale(&self) -> usize {
-        self.stale
+    fn is_current(&self, revision: &Revision) -> bool {
+        self.store.revision(self.at, &revision.key).is_ok_and(|now| now == *revision)
+    }
+
+    /// Number of addresses whose symbol is current, and of those whose symbol
+    /// has changed or disappeared; no query returns the latter. The total is
+    /// kept by every transaction, and only symbols that are not segments are
+    /// checked.
+    pub fn count(&self) -> Result<(usize, usize), Error> {
+        let pinned = Index::load(self.store, self.at, &self.map.pinned())?;
+        let (mut stale, mut all) = (0, pinned.merged(&pinned.all())?);
+        loop {
+            let records = all.batch(BATCH)?;
+            if records.is_empty() {
+                return Ok((self.index.len() as usize - stale, stale));
+            }
+            stale += self.current(&records)?.iter().filter(|r| r.is_none()).count();
+        }
     }
 
     fn root(&self) -> Cell {
         let mut high = [0; MAX_DIMS];
         high[..self.map.domain.len()].fill((u64::MAX >> (64 - self.map.bits)) as u32);
-        Cell { level: 0, start: 0, end: self.postings.len(), low: [0; MAX_DIMS], high }
+        Cell { level: 0, code: 0, low: [0; MAX_DIMS], high, ranges: self.index.all() }
     }
 
-    /// Halves a cell along the next axis.
-    fn split(&self, cell: Cell) -> [Cell; 2] {
+    /// Halves a cell along the next axis. An empty half has no ranges.
+    fn split(&self, cell: Cell) -> Result<[Cell; 2], Error> {
         let dims = self.map.domain.len();
-        let (axis, bit) = (cell.level % dims, self.map.bits as usize - 1 - cell.level / dims);
-        let shift = self.map.code_bits() as usize - 1 - cell.level;
-        let middle = cell.start
-            + self.postings[cell.start..cell.end].partition_point(|p| p.0 >> shift & 1 == 0);
-        let (mut left, mut right) = (cell, cell);
-        left.level += 1;
-        right.level += 1;
-        left.end = middle;
-        right.start = middle;
-        left.high[axis] &= !(1 << bit);
-        right.low[axis] |= 1 << bit;
-        [left, right]
+        let (axis, bit) = (cell.level as usize % dims, self.map.bits - 1 - cell.level / dims as u32);
+        let level = cell.level + 1;
+        let code = cell.code | 1 << (128 - level);
+        let (mut left, mut right) = (vec![], Vec::with_capacity(cell.ranges.len()));
+        for (run, start, end) in cell.ranges {
+            let middle = self.index.bound((run, start, end), &code.to_be_bytes(), false)?;
+            if start < middle {
+                left.push((run, start, middle));
+            }
+            if middle < end {
+                right.push((run, middle, end));
+            }
+        }
+        let (mut high, mut low) = (cell.high, cell.low);
+        high[axis] &= !(1 << bit);
+        low[axis] |= 1 << bit;
+        Ok([
+            Cell { level, code: cell.code, low: cell.low, high, ranges: left },
+            Cell { level, code, low, high: cell.high, ranges: right },
+        ])
     }
 
     fn is_leaf(&self, cell: &Cell) -> bool {
-        cell.end - cell.start <= LEAF || cell.level == self.map.code_bits() as usize
+        cell.level == self.map.code_bits() || cell.ranges.iter().map(|r| r.2 - r.1).sum::<u64>() <= LEAF
     }
 
-    /// All symbols inside the closed grid box, in address order.
-    pub fn within(&self, low: &[u32], high: &[u32]) -> Result<Vec<&Revision>, Error> {
+    fn grid(&self, record: &Record) -> Grid {
+        let code = u128::from_be_bytes(record[..16].try_into().expect("16 bytes"));
+        unmorton(code.checked_shr(128 - self.map.code_bits()).unwrap_or(code), self.map.domain.len(), self.map.bits)
+    }
+
+    /// Visits all current symbols inside the closed grid box, in address
+    /// order, until `f` returns false.
+    pub fn within(&self, low: &[u32], high: &[u32], mut f: impl FnMut(Revision) -> bool) -> Result<(), Error> {
         let dims = self.map.domain.len();
         if low.len() != dims || high.len() != dims {
             return Err(Error::InvalidPoint);
         }
-        let (mut out, mut stack) = (vec![], vec![self.root()]);
+        let mut stack = vec![self.root()];
         while let Some(c) = stack.pop() {
-            if c.start == c.end || (0..dims).any(|i| c.high[i] < low[i] || high[i] < c.low[i]) {
+            if (0..dims).any(|i| c.high[i] < low[i] || high[i] < c.low[i]) {
                 continue;
             }
-            if (0..dims).all(|i| low[i] <= c.low[i] && c.high[i] <= high[i]) {
-                out.extend(self.postings[c.start..c.end].iter().map(|p| &p.1));
-            } else if self.is_leaf(&c) {
-                out.extend((c.start..c.end).filter_map(|n| {
-                    let inside = (0..dims).all(|i| (low[i]..=high[i]).contains(&self.grid[n][i]));
-                    inside.then_some(&self.postings[n].1)
-                }));
+            let whole = (0..dims).all(|i| low[i] <= c.low[i] && c.high[i] <= high[i]);
+            if whole || self.is_leaf(&c) {
+                let mut part = self.index.merged(&c.ranges)?;
+                loop {
+                    let mut records = part.batch(BATCH)?;
+                    if records.is_empty() {
+                        break;
+                    }
+                    records.retain(|r| {
+                        let point = self.grid(r);
+                        whole || (0..dims).all(|i| (low[i]..=high[i]).contains(&point[i]))
+                    });
+                    if !self.current(&records)?.into_iter().flatten().all(&mut f) {
+                        return Ok(());
+                    }
+                }
             } else {
-                let [left, right] = self.split(c);
+                let [left, right] = self.split(c)?;
                 stack.extend([right, left]);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     fn distance(a: &Grid, low: &Grid, high: &Grid) -> u128 {
         (0..MAX_DIMS)
             .map(|i| {
-                let d = u128::from(low[i].saturating_sub(a[i]).max(a[i].saturating_sub(high[i])));
-                d * d
+                let d = u64::from(low[i].saturating_sub(a[i]).max(a[i].saturating_sub(high[i])));
+                u128::from(d * d)
             })
             .sum()
     }
 
-    /// The `k` nearest symbols by Euclidean distance on the grid. Exact for
-    /// the stored grid points; ties are resolved by address and key.
+    /// The `k` nearest current symbols by Euclidean distance on the grid.
+    /// Exact for the stored grid points; ties are resolved by address and key.
     pub fn nearest(&self, point: &[f64], k: usize) -> Result<Vec<Hit>, Error> {
+        self.nearest_where(point, k, |_| Ok(true))
+    }
+
+    /// The `k` nearest among the current symbols that `accept` agrees to. It is
+    /// asked only about symbols that are closer than the best found so far.
+    pub fn nearest_where<E: From<Error>>(
+        &self,
+        point: &[f64],
+        k: usize,
+        mut accept: impl FnMut(&Revision) -> Result<bool, E>,
+    ) -> Result<Vec<Hit>, E> {
         let mut query = [0; MAX_DIMS];
         query[..self.map.domain.len()].copy_from_slice(&self.map.quantize(point)?);
-        // Closest cell first; `best` keeps the k smallest (distance, position).
-        let mut cells = BinaryHeap::from([Reverse((0, self.root()))]);
-        let mut best = BinaryHeap::<(u128, usize)>::new();
-        while let Some(Reverse((distance, cell))) = cells.pop() {
+        // The closer half first. The stack holds one cell per level at most.
+        let mut stack = vec![(0, self.root())];
+        // The k smallest by distance, address, key; the worst on top.
+        let mut best = BinaryHeap::<(u128, [u8; 16], ObjectKey, VersionDigest)>::new();
+        while let Some((distance, cell)) = stack.pop() {
             if k == 0 || best.len() == k && distance > best.peek().expect("k > 0").0 {
-                break;
+                continue;
             }
-            if self.is_leaf(&cell) {
-                for n in cell.start..cell.end {
-                    let hit = (Self::distance(&query, &self.grid[n], &self.grid[n]), n);
-                    if best.len() < k {
-                        best.push(hit);
-                    } else if hit < *best.peek().expect("k > 0") {
-                        best.pop();
-                        best.push(hit);
-                    }
+            if !self.is_leaf(&cell) {
+                let mut parts = self.split(cell)?.map(|c| (Self::distance(&query, &c.low, &c.high), c));
+                if parts[0].0 <= parts[1].0 {
+                    parts.reverse();
                 }
-            } else {
-                for part in self.split(cell) {
-                    if part.start < part.end {
-                        cells.push(Reverse((Self::distance(&query, &part.low, &part.high), part)));
+                stack.extend(parts.into_iter().filter(|p| !p.1.ranges.is_empty()));
+                continue;
+            }
+            let mut part = self.index.merged(&cell.ranges).map_err(Error::from)?;
+            loop {
+                let mut records = part.batch(BATCH).map_err(Error::from)?;
+                if records.is_empty() {
+                    break;
+                }
+                // The nearest first: they rule out the others unread.
+                let place = |r: &Record| {
+                    let at = self.grid(r);
+                    (Self::distance(&query, &at, &at), <[u8; 16]>::try_from(&r[..16]).expect("16 bytes"))
+                };
+                records.sort_by_cached_key(place);
+                for records in records.chunks(TOGETHER) {
+                    let beyond = |w: &(u128, [u8; 16], _, _)| place(&records[0]) > (w.0, w.1);
+                    if best.len() == k && best.peek().is_some_and(beyond) {
+                        break;
+                    }
+                    for (record, revision) in records.iter().zip(self.current(records)?) {
+                        let Some(revision) = revision else { continue };
+                        let place = place(record);
+                        let hit = (place.0, place.1, revision.key.clone(), revision.digest);
+                        let full = best.len() == k;
+                        if full && best.peek().is_some_and(|w| hit > *w) || !accept(&revision)? {
+                            continue;
+                        }
+                        if full {
+                            best.pop();
+                        }
+                        best.push(hit);
                     }
                 }
             }
         }
-        let hit = |(distance, n): (u128, usize)| Hit { revision: self.postings[n].1.clone(), distance };
+        let hit = |(distance, _, key, digest)| Hit { revision: Revision { key, digest }, distance };
         Ok(best.into_sorted_vec().into_iter().map(hit).collect())
     }
 }
@@ -475,8 +577,42 @@ mod tests {
         (*state >> 32) as u32
     }
 
+    /// Segments and named symbols of two kinds in turn.
+    fn object(n: usize) -> Object {
+        let bytes = n.to_string().into_bytes();
+        let key = match n % 3 {
+            0 => segment_key(&VersionStore::payload_digest(&bytes)),
+            1 => ObjectKey::new(ObjectKind::Fact, format!("p{n}")),
+            _ => ObjectKey::new(ObjectKind::Source, format!("croc:sym:{n}")),
+        };
+        (key, bytes)
+    }
+
     fn revision(n: usize) -> Revision {
-        Revision::from_payload(ObjectKey::new(ObjectKind::Fact, format!("p{n}")), &[]).unwrap()
+        let (key, bytes) = object(n);
+        Revision::from_payload(key, &bytes).unwrap()
+    }
+
+    /// A store with every object and its address, written in several steps.
+    fn build(m: &Map, codes: &[u128]) -> (VersionStore, CommitId) {
+        use rustedduck::version::Edit;
+        let mut store = VersionStore::new();
+        let mut at = store.genesis();
+        let all: Vec<usize> = (0..codes.len()).collect();
+        for part in all.chunks(170) {
+            let mut edits = vec![];
+            let mut records = vec![];
+            for &n in part {
+                let (record, pin) = m.posting(codes[n], &revision(n));
+                records.push(record);
+                edits.extend([Some(object(n)), pin].into_iter().flatten().map(|(k, b)| Edit::Put(k, b)));
+            }
+            store.commit("main", at, edits, "").unwrap();
+            let pinned = records.iter().filter(|r| r[16] != 0).copied().collect();
+            crate::runs::tests::change(&mut store, &m.pinned(), |w| w.append(pinned).unwrap());
+            at = crate::runs::tests::change(&mut store, &m.index(), |w| w.append(records).unwrap());
+        }
+        (store, at)
     }
 
     /// Independent reference: string of binary digits, taken axis by axis.
@@ -491,7 +627,7 @@ mod tests {
     fn morton_matches_reference_and_inverts() {
         assert_eq!(morton(&[0b11, 0b00], 2), 0b1010);
         let mut s = 1;
-        for (dims, bits) in [(1, 1), (1, 32), (2, 5), (3, 21), (4, 32), (8, 16)] {
+        for (dims, bits) in [(1, 1), (1, 32), (2, 5), (3, 21), (4, 32), (5, 8), (7, 9), (8, 16)] {
             for _ in 0..200 {
                 let p: Vec<u32> = (0..dims).map(|_| random(&mut s) >> (32 - bits)).collect();
                 let code = morton(&p, bits);
@@ -513,16 +649,30 @@ mod tests {
             };
             let points: Vec<Vec<u32>> =
                 (0..count).map(|n| (0..dims).map(|_| coordinate(&mut s, n)).collect()).collect();
-            let postings =
-                points.iter().enumerate().map(|(n, p)| (morton(p, bits), revision(n))).collect();
-            let atlas = Atlas::build(m, postings, 0);
+            let codes: Vec<u128> = points.iter().map(|p| morton(p, bits)).collect();
+            let (store, at) = build(&m, &codes);
+            let atlas = Atlas::load(&store, at, m).unwrap();
+            assert_eq!(atlas.count(), Ok((count, 0)));
+            let mut walked = 0;
+            let mut all = atlas.index.merged(&atlas.index.all()).unwrap();
+            while all.next().unwrap().is_some() {
+                walked += 1;
+            }
+            assert_eq!(walked, count);
+            let numbers: BTreeMap<ObjectKey, usize> = (0..count).map(|n| (revision(n).key, n)).collect();
             for round in 0..40 {
                 let (a, b): (Vec<u32>, Vec<u32>) = (0..dims)
                     .map(|_| (coordinate(&mut s, round), coordinate(&mut s, round)))
                     .map(|(x, y)| (x.min(y), x.max(y)))
                     .unzip();
-                let mut found: Vec<_> =
-                    atlas.within(&a, &b).unwrap().iter().map(|r| r.key.clone()).collect();
+                let mut found = vec![];
+                atlas.within(&a, &b, |r| {
+                    found.push(r);
+                    true
+                })
+                .unwrap();
+                assert!(found.is_sorted_by_key(|r| codes[numbers[&r.key]]));
+                let mut found: Vec<_> = found.into_iter().map(|r| r.key).collect();
                 found.sort();
                 let mut expected: Vec<_> = (0..count)
                     .filter(|&n| (0..dims).all(|i| (a[i]..=b[i]).contains(&points[n][i])))
@@ -544,6 +694,13 @@ mod tests {
                     let found: Vec<_> = hits.iter().map(|h| (h.distance, &h.revision.key)).collect();
                     let expected: Vec<_> = distances.iter().take(k).map(|d| (d.0, &d.2)).collect();
                     assert_eq!(found, expected, "dims {dims} k {k}");
+                    // A filter gives the nearest of those that pass it.
+                    let facts = |r: &Revision| Ok::<_, Error>(r.key.kind == ObjectKind::Fact);
+                    let hits = atlas.nearest_where(&query, k, facts).unwrap();
+                    let found: Vec<_> = hits.iter().map(|h| (h.distance, &h.revision.key)).collect();
+                    let expected: Vec<_> =
+                        distances.iter().filter(|d| d.2.kind == ObjectKind::Fact).take(k).map(|d| (d.0, &d.2)).collect();
+                    assert_eq!(found, expected, "filtered, dims {dims} k {k}");
                 }
             }
         }
@@ -569,13 +726,26 @@ mod tests {
         for bad in [&[1.0][..], &[f64::NAN, 1.0], &[-0.1, 1.0], &[1.0, 65536.1]] {
             assert_eq!(m.quantize(bad), Err(Error::InvalidPoint));
         }
-        let segment = Revision { key: ObjectKey::new(ObjectKind::Source, format!("croc:seg:{}", hex(&[7; 32]))), digest: [7; 32] };
-        let postings = vec![(5, revision(1)), (9, segment)];
-        let bytes = m.encode_region(&postings);
-        assert_eq!(m.decode_region(&bytes), Some(postings));
-        let boundary = 4 + 3 + 2 + 32;
+        // Two postings as the first storage format wrote them.
+        let mut bytes = vec![0, 0, 0, 5, 1, 2, 0];
+        bytes.extend(b"p1");
+        bytes.extend([8; 32]);
+        let boundary = bytes.len();
+        bytes.extend([0, 0, 0, 9, 0, 255, 255]);
+        bytes.extend([7; 32]);
+        let decode = |bytes: &[u8]| {
+            let mut out = vec![];
+            let ok = m.decode_region(bytes, |code, r| {
+                out.push((code, r));
+                Ok::<_, ()>(())
+            });
+            ok.unwrap().then_some(out)
+        };
+        let fact = Revision { key: ObjectKey::new(ObjectKind::Fact, "p1"), digest: [8; 32] };
+        let segment = Revision { key: segment_key(&[7; 32]), digest: [7; 32] };
+        assert_eq!(decode(&bytes), Some(vec![(5, fact), (9, segment)]));
         for end in 1..bytes.len() {
-            assert_eq!(m.decode_region(&bytes[..end]).is_some(), end == boundary, "{end}");
+            assert_eq!(decode(&bytes[..end]).is_some(), end == boundary, "{end}");
         }
     }
 }

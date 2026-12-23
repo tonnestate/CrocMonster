@@ -1,7 +1,7 @@
 //! Measures every stage of the knowledge path on a directory of text files.
 //! Usage: cargo run --release --example knowledge -- <text dir> <new empty dir>
 //! With "--open" instead of the text directory, it only opens an existing
-//! store and prints the memory that opening and the indexes of a view take.
+//! store and prints the memory that opening it and a view take.
 //! Times are the median [minimum, maximum] of 15 runs, unless marked "once".
 
 #[cfg(not(unix))]
@@ -81,8 +81,9 @@ mod unix {
             let held: usize = commit.snapshot().iter().map(|(_, id)| store.content(id).unwrap().len()).sum();
             println!("contents {held} bytes, resident memory grew by {} bytes", after - before);
             let before = resident()?;
-            let view = once("build indexes, 8 axes", || k.view("lexical-v1"))?.ok_or("no map")?;
-            println!("view of {} segments, resident memory grew by {} bytes", view.atlas.len(), resident()? - before);
+            let view = once("open view, 8 axes", || k.view("lexical-v1"))?.ok_or("no map")?;
+            println!("view, resident memory grew by {} bytes", resident()?.saturating_sub(before));
+            println!("view of {:?} current and stale addresses", view.atlas.count()?);
             return Ok(());
         }
         std::fs::create_dir(&output)?;
@@ -150,7 +151,7 @@ mod unix {
         {
             let (store, at) = (k.store()?, k.head()?);
             for (key, id) in store.get_commit(at).map_err(|e| format!("{e:?}"))?.snapshot().iter() {
-                let class = ["croc:seg:", "croc:doc:", "croc:region:lex", "croc:region:pl", "mvc:"]
+                let class = ["croc:seg:", "croc:doc:", "croc:run:atlas:lex", "croc:run:atlas:pl", "croc:run:links", "mvc:"]
                     .into_iter()
                     .find(|p| key.name.starts_with(p))
                     .unwrap_or("other");
@@ -165,7 +166,7 @@ mod unix {
 
         drop(k);
         let mut k = once("reopen", || Knowledge::open(&output))?;
-        let view = once("build indexes, 8 axes", || k.view("lexical-v1"))?.unwrap();
+        let view = once("open view, 8 axes", || k.view("lexical-v1"))?.unwrap();
         let flat = k.view("plane")?.unwrap();
         let text_index = once("build RustedDuck text index", || {
             view.store.knowledge_search_index(view.at, KnowledgeSearchLimits::default())
@@ -290,7 +291,7 @@ mod unix {
             let ranked = ranking.rank(&seeds, 1000).unwrap();
             // Documents carry rank too, but only segments are candidates here.
             let segment = |key: &ObjectKey| key.kind == ObjectKind::Source;
-            ranked.into_iter().filter(|r| segment(r.0)).map(|r| r.0.clone()).collect::<Vec<_>>()
+            ranked.into_iter().filter(|r| segment(&r.0)).map(|r| r.0).collect::<Vec<_>>()
         };
         let short: Vec<(usize, String)> = queries
             .iter()
@@ -308,7 +309,7 @@ mod unix {
                 let point = lexical_point(t.as_bytes());
                 for c in view.near(&point, 10)? {
                     assert!(!c.sources.is_empty());
-                    for place in c.sources {
+                    for place in &c.sources {
                         assert_eq!(&files[&place.document.key][place.bytes.clone()], c.content);
                         attributed += 1;
                     }
@@ -365,7 +366,7 @@ mod unix {
         once("update one paragraph, commit", || k.commit(batch, "update"))?;
         let after: u64 = std::fs::read_dir(&output)?.map(|e| e.unwrap().metadata().unwrap().len()).sum();
         println!("update of a {} byte document added {} bytes", text.len(), after - disk);
-        once("rebuild indexes after update", || k.view("lexical-v1"))?;
+        once("open view after update", || k.view("lexical-v1"))?;
         assert_eq!(reconstruct(k.store()?, k.head()?, name).as_ref(), Some(&changed));
         Ok(())
     }

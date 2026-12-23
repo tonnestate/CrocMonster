@@ -5,10 +5,11 @@
 use crocmonster::atlas::{lexical_map, lexical_point, Map};
 use crocmonster::graph::{Follow, CONTAINS};
 use crocmonster::ir::{Builder, Limits, Value};
-use crocmonster::knowledge::{Batch, Error, Knowledge};
+use crocmonster::knowledge::{Batch, Error, Knowledge, Place};
 use crocmonster::symbol::{document_key, reconstruct, Document, Symbol};
 use crocmonster::version::{AssociationDirection, ObjectKind, Revision};
 use crocmonster::BitVector;
+use std::io::Read;
 use std::path::PathBuf;
 
 const LIMITS: Limits = Limits { max_nodes: 100, max_total_bits: 1 << 20 };
@@ -73,7 +74,7 @@ fn integrated_path_survives_reopening() {
     assert_eq!(view.at, first);
     assert_eq!(view.atlas.map(), &lexical_map());
     // Six segments, one of them shared by both documents.
-    assert_eq!((a.segments.len() + b.segments.len(), view.atlas.len()), (6, 5));
+    assert_eq!((a.segments.len() + b.segments.len(), view.atlas.count().unwrap()), (6, (5, 0)));
     // Selective retrieval names source, position and exact bytes.
     let hit = &view.near(&lexical_point(b"pruning apple trees in winter, regular need"), 1).unwrap()[0];
     assert_eq!(hit.sources.len(), 1);
@@ -97,7 +98,7 @@ fn integrated_path_survives_reopening() {
     }
     // Typed traversal with direction and label.
     let recall = |label, direction| {
-        let r = view.graph.relations().recall(view.store, &revisions[3].key, direction, label, 3, 9);
+        let r = view.graph.recall(&revisions[3].key, direction, label, 3, 9);
         r.unwrap().hits.into_iter().map(|h| h.revision).collect::<Vec<_>>()
     };
     assert_eq!(recall(None, AssociationDirection::Outgoing), [revisions[1].clone(), a.revision.clone()]);
@@ -145,7 +146,8 @@ fn new_versions_retire_old_segments_and_relations() {
     assert!(near.iter().all(|c| c.revision != a.segments[1].1));
     assert_eq!(near[0].revision, new.segments[1].1);
     // The citation was made to the old version and is no longer followed.
-    assert_eq!((view.graph.relations().stats().active, view.graph.relations().stats().inactive), (0, 1));
+    let relations = view.graph.stats().unwrap();
+    assert_eq!((relations.active, relations.inactive), (0, 1));
     // Both versions remain exactly recoverable.
     assert_eq!(reconstruct(view.store, first, "a.md").unwrap(), A.as_bytes());
     assert_eq!(reconstruct(view.store, view.at, "a.md").unwrap(), changed.as_bytes());
@@ -161,7 +163,7 @@ fn new_versions_retire_old_segments_and_relations() {
     named(&mut k, "granite boulders");
     let current = named(&mut k, "velvet curtains");
     let view = k.view("lexical-v1").unwrap().unwrap();
-    assert_eq!(view.atlas.stale(), 1);
+    assert_eq!(view.atlas.count().unwrap().1, 1);
     let found = view.near(&lexical_point(b"granite boulders"), 99).unwrap();
     let found: Vec<_> = found.iter().filter(|c| c.revision.key.kind == ObjectKind::Fact).collect();
     assert_eq!(found.len(), 1);
@@ -261,7 +263,7 @@ fn killed_writer_leaves_only_whole_batches() {
             assert_eq!(reconstruct(view.store, view.at, &format!("{n}.md")).unwrap(), text(n).as_bytes());
         }
         // Two distinct segments per document, all addressed.
-        assert_eq!((view.atlas.len(), view.atlas.stale()), (2 * stored, 0));
+        assert_eq!(view.atlas.count().unwrap(), (2 * stored, 0));
     }
 }
 
@@ -297,4 +299,229 @@ fn store_grows_beyond_its_content_memory() {
         assert!(reconstruct(store, at, &format!("d{n}")).unwrap() == part(n));
     }
     assert_eq!(reconstruct(store, at, "small").unwrap(), A.as_bytes());
+}
+
+fn near(k: &Knowledge, text: &str) -> Vec<(u128, Vec<u8>, Vec<(String, std::ops::Range<usize>)>)> {
+    let view = k.view("lexical-v1").unwrap().unwrap();
+    let hits = view.near(&lexical_point(text.as_bytes()), 20).unwrap();
+    let sources = |c: &crocmonster::knowledge::Candidate| {
+        c.sources.iter().map(|o| (o.document.key.name.clone(), o.bytes.clone())).collect()
+    };
+    hits.iter().map(|c| (c.distance, c.content.to_vec(), sources(c))).collect()
+}
+
+/// Documents of several sizes; the last has more segments than one part.
+fn corpus() -> Vec<(String, Vec<u8>)> {
+    let text = |d: usize, n: usize| (0..n).map(|i| format!("w{} x{} y{}\n\n", i % 7, i * d % 501, i)).collect::<String>();
+    [0, 1, 3, 40, 700, 9000].iter().enumerate().map(|(d, &n)| (format!("{d}.md"), text(d, n).into_bytes())).collect()
+}
+
+fn import(k: &mut Knowledge, corpus: &[(String, Vec<u8>)]) {
+    let map = lexical_map();
+    let place = Place { map: &map, point: &|bytes| Some(lexical_point(bytes).to_vec()) };
+    let documents = corpus.iter().map(|(name, text)| Ok((name.clone(), &text[..])));
+    let done = k.import(documents, &[place], "import").unwrap();
+    assert_eq!(done.documents, corpus.len() as u64);
+    assert_eq!(done.bytes, corpus.iter().map(|c| c.1.len() as u64).sum::<u64>());
+}
+
+#[test]
+fn import_equals_batches() {
+    let (one, two) = (Dir::new("import-a"), Dir::new("import-b"));
+    let (mut a, mut b) = (Knowledge::open(&one.0).unwrap(), Knowledge::open(&two.0).unwrap());
+    let mut corpus = corpus();
+    for round in 0..2 {
+        import(&mut a, &corpus);
+        for (name, text) in &corpus {
+            let mut batch = Batch::default();
+            add(&mut batch, name, text);
+            b.commit(batch, "one").unwrap();
+        }
+        let (x, y) = (a.view("lexical-v1").unwrap().unwrap(), b.view("lexical-v1").unwrap().unwrap());
+        assert_eq!(x.atlas.count().unwrap(), y.atlas.count().unwrap());
+        for (name, text) in &corpus {
+            assert_eq!(reconstruct(x.store, x.at, name).as_ref(), Some(text));
+            assert_eq!(reconstruct(y.store, y.at, name).as_ref(), Some(text));
+        }
+        for query in ["w1 x3 y700", "w0", "x500 y8999 w4", "nothing"] {
+            assert_eq!(near(&a, query), near(&b, query), "{query}");
+        }
+        // The same content again is no new version, for either way.
+        let (before_a, before_b) = (a.head().unwrap(), b.head().unwrap());
+        import(&mut a, &corpus);
+        let mut batch = Batch::default();
+        add(&mut batch, &corpus[5].0, &corpus[5].1);
+        b.commit(batch, "again").unwrap();
+        assert_eq!((a.head().unwrap(), b.head().unwrap()), (before_a, before_b), "{round}");
+        // The maintained number of addresses equals the number of addresses.
+        for k in [&a, &b] {
+            let view = k.view("lexical-v1").unwrap().unwrap();
+            let mut visited = 0;
+            let all = |_| {
+                visited += 1;
+                true
+            };
+            view.atlas.within(&[0; 8], &[u16::MAX.into(); 8], all).unwrap();
+            assert_eq!(view.atlas.count().unwrap(), (visited, 0));
+        }
+        // Shifts every segment of the long document, and shortens another.
+        corpus[5].1.splice(0..0, *b"New first paragraph.\n\n");
+        corpus[4].1.truncate(5000);
+    }
+}
+
+#[test]
+fn failed_import_keeps_whole_documents() {
+    struct Broken(usize);
+    impl Read for Broken {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            // More than one transaction before the error.
+            if self.0 > 32_000_000 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            let n = out.len().min(8000);
+            // Never repeats: shared contents would not fill a transaction.
+            let mut x = self.0 as u64 + 1;
+            for b in &mut out[..n] {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *b = (x >> 56) as u8;
+            }
+            self.0 += n;
+            Ok(n)
+        }
+    }
+    let dir = Dir::new("broken");
+    let mut k = Knowledge::open(&dir.0).unwrap();
+    let good: Box<dyn Read> = Box::new(A.as_bytes());
+    let documents = [Ok(("a.md".into(), good)), Ok(("bad".into(), Box::new(Broken(0)) as Box<dyn Read>))];
+    assert!(matches!(k.import(documents, &[], ""), Err(Error::Input(_))));
+    drop(k);
+    let k = Knowledge::open(&dir.0).unwrap();
+    let (store, at) = (k.store().unwrap(), k.head().unwrap());
+    assert!(store.commit_count() > 2, "{}", store.commit_count());
+    assert_eq!(reconstruct(store, at, "a.md").unwrap(), A.as_bytes());
+    assert_eq!(reconstruct(store, at, "bad"), None);
+}
+
+/// More places than any batch: all are visited, each exactly once.
+#[test]
+fn every_source_of_a_common_segment_is_visited() {
+    let dir = Dir::new("common");
+    let mut k = Knowledge::open(&dir.0).unwrap();
+    let corpus: Vec<(String, Vec<u8>)> =
+        (0..6000).map(|d| (format!("{d}"), format!("shared words\n\nown {d}\n\n").into())).collect();
+    import(&mut k, &corpus);
+    let view = k.view("lexical-v1").unwrap().unwrap();
+    let shared = &view.near(&lexical_point(b"shared words"), 1).unwrap()[0];
+    let mut names = std::collections::BTreeSet::new();
+    let mut visits = 0;
+    let visit = |o: crocmonster::graph::Occurrence| {
+        visits += 1;
+        names.insert(o.document.key.name)
+    };
+    view.graph.each_source(&shared.revision.key, visit).unwrap();
+    assert_eq!((visits, names.len()), (6000, 6000));
+}
+
+/// Many small versions: merges in progress must never change a result.
+#[test]
+fn small_batches_equal_one_import() {
+    let (one, two) = (Dir::new("small-a"), Dir::new("small-b"));
+    let (mut a, mut b) = (Knowledge::open(&one.0).unwrap(), Knowledge::open(&two.0).unwrap());
+    let corpus: Vec<(String, Vec<u8>)> = (0..300usize)
+        .map(|d| (format!("{d}.md"), (0..12).map(|i| format!("w{} x{}\n\n", d % 9, d * i)).collect::<String>().into()))
+        .collect();
+    import(&mut a, &corpus);
+    for (d, (name, text)) in corpus.iter().enumerate() {
+        let mut batch = Batch::default();
+        let document = add(&mut batch, name, text);
+        if d > 0 {
+            let target = b.store().unwrap().revision(b.head().unwrap(), &document_key(&format!("{}.md", d / 2))).unwrap();
+            batch.relate(&document.revision, "follows", &target).unwrap();
+        }
+        b.commit(batch, "one").unwrap();
+    }
+    for query in ["w1 x0", "w8 x200", "x17"] {
+        assert_eq!(near(&a, query), near(&b, query));
+    }
+    let view = b.view("lexical-v1").unwrap().unwrap();
+    assert_eq!(view.graph.stats().unwrap().active, 299);
+    // The binary tree below document 1, level by level.
+    let tree = |limit| {
+        let r = view.graph.recall(&document_key("1.md"), AssociationDirection::Incoming, None, 3, limit).unwrap();
+        r.hits.iter().map(|h| (h.distance, h.revision.key.name[9..].to_owned())).collect::<Vec<_>>()
+    };
+    let level = |n: usize, names: &[usize]| {
+        let mut names: Vec<_> = names.iter().map(|d| format!("{d}.md")).collect();
+        names.sort();
+        names.into_iter().map(move |name| (n, name)).collect::<Vec<_>>()
+    };
+    let all = tree(99);
+    assert_eq!(all[..2], level(1, &[2, 3]));
+    assert_eq!(all.len(), 14);
+    assert_eq!(tree(5), all[..5]);
+    let both = |label| Follow { label, forward: 1.0, backward: 1.0 };
+    let ranking = view.graph.ranking(&[both("follows"), both(CONTAINS)]).unwrap();
+    let key = document_key("7.md");
+    let ranked = ranking.rank(&[(&key, 1.0)], 5).unwrap();
+    assert_eq!(ranked[0].0, key);
+    assert!(ranked.is_sorted_by(|x, y| x.1 >= y.1));
+}
+
+/// A store as the first storage format left it: no indexes, one object per
+/// region of a map.
+#[test]
+fn first_storage_format_is_converted_once() {
+    use crocmonster::version::{DurableVersionLimits, DurableVersionStore, ObjectKey, ObjectTxLimits, ReadViewLimits};
+    let (old, new) = (Dir::new("format-1"), Dir::new("format-2"));
+    let mut current = Knowledge::open(&new.0).unwrap();
+    let mut batch = Batch::default();
+    let (a, b) = (add(&mut batch, "a.md", A.as_bytes()), add(&mut batch, "b.md", B.as_bytes()));
+    batch.relate(&b.revision, "cites", &a.revision).unwrap();
+    let named = batch.symbol("n", &Symbol::Semantic("winter pruning".into())).unwrap();
+    batch.place(&lexical_map(), &named, &lexical_point(b"winter pruning")).unwrap();
+    current.commit(batch, "").unwrap();
+    {
+        let mut db = DurableVersionStore::open(&old.0, DurableVersionLimits::default()).unwrap();
+        let mut tx = db.begin_object_transaction("main", ReadViewLimits::default(), ObjectTxLimits::default()).unwrap();
+        let (store, at) = (current.store().unwrap(), current.head().unwrap());
+        for (key, id) in store.get_commit(at).unwrap().snapshot().iter() {
+            if !["croc:index:", "croc:run:", "croc:name:", "croc:pin:"].iter().any(|p| key.name.starts_with(p)) {
+                tx.put(key, store.content(id).unwrap().to_vec()).unwrap();
+            }
+        }
+        let mut regions = std::collections::BTreeMap::<u128, Vec<u8>>::new();
+        let segments = [(&a, A), (&b, B)].into_iter().flat_map(|(d, text)| {
+            d.segments.iter().map(move |(range, r)| (r.clone(), lexical_point(&text.as_bytes()[range.clone()])))
+        });
+        for (r, point) in segments.chain([(named.clone(), lexical_point(b"winter pruning"))]) {
+            let code = crocmonster::atlas::morton(&lexical_map().quantize(&point).unwrap(), 16);
+            let out = regions.entry(code >> 120).or_default();
+            out.extend(code.to_be_bytes());
+            if r == named {
+                out.extend([1, r.key.name.len() as u8, 0]);
+                out.extend(r.key.name.as_bytes());
+            } else {
+                out.extend([0, 255, 255]);
+            }
+            out.extend(r.digest);
+        }
+        for (region, bytes) in regions {
+            tx.put(ObjectKey::new(ObjectKind::State, format!("croc:region:lexical-v1:{region:04x}")), bytes).unwrap();
+        }
+        db.commit_object_transaction(tx, "old", ObjectTxLimits::default()).unwrap();
+    }
+    let k = Knowledge::open(&old.0).unwrap();
+    let versions = k.store().unwrap().commit_count();
+    for query in ["apple trees in winter", "population count", "shared closing paragraph"] {
+        assert_eq!(near(&k, query), near(&current, query));
+    }
+    let view = k.view("lexical-v1").unwrap().unwrap();
+    assert_eq!(view.atlas.count().unwrap(), (6, 0));
+    assert_eq!(view.graph.stats().unwrap().active, 1);
+    let cited = view.graph.recall(&b.revision.key, AssociationDirection::Outgoing, None, 1, 9).unwrap();
+    assert_eq!(cited.hits[0].revision, a.revision);
+    drop(view);
+    drop(k);
+    assert_eq!(Knowledge::open(&old.0).unwrap().store().unwrap().commit_count(), versions);
 }
