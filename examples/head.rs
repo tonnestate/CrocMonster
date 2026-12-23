@@ -255,6 +255,58 @@ fn quartiles(mut t: Vec<f64>) -> (f64, f64, f64) {
     (t[n / 4], t[n / 2], t[3 * n / 4])
 }
 
+/// Screen as bytes: q (i8), then scale, err, qnorm (f64, little endian).
+fn encode(sc: &Screen) -> Vec<u8> {
+    let mut b: Vec<u8> = sc.q.iter().map(|&v| v as u8).collect();
+    for v in [&sc.scale, &sc.err, &sc.qnorm] {
+        b.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+    }
+    b
+}
+
+fn decode(b: &[u8], rows: usize) -> Screen {
+    let n = rows * D;
+    let f = |i: usize| -> Vec<f64> {
+        b[n + i * rows * 8..n + (i + 1) * rows * 8].chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect()
+    };
+    Screen { q: b[..n].iter().map(|&v| v as i8).collect(), scale: f(0), err: f(1), qnorm: f(2) }
+}
+
+/// Persistence in RustedDuck (CrocMonster knowledge store) versus rebuilding: store once under the digest of the
+/// head, then time opening the store, reconstructing (every segment digest checked) and decoding.
+fn persist(e: &[u16], sc: &Screen, dir: &std::path::Path, t_build: f64) {
+    use crocmonster::knowledge::Knowledge;
+    let t = Instant::now();
+    let mut h = blake3::Hasher::new();
+    for c in e.chunks(1 << 16) {
+        h.update(&c.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+    }
+    let name = format!("q4/head-screen-v1/{}", h.finalize().to_hex());
+    let t_key = t.elapsed().as_secs_f64();
+    let rows = sc.scale.len();
+    let mut k = Knowledge::open(dir).unwrap();
+    if crocmonster::symbol::reconstruct(k.store().unwrap(), k.head().unwrap(), &name).is_none() {
+        let bytes = encode(sc);
+        let t = Instant::now();
+        let r = k.import(std::iter::once(Ok((name.clone(), std::io::Cursor::new(bytes)))), &[], "q4 head screen").unwrap();
+        println!("persist: stored {} segments, {:.1} MB in {:.2} s", r.segments, r.bytes as f64 / 1e6, t.elapsed().as_secs_f64());
+    }
+    drop(k);
+    for _ in 0..3 {
+        let t = Instant::now();
+        let k = Knowledge::open(dir).unwrap();
+        let t_open = t.elapsed().as_secs_f64();
+        let b = crocmonster::symbol::reconstruct(k.store().unwrap(), k.head().unwrap(), &name).expect("stored screen");
+        let t_rec = t.elapsed().as_secs_f64() - t_open;
+        let s2 = decode(&b, rows);
+        let t_all = t.elapsed().as_secs_f64();
+        let same = s2.q == sc.q && [(&s2.scale, &sc.scale), (&s2.err, &sc.err), (&s2.qnorm, &sc.qnorm)]
+            .iter().all(|(x, y)| x.iter().zip(y.iter()).all(|(p, q)| p.to_bits() == q.to_bits()));
+        println!("persist: load {:.2} s (open {:.2}, reconstruct+verify {:.2}, decode {:.2}) + key digest {:.2} s vs rebuild {:.2} s; bit-identical {same}",
+            t_all, t_open, t_rec, t_all - t_rec - t_open, t_key, t_build);
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let threads: usize = a[2].parse().unwrap();
@@ -275,6 +327,10 @@ fn main() {
     let t_build = t0.elapsed().as_secs_f64();
     println!("screen built: {rows} rows, {:.1} MB int8 + {:.1} MB f64 metadata, {:.2} s with {threads} threads",
         sc.q.len() as f64 / 1e6, (rows * 3 * 8) as f64 / 1e6, t_build);
+
+    if let Some(dir) = std::env::var_os("HEAD_PERSIST") {
+        persist(&e, &sc, std::path::Path::new(&dir), t_build);
+    }
 
     let ggml: Vec<usize> = a.get(3).map_or(vec![], |p| {
         std::fs::read_to_string(p).unwrap().lines().filter(|l| l.starts_with("state ")).map(|l| l.split_whitespace().nth(3).unwrap().parse().unwrap()).collect()
