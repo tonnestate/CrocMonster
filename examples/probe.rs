@@ -28,7 +28,7 @@ fn median(items: usize, mut f: impl FnMut()) -> f64 {
 fn main() {
     let costs = Costs::calibrate();
     let mut s = 0x4862_0000u64;
-    for (id, m, n) in [("u", 3584, 3584), ("v", 6144, 2048), ("w", 2048, 5120), ("x", 4608, 4608), ("z", 3072, 3072)] {
+    for (id, m, n) in [("u", 3584usize, 3584usize), ("v", 6144, 2048), ("w", 2048, 5120), ("x", 4608, 4608), ("z", 3072, 3072)] {
         let a = Matrix::new(n, (0..m).map(|_| random(n, &mut s)).collect()).unwrap();
         let fixed: Vec<_> = (0..64).map(|_| random(n, &mut s)).collect();
         let fresh: Vec<_> = (0..4096).map(|_| random(n, &mut s)).collect();
