@@ -370,6 +370,10 @@ fn kernels(dir: Option<String>) {
             black_box((pa, px));
         });
         line += &format!("; packing A and X {pack:.2}");
+        // Bit-slicing a batch: 1024 vectors of n bits (rows of X transposed) into n rows of 1024 bits, per step.
+        let xt = xm.transposed();
+        let tr = median(steps, || { black_box(xt.transposed()); });
+        line += &format!("; transposing X {tr:.2}");
         println!("{line}");
         if let Some(p) = prof.as_mut() { p.add(&key, best.1 as f64, "k", Label::Measured); p.add(&format!("m4rm {m}x{n}x1024 best ns"), best.0, "ns", Label::Measured); }
     }
