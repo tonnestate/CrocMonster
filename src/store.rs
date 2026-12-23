@@ -118,6 +118,18 @@ impl Store {
         Ok(())
     }
 
+    /// Finds the receipt of an earlier execution without running anything:
+    /// the program hash and the input digest are computable in advance.
+    pub fn lookup(&mut self, program: &Hash, inputs: &Hash) -> Result<Option<Receipt>, Error> {
+        let (p, i) = (hex(program), hex(inputs));
+        let Some(r) = self.text(&format!("SELECT result FROM croc_receipt WHERE program='{p}' AND inputs='{i}'"))?
+        else {
+            return Ok(None);
+        };
+        let result = unhex(&r).and_then(|b| Hash::try_from(b).ok()).ok_or(Error::Corrupt)?;
+        Ok(Some(Receipt { program: *program, inputs: *inputs, result }))
+    }
+
     /// Loads a stored result and checks it against its receipt.
     pub fn load(&mut self, receipt: &Receipt) -> Result<Option<Value>, Error> {
         let (p, i, r) = (hex(&receipt.program), hex(&receipt.inputs), hex(&receipt.result));

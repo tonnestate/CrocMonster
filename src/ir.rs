@@ -183,6 +183,11 @@ impl Builder {
         }
     }
 
+    #[cfg(test)]
+    fn clone_finish(&self, output: Node) -> Program {
+        Program { ops: self.ops.clone(), output, hash: [0; 32] }
+    }
+
     pub fn finish(self, output: Node) -> Result<Program, Error> {
         self.ty(output)?;
         let hash = blake3::hash(&encode(&self.ops, output)).into();
@@ -305,6 +310,263 @@ impl Program {
             Slot::Count(n) => Value::Count(n),
         })
     }
+}
+
+/// Shape of a node as a function of the variable inputs (q3_audit.md §2.3):
+/// a sound over-approximation, ordered from cheapest to most general.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Class {
+    /// Independent of the variable inputs.
+    Constant,
+    /// `⊕_j (M_j ∧ x_j)`.
+    Linear,
+    /// `c ⊕ ⊕_j (M_j ∧ x_j)`.
+    Affine,
+    General,
+}
+
+impl Program {
+    /// Number of operations, inputs included.
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Splits a final popcount off: the bit-vector program below it and
+    /// whether a popcount was removed.
+    pub fn split_popcount(&self) -> (Program, bool) {
+        match self.ops[self.output.0 as usize] {
+            Op::Popcount(a) => {
+                let hash = blake3::hash(&encode(&self.ops, a)).into();
+                (Program { ops: self.ops.clone(), output: a, hash }, true)
+            }
+            _ => (self.clone(), false),
+        }
+    }
+
+    /// Classifies the output (the operand of a final popcount) with respect
+    /// to the inputs marked in `variable`, one flag per input in order.
+    pub fn classify(&self, variable: &[bool]) -> Result<Class, Error> {
+        use Class::*;
+        let mut next = variable.iter();
+        let mut class = Vec::with_capacity(self.ops.len());
+        for op in &self.ops {
+            let c = match *op {
+                Op::Input(_) => match next.next() {
+                    Some(true) => Linear,
+                    Some(false) => Constant,
+                    None => return Err(Error::InputMismatch),
+                },
+                Op::Xor(a, b) => match (class[a.0 as usize], class[b.0 as usize]) {
+                    (General, _) | (_, General) => General,
+                    (x, y) if x == y && x != Affine => x,
+                    _ => Affine,
+                },
+                Op::And(a, b) => match (class[a.0 as usize], class[b.0 as usize]) {
+                    (Constant, x) | (x, Constant) => x,
+                    _ => General,
+                },
+                Op::Popcount(a) => class[a.0 as usize],
+            };
+            class.push(c);
+        }
+        if next.next().is_some() {
+            return Err(Error::InputMismatch);
+        }
+        Ok(class[self.output.0 as usize])
+    }
+
+    /// Fused evaluator: walks the program once per block of eight words and
+    /// keeps the node values of one block in a scratch array, so no node
+    /// allocates. Same results as [`Program::run`].
+    pub fn run_fused(&self, inputs: &[BitVector]) -> Result<Value, Error> {
+        self.fused(&inputs.iter().collect::<Vec<_>>())
+    }
+
+    fn fused(&self, inputs: &[&BitVector]) -> Result<Value, Error> {
+        let declared = self.ops.iter().filter_map(|op| match op {
+            Op::Input(w) => Some(*w),
+            _ => None,
+        });
+        if !declared.eq(inputs.iter().map(|v| v.width())) {
+            return Err(Error::InputMismatch);
+        }
+        let width = inputs[0].width();
+        if inputs.iter().any(|v| v.width() != width) {
+            // ponytail: one shared width only; mixed widths use the interpreter.
+            return self.run(&inputs.iter().map(|v| (*v).clone()).collect::<Vec<_>>());
+        }
+        let (root, count) = match self.ops[self.output.0 as usize] {
+            Op::Popcount(a) => (a.0 as usize, true),
+            _ => (self.output.0 as usize, false),
+        };
+        let ops = &self.ops[..=root];
+        let mut slot = Vec::with_capacity(ops.len());
+        let mut k = 0;
+        for op in ops {
+            slot.push(k);
+            k += matches!(op, Op::Input(_)) as usize;
+        }
+        let words = inputs[0].words().len();
+        let mut s = vec![[0u64; 8]; ops.len()];
+        let mut out = if count { vec![] } else { vec![0u64; words] };
+        let mut total = 0u64;
+        for base in (0..words).step_by(8) {
+            let len = (words - base).min(8);
+            for (i, op) in ops.iter().enumerate() {
+                s[i] = match *op {
+                    Op::Input(_) => {
+                        let mut b = [0u64; 8];
+                        b[..len].copy_from_slice(&inputs[slot[i]].words()[base..base + len]);
+                        b
+                    }
+                    Op::Xor(a, b) => {
+                        let (x, y) = (s[a.0 as usize], s[b.0 as usize]);
+                        std::array::from_fn(|j| x[j] ^ y[j])
+                    }
+                    Op::And(a, b) => {
+                        let (x, y) = (s[a.0 as usize], s[b.0 as usize]);
+                        std::array::from_fn(|j| x[j] & y[j])
+                    }
+                    // Only a final popcount is observable; it is handled below.
+                    Op::Popcount(_) => [0; 8],
+                };
+            }
+            if count {
+                total += s[root][..len].iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
+            } else {
+                out[base..base + len].copy_from_slice(&s[root][..len]);
+            }
+        }
+        Ok(if count {
+            Value::Count(total)
+        } else {
+            Value::Bits(BitVector::from_words(width, out).expect("operations keep the tail zero"))
+        })
+    }
+}
+
+/// A program rebuilt from probe results instead of its operations
+/// (q3_audit.md §2.2): `P(x) = ⊕_T (a_T ∧ ⋀_{j∈T} x_j)`, the fixed inputs
+/// folded into the masks `a_T`. It is itself a CrocIR program, evaluated by
+/// the fused evaluator; its inputs are the variables, then the masks.
+#[derive(Clone, Debug)]
+pub struct NormalForm {
+    program: Program,
+    masks: Vec<BitVector>,
+}
+
+impl NormalForm {
+    /// Probe sets in probe order: all `2^v` subsets, or for an affine
+    /// program the empty set and the `v` singletons.
+    pub fn probe_sets(v: usize, affine: bool) -> Vec<usize> {
+        if affine {
+            std::iter::once(0).chain((0..v).map(|j| 1 << j)).collect()
+        } else {
+            (0..1usize << v).collect()
+        }
+    }
+
+    /// Inputs of the probe for `set`: `template` with variable input
+    /// `variable[j]` all ones if bit j of `set` is set, else zero.
+    pub fn probe_point(template: &[BitVector], variable: &[usize], set: usize) -> Vec<BitVector> {
+        let mut point = template.to_vec();
+        for (j, &i) in variable.iter().enumerate() {
+            let width = template[i].width();
+            point[i] = if set >> j & 1 != 0 { ones(width) } else { BitVector::zero(width) };
+        }
+        point
+    }
+
+    /// Builds the form from the bit-vector probe results, given in the
+    /// order of [`NormalForm::probe_sets`]. `popcount` restores a final
+    /// popcount split off by [`Program::split_popcount`].
+    pub fn from_probes(probes: &[BitVector], v: usize, affine: bool, popcount: bool) -> Result<Self, Error> {
+        if probes.len() != Self::probe_sets(v, affine).len() {
+            return Err(Error::InputMismatch);
+        }
+        let width = probes[0].width();
+        let mut a: Vec<Option<BitVector>> = vec![None; 1 << v];
+        if affine {
+            for (j, r) in probes[1..].iter().enumerate() {
+                let mut m = r.clone();
+                m.xor_assign(&probes[0]).map_err(|_| Error::InputMismatch)?;
+                a[1 << j] = Some(m);
+            }
+            a[0] = Some(probes[0].clone());
+        } else {
+            let mut m = probes.to_vec();
+            // Möbius transform over the subset lattice: a_T = ⊕_{S⊆T} r_S.
+            for j in 0..v {
+                for t in 0..m.len() {
+                    if t >> j & 1 != 0 {
+                        let (lo, hi) = m.split_at_mut(t);
+                        hi[0].xor_assign(&lo[t ^ (1 << j)]).map_err(|_| Error::InputMismatch)?;
+                    }
+                }
+            }
+            for (t, m) in m.into_iter().enumerate() {
+                a[t] = Some(m);
+            }
+        }
+        let unlimited = Limits { max_nodes: usize::MAX, max_total_bits: usize::MAX };
+        let mut b = Builder::new(unlimited);
+        let x = (0..v).map(|_| b.input(width)).collect::<Result<Vec<_>, _>>()?;
+        let mut masks = vec![];
+        let mut terms = vec![];
+        for (t, m) in a.into_iter().enumerate() {
+            // The constant term stays even when zero, so the sum is never empty.
+            let Some(m) = m.filter(|m| t == 0 || !m.is_zero()) else { continue };
+            let mask = b.input(width)?;
+            masks.push(m);
+            // Products of variables first, so hash-consing shares them.
+            let mut product = None;
+            for (j, &xj) in x.iter().enumerate() {
+                if t >> j & 1 != 0 {
+                    product = Some(match product {
+                        Some(p) => b.and(p, xj)?,
+                        None => xj,
+                    });
+                }
+            }
+            terms.push(match product {
+                Some(p) => b.and(mask, p)?,
+                None => mask,
+            });
+        }
+        let mut out = terms[0];
+        for &t in &terms[1..] {
+            out = b.xor(out, t)?;
+        }
+        if popcount {
+            out = b.popcount(out)?;
+        }
+        Ok(Self { program: b.finish(out)?, masks })
+    }
+
+    pub fn eval(&self, vars: &[BitVector]) -> Result<Value, Error> {
+        let inputs: Vec<&BitVector> = vars.iter().chain(&self.masks).collect();
+        self.program.fused(&inputs)
+    }
+
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+
+    pub fn masks(&self) -> &[BitVector] {
+        &self.masks
+    }
+}
+
+fn ones(width: usize) -> BitVector {
+    let mut words = vec![!0u64; width.div_ceil(64)];
+    if width % 64 != 0 {
+        *words.last_mut().expect("width > 0") = (1u64 << (width % 64)) - 1;
+    }
+    BitVector::from_words(width, words).expect("tail cleared")
 }
 
 enum Slot<'a> {
@@ -502,5 +764,106 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Random hash-consed program over `d` fixed then `v` variable inputs;
+    /// `affine` keeps one operand of every And fixed-only.
+    fn random_program(seed: u64, d: usize, v: usize, n: usize, affine: bool, width: usize) -> Program {
+        let mut s = seed;
+        let mut next = |m: usize| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as usize % m
+        };
+        let big = Limits { max_nodes: 10_000, max_total_bits: usize::MAX };
+        let mut b = Builder::new(big);
+        let mut nodes: Vec<(Node, bool)> = vec![];
+        for i in 0..d + v {
+            nodes.push((b.input(width).unwrap(), i >= d));
+        }
+        for _ in 0..n {
+            let (x, xv) = nodes[next(nodes.len())];
+            let (y, yv) = nodes[next(nodes.len())];
+            let node = if next(2) == 0 {
+                (b.xor(x, y).unwrap(), xv || yv)
+            } else if affine && xv && yv {
+                let fixed: Vec<Node> = nodes.iter().filter(|n| !n.1).map(|n| n.0).collect();
+                (b.and(x, fixed[next(fixed.len())]).unwrap(), true)
+            } else {
+                (b.and(x, y).unwrap(), xv || yv)
+            };
+            nodes.push(node);
+        }
+        let out = nodes.last().unwrap().0;
+        let out = if next(2) == 0 { b.popcount(out).unwrap() } else { out };
+        b.finish(out).unwrap()
+    }
+
+    fn reconstruct(p: &Program, template: &[BitVector], var: &[usize], affine: bool) -> NormalForm {
+        let (bits, popcount) = p.split_popcount();
+        let probes: Vec<BitVector> = NormalForm::probe_sets(var.len(), affine)
+            .into_iter()
+            .map(|set| match bits.run(&NormalForm::probe_point(template, var, set)).unwrap() {
+                Value::Bits(b) => b,
+                Value::Count(_) => unreachable!(),
+            })
+            .collect();
+        NormalForm::from_probes(&probes, var.len(), affine, popcount).unwrap()
+    }
+
+    #[test]
+    fn fused_evaluator_and_normal_forms_match_the_interpreter() {
+        // 1000 bits: two full blocks, a partial block and a partial word.
+        let (d, width) = (3, 1000);
+        let mut affine_seen = 0;
+        for seed in 0..40u64 {
+            for v in 1..=3 {
+                for affine in [false, true] {
+                    let p = random_program(seed * 7 + v as u64, d, v, 30, affine, width);
+                    let var: Vec<usize> = (d..d + v).collect();
+                    let flags: Vec<bool> = (0..d + v).map(|i| i >= d).collect();
+                    let class = p.classify(&flags).unwrap();
+                    if affine {
+                        assert!(class <= Class::Affine, "affine generator gave {class:?}");
+                    }
+                    let template: Vec<BitVector> =
+                        (0..d + v).map(|i| pack(&bools(seed * 100 + i as u64, width))).collect();
+                    let general = reconstruct(&p, &template, &var, false);
+                    let small = (class <= Class::Affine).then(|| reconstruct(&p, &template, &var, true));
+                    affine_seen += small.is_some() as usize;
+                    for q in 0..5u64 {
+                        let mut inputs = template.clone();
+                        for &i in &var {
+                            inputs[i] = pack(&bools(seed * 1000 + q * 10 + i as u64, width));
+                        }
+                        let want = p.run(&inputs).unwrap();
+                        assert_eq!(p.run_fused(&inputs).unwrap(), want);
+                        let vars = &inputs[d..];
+                        assert_eq!(general.eval(vars).unwrap(), want);
+                        if let Some(nf) = &small {
+                            assert_eq!(nf.eval(vars).unwrap(), want);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(affine_seen >= 120);
+    }
+
+    #[test]
+    fn classification_follows_the_rules() {
+        let mut b = Builder::new(LIMITS);
+        let f = b.input(8).unwrap();
+        let x = b.input(8).unwrap();
+        let y = b.input(8).unwrap();
+        let fx = b.and(f, x).unwrap();
+        let a = b.xor(fx, f).unwrap();
+        let g = b.and(x, y).unwrap();
+        let flags = [false, true, true];
+        let class = |b: &Builder, n: Node| b.clone_finish(n).classify(&flags).unwrap();
+        assert_eq!(class(&b, f), Class::Constant);
+        assert_eq!(class(&b, fx), Class::Linear);
+        assert_eq!(class(&b, a), Class::Affine);
+        assert_eq!(class(&b, g), Class::General);
+        assert!(b.clone_finish(f).classify(&[false]).is_err());
     }
 }
