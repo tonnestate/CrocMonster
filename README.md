@@ -77,6 +77,51 @@ An integrated development test with 500,000 segments reported a 77.5 MiB process
 
 These are reported internal results, not independently reproduced benchmarks. Full integrated memory acceptance, the 100 GB deployment target and end-to-end CPU-only AI performance have not yet been demonstrated. Q1–Q4 must not begin before M8 acceptance and remain subsequent research assignments.
 
+## M8 research findings — 23 December 2026, 01:11 CET
+
+Early experiments demonstrate three distinct optimisation mechanisms: replacing repeated computation with maintained knowledge, reducing redundant data access, and sharing common computational paths.
+
+### Measured results
+
+The comparison used 500,000 segments under an 80 MiB process limit without swap, with the concurrent 100 GB storage acceptance run paused during measurement.
+
+| Operation | Previous | Updated | Observed improvement |
+| --- | ---: | ---: | --- |
+| Segment count | 107.7 s | 3.1 ms | Approximately 34,742× faster; updated timing is a single run |
+| Search, mean latency | 117–126 ms | 65–78 ms | Lower latency; target below 60 ms not reached |
+| Read requests per search | ~840 | ~290 | Approximately 65.5% fewer requests |
+| Source retrieval | 9.5 s | 2.6 s | Approximately 3.65× faster; updated timing is a single run |
+
+The count now uses transactionally maintained directory metadata instead of repeatedly traversing the dataset. Its read-side improvement must be evaluated alongside the cost of maintaining that metadata during updates.
+
+Search results remained exact. A development-only batching overflow that returned 4,937 instead of 10,000 sources was corrected and covered by a dedicated regression test. All 10,000 sources were subsequently retrieved. The development report records 31 passing tests before the latest import changes; the full post-change suite remains pending.
+
+### Root-cause analysis
+
+The original counting path recorded approximately 1.18 million page accesses across 90,000 distinct pages, or about 13.1 accesses per distinct page. These are reported page accesses, not necessarily distinct physical disk operations or kernel calls.
+
+Import profiling identified repeated traversal and reconstruction of shared tree paths. Approximately 59% of measured computation time was attributed to the RustedDuck commit path. This attribution overlaps with the previously reported kernel and checksum costs and must not be added to them.
+
+### Shared-path computation avoidance
+
+For a batch of keys with tree paths P₁, …, Pₖ, the repeated path-visit model is:
+
+- W_old = Σᵢ |Pᵢ|
+- W_shared = |⋃ᵢ Pᵢ|
+- Potential redundant visits = W_old − W_shared
+
+The shared-path expression represents an idealised model for compatible updates on a common tree structure, not a general runtime bound. Actual costs include ordering, conflict detection, node reconstruction, persistence, verification and memory management.
+
+The existing insertion implementation is being adapted to process batches in storage-route order and reconstruct shared parent nodes once per batch, while preserving content ordering and transactional semantics. No new index or storage engine is introduced.
+
+The preregistered import prediction is below 75 seconds compared with approximately 136 seconds for 500,000 segments; above 100 seconds is the stated falsification threshold. The implementation has passed type checking, but performance and full correctness validation are pending. No new commit containing these latest changes has yet been reported.
+
+### Relevance to CPU-only AI
+
+These experiments illustrate the project's central strategy: improve effective computational capacity by reducing necessary execution work rather than relying on additional hardware. Their transfer to neural inference and token processing remains a future research objective, not an established AI performance result.
+
+M8 remains open. The 100 GB run is a storage acceptance test, not proof of integrated AI scalability. Q1–Q4 remain unchanged and have not started.
+
 ## Documentation
 
 - [Architecture](ARCHITECTURE.md)
