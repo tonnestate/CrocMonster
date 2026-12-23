@@ -25,9 +25,31 @@ fn median(items: usize, mut f: impl FnMut()) -> f64 {
     v[3]
 }
 
+fn sweep(words: usize, bytes: usize, s: &mut u64) -> f64 {
+    let count = bytes / (words * 8 + 32);
+    let groups = count / 16;
+    let pool: Vec<_> = (0..groups * 16).map(|_| random(words * 64, s)).collect();
+    let picks: Vec<usize> = (0..groups * 16).map(|i| i % groups * 16 + (next(s) % 16) as usize).collect();
+    median(picks.len(), || {
+        let mut y = BitVector::zero(words * 64);
+        picks.iter().for_each(|&i| y.xor_assign(&pool[i]).unwrap());
+        black_box(y);
+    })
+}
+
 fn main() {
+    let mut s = 0x4863_0000u64;
+    if std::env::args().nth(1).as_deref() == Some("sweep") {
+        for mib in [2usize, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 32] {
+            println!("words 56 MiB {mib}: {:.1} ns/lookup", sweep(56, mib << 20, &mut s));
+        }
+        for w in [16usize, 32, 48, 56, 64, 96, 128] {
+            println!("MiB 6.9 words {w}: {:.1} ns/lookup", sweep(w, 7_235_174, &mut s));
+        }
+        return;
+    }
     let costs = Costs::calibrate();
-    let mut s = 0x4862_0000u64;
+    s = 0x4862_0000u64;
     for (id, m, n) in [("u", 3584usize, 3584usize), ("v", 6144, 2048), ("w", 2048, 5120), ("x", 4608, 4608), ("z", 3072, 3072)] {
         let a = Matrix::new(n, (0..m).map(|_| random(n, &mut s)).collect()).unwrap();
         let fixed: Vec<_> = (0..64).map(|_| random(n, &mut s)).collect();
