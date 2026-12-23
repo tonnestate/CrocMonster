@@ -40,8 +40,8 @@ fn sweep(words: usize, bytes: usize, s: &mut u64) -> f64 {
 fn main() {
     let mut s = 0x4863_0000u64;
     if std::env::args().nth(1).as_deref() == Some("sweep") {
-        for mib in [2usize, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 32] {
-            println!("words 56 MiB {mib}: {:.1} ns/lookup", sweep(56, mib << 20, &mut s));
+        for kib in [64usize, 128, 256, 512, 1024, 1536, 2048, 3072, 4096, 5120, 6144, 8192, 10240, 12288, 14336, 16384, 20480, 24576, 32768, 65536] {
+            println!("words 56 KiB {kib}: {:.1} ns/lookup", sweep(56, kib << 10, &mut s));
         }
         for w in [16usize, 32, 48, 56, 64, 96, 128] {
             println!("MiB 6.9 words {w}: {:.1} ns/lookup", sweep(w, 7_235_174, &mut s));
