@@ -108,7 +108,7 @@ cargo run --release --example knowledge -- --open <that directory>
 
 100 GB of persistent data must not need 100 GB of RAM. This extends CrocMemory and RustedDuck; it is not a new engine.
 
-**State:** the store, the Atlas, the Graph, imports and ranking all work within one memory account of 64 MiB. The whole process passed its tests under a hard limit of 80 MiB without swap, up to 5,000,000 segments. Memory stays constant; imports and searches slow down in large stores. M8 stays open until the storage run to 100 GB has finished and its bytes have been checked. Details and limits: REUSE_AUDIT.md, section 8.
+**State:** the store, the Atlas, the Graph, imports and ranking all work within one memory account of 64 MiB. The whole process passed its tests under a hard limit of 80 MiB without swap, up to 5,000,000 segments. Memory stays constant; imports and searches slow down in large stores. The store alone passed at 99.68 GB. The planned checks of M8 are done; its acceptance is up to the owner. Details and limits: REUSE_AUDIT.md, section 8.
 
 1. **First:** page version contents on demand, using RustedDuck's paged table storage and one memory budget with eviction. Keep transactions, crash recovery and old stores readable.
 2. **Then, each only if a measurement shows a benefit:** cache admission (TinyLFU), compression of cold contents, deltas between versions, prefetching, filters against needless reads.

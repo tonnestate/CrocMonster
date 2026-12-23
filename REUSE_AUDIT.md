@@ -137,9 +137,9 @@ Inputs were at most 1 MiB. The matrices were generated to have low rank in the t
 | | Storage only (RustedDuck) | Whole CrocMonster process |
 |---|---|---|
 | Limit | 80 MiB for the process, no swap | the same |
-| Size tested | growth to 100 GB: in progress | 5,000 to 5,000,000 segments; also two documents of 250,000 segments each |
-| Memory | within the limit so far | within the limit in import, search, sources, recall, ranking, reading and reopening |
-| Correctness | every byte compared | search finds the exact paragraph and all sources; documents equal byte for byte (all of them up to 500,000 segments, 2,000 of 100,000 at 5,000,000) |
+| Size tested | 99.68 GB of files with 18.5 million keys | 5,000 to 5,000,000 segments; also two documents of 250,000 segments each |
+| Memory | within the limit in writing, verified opening and audit | within the limit in import, search, sources, recall, ranking, reading and reopening |
+| Correctness | every stored byte matches its SHA-256 checksum; every key of the last version occurs once and has the expected checksum | search finds the exact paragraph and all sources; documents equal byte for byte (all of them up to 500,000 segments, 2,000 of 100,000 at 5,000,000) |
 | Killed processes | 76 points | 76 points during an import, 33 during the conversion of an old store |
 
 **What made it faster, measured on an import of 500,000 segments (four runs, mean time ratio to the first bounded version: 0.52)**
@@ -167,6 +167,8 @@ The first of these commit changes alone missed its prediction: it was expected t
 - `Map::count` is exact because writers add no address twice. This holds for all writes through CrocMonster, not for direct writes to its objects.
 - Earlier CrocMonster versions can open a store but do not maintain the new indexes. Do not write with them.
 - Processes were killed; loss of power was not tested.
+- The check of the 99.68 GB store rests on SHA-256. Equal checksums are cryptographic evidence, not an unconditional proof of equal bytes. Bytes were compared directly for a sample of 1,000 keys.
+- The whole CrocMonster process was not run on a store of 100 GB; its largest store had 8.3 GB.
 
 The rest of this section describes the state before that change.
 

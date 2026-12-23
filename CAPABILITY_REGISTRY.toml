@@ -863,7 +863,7 @@ integration = ["CrocMemory", "CrocAtlas", "CrocSymbol", "CrocGraph"]
 status = "experimental"
 evidence = "RustedDuck 88f86f09: 3206 library and 95 integration tests passed, 0 failed; 76 kill points; REUSE_AUDIT.md, section 8"
 benchmark = "none recorded"
-note = "One account for contents, management structures, indexes and buffers. The storage run to 100 GB has not finished. Killed processes were tested, power loss was not."
+note = "One account for contents, management structures, indexes and buffers. The store alone was tested to 99.68 GB, checked by SHA-256. Killed processes were tested, power loss was not."
 
 [[capability]]
 id = "persistence.receipt-store"
