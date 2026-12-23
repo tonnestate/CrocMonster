@@ -478,6 +478,9 @@ type Grid = [[f64; WORDS.len()]; BYTES.len()];
 #[derive(Clone, Debug)]
 pub struct Costs {
     dot: Grid,
+    /// Like `dot`, with the result bit packed into a word as `Matrix::apply` does: the count alone predicted
+    /// all 30 Dense applications of runs 10-14 too fast (ledger/q1_prediction.md, H68).
+    dense: Grid,
     /// For groups of 4 and of 8 columns; the step through memory differs.
     lookup: [Grid; 2],
     /// One entry of R.
@@ -509,6 +512,7 @@ impl Costs {
         for b in 0..BYTES.len() {
             for w in 0..WORDS.len() {
                 c.dot[b][w] = mid(&|x| x.dot[b][w]);
+                c.dense[b][w] = mid(&|x| x.dense[b][w]);
                 c.lookup[0][b][w] = mid(&|x| x.lookup[0][b][w]);
                 c.lookup[1][b][w] = mid(&|x| x.lookup[1][b][w]);
             }
@@ -522,7 +526,7 @@ impl Costs {
     }
 
     fn calibrate_once() -> Self {
-        let mut c = Self { dot: Default::default(), lookup: Default::default(), rest: 0.0, branch: 0.0, get: 0.0, row: [0.0; WORDS.len()], transpose: 0.0, fresh: 0.0 };
+        let mut c = Self { dot: Default::default(), dense: Default::default(), lookup: Default::default(), rest: 0.0, branch: 0.0, get: 0.0, row: [0.0; WORDS.len()], transpose: 0.0, fresh: 0.0 };
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         // The first row twice: the first pass only warms up. Two runs differed by up to 45 % in exactly
         // the row measured first, and by under 10 % elsewhere (ledger/q1_prediction.md, round 3).
@@ -534,6 +538,13 @@ impl Costs {
                 let pool: Vec<_> = (0..count).map(|_| random(words * 64, &mut seed)).collect();
                 let x = random(words * 64, &mut seed);
                 c.dot[b][w] = best(count, || pool.iter().filter(|v| v.dot(&x).expect("equal widths")).count());
+                c.dense[b][w] = best(count, || {
+                    let mut out = vec![0u64; count.div_ceil(64)];
+                    for (i, v) in pool.iter().enumerate() {
+                        out[i / 64] |= u64::from(v.dot(&x).expect("equal widths")) << (i % 64);
+                    }
+                    out
+                });
                 // Like Table::apply: group after group, an unpredictable entry in each.
                 for (g, group) in [16, 256].into_iter().enumerate() {
                     let picks: Vec<usize> = (0..count).map(|i| {
@@ -592,7 +603,7 @@ impl Costs {
         };
         let rest = s.rest as f64 * self.rest;
         match form {
-            Form::Dense => dots(m, n),
+            Form::Dense => m as f64 * at(&self.dense, n, m * bytes(n)),
             Form::Table4 => table(m, n, 4),
             Form::Table8 => table(m, n, 8),
             Form::Factors => {
