@@ -322,6 +322,64 @@ fn m4rm_body<const W: usize, const K: usize>(a: &[u64], aw: usize, m: usize, x: 
     }
 }
 
+/// 64x64 bit-matrix transpose in place (bit c of word r <-> bit r of word c) by masked swaps of off-diagonal blocks,
+/// six rounds (technique: Warren, Hacker's Delight §7-3; own code).
+fn transpose64(a: &mut [u64; 64]) {
+    let (mut j, mut m) = (32usize, 0x0000_0000_ffff_ffffu64);
+    while j != 0 {
+        let mut k = 0;
+        while k < 64 {
+            let t = (a[k] >> j ^ a[k + j]) & m;
+            a[k] ^= t << j;
+            a[k + j] ^= t;
+            k = (k + j + 1) & !j;
+        }
+        j >>= 1;
+        m ^= m << j;
+    }
+}
+
+/// Transpose a row-major bit matrix of `rows` x 64·`rw` bits (rows a multiple of 64) block by block.
+fn transpose_blocks(inp: &[u64], rows: usize, rw: usize, out: &mut [u64]) {
+    let ow = rows / 64;
+    let mut a = [0u64; 64];
+    for bi in 0..ow { for bj in 0..rw {
+        for (t, v) in a.iter_mut().enumerate() { *v = inp[(bi * 64 + t) * rw + bj]; }
+        transpose64(&mut a);
+        for (t, v) in a.iter().enumerate() { out[(bj * 64 + t) * ow + bi] = *v; }
+    } }
+}
+
+/// W4: sequential bandwidth, one load per line vs one per page (sequential order), and fetch_add contention.
+fn stream() -> Vec<(String, f64)> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let words = (256usize << 20) / 8;
+    let buf: Vec<u64> = (0..words as u64).collect();
+    let huge = anon_huge_kib();
+    let seq = median(words as u64, || { black_box(buf.iter().fold(0u64, |a, &v| a.wrapping_add(v))); });
+    let line = median((words / 8) as u64, || { black_box(buf.iter().step_by(8).fold(0u64, |a, &v| a.wrapping_add(v))); });
+    let page = median((words / 512) as u64, || { black_box(buf.iter().step_by(512).fold(0u64, |a, &v| a.wrapping_add(v))); });
+    let gbs = 8.0 / seq;
+    #[repr(align(64))]
+    struct Line(AtomicU64);
+    const OPS: u64 = 1_000_000;
+    let shared = Line(AtomicU64::new(0));
+    let own: Vec<Line> = (0..8).map(|_| Line(AtomicU64::new(0))).collect();
+    let run = |one: bool| {
+        let t = Instant::now();
+        std::thread::scope(|sc| for i in 0..8 { let (sh, ow) = (&shared, &own); sc.spawn(move || {
+            let a = if one { &sh.0 } else { &ow[i].0 };
+            for _ in 0..OPS { a.fetch_add(1, Relaxed); }
+        }); });
+        t.elapsed().as_nanos() as f64 / OPS as f64
+    };
+    let (one, sep) = ((0..3).map(|_| run(true)).fold(f64::INFINITY, f64::min), (0..3).map(|_| run(false)).fold(f64::INFINITY, f64::min));
+    println!("stream: sequential {gbs:.2} GB/s ({seq:.3} ns per 8 B); one load per 64 B line {line:.2} ns; one per 4 KiB page {page:.2} ns (page/line {:.1}x); AnonHugePages {huge} kB", page / line);
+    println!("stream: fetch_add, 8 threads x {OPS}: one shared line {one:.1} ns per op per thread, separate lines {sep:.1} ns ({:.1}x; best of 3, unpinned)", one / sep);
+    vec![("sequential read GB/s".into(), gbs), ("load per line sequential ns".into(), line), ("load per page sequential ns".into(), page),
+         ("fetch_add 8 threads shared ns".into(), one), ("fetch_add 8 threads separate ns".into(), sep)]
+}
+
 fn kernels(dir: Option<String>) {
     use crocmonster::profile::{host_facts, persist, signature, Label, Profile};
     let sig = signature(&host_facts());
@@ -332,8 +390,10 @@ fn kernels(dir: Option<String>) {
     const W: usize = 16;
     for (id, m, n) in [("u", 3584usize, 3584usize), ("x", 4608, 4608), ("y", 2560, 2560), ("p", 4096, 4096)] {
         let key = format!("choice m4rm {m}x{n}x1024 k");
-        if let Some(k) = prof.as_ref().and_then(|p| p.get(&key)) { println!("kernels {id}: stored choice k={k} for this hardware signature"); }
+        // HW_STORED_K overrides the stored choice (positive control of the switch rule).
+        let stored = std::env::var("HW_STORED_K").ok().and_then(|v| v.parse().ok()).or_else(|| prof.as_ref().and_then(|p| p.get(&key)).map(|k| k as usize));
         let mut best = (f64::INFINITY, 0usize);
+        let mut at_stored = f64::INFINITY;
         let aw = n.div_ceil(64);
         let a: Vec<u64> = (0..m * aw).map(|i| if (i % aw + 1) * 64 > n { next(&mut s) & ((1u64 << (n % 64)) - 1).max(u64::MAX * u64::from(n % 64 == 0)) } else { next(&mut s) }).collect();
         let x: Vec<u64> = (0..n * W).map(|_| next(&mut s)).collect();
@@ -354,6 +414,7 @@ fn kernels(dir: Option<String>) {
             let ns = median(steps, || { row(k, &mut y, &mut t); black_box(&y); });
             line += &format!("; contiguous k={k} {ns:.2}");
             if ns < best.0 { best = (ns, k); }
+            if Some(k) == stored { at_stored = ns; }
         }
         m4rm_sse2::<W, 1>(&a, aw, m, &x, n, &mut y, &mut t);
         for i in 0..m { assert_eq!(&y[i * W..(i + 1) * W], want.rows()[i].words(), "{id} sse2 row {i}"); }
@@ -374,7 +435,19 @@ fn kernels(dir: Option<String>) {
         let xt = xm.transposed();
         let tr = median(steps, || { black_box(xt.transposed()); });
         line += &format!("; transposing X {tr:.2}");
+        let xtf: Vec<u64> = xt.rows().iter().flat_map(|r| r.words().iter().copied()).collect();
+        let mut back = vec![0u64; n * W];
+        transpose_blocks(&xtf, W * 64, n / 64, &mut back);
+        assert_eq!(back, x, "{id} block transpose equals the bitwise one");
+        let bt = median(steps, || { transpose_blocks(&xtf, W * 64, n / 64, &mut back); black_box(&back); });
+        line += &format!("; block transposing X {bt:.3}");
         println!("{line}");
+        // Switch only on a gain above the run-to-run spread (Stage 4/6: 10-18 %); otherwise keep the stored choice.
+        const MARGIN: f64 = 0.15;
+        if let Some(k) = stored {
+            if best.0 >= at_stored * (1.0 - MARGIN) { best = (at_stored, k); println!("kernels {id}: kept stored k={k}"); }
+            else { println!("kernels {id}: switched k={k} -> k={} ({:.1} % faster)", best.1, 100.0 * (1.0 - best.0 / at_stored)); }
+        }
         if let Some(p) = prof.as_mut() { p.add(&key, best.1 as f64, "k", Label::Measured); p.add(&format!("m4rm {m}x{n}x1024 best ns"), best.0, "ns", Label::Measured); }
     }
     if let (Some(d), Some(p)) = (dir, prof) { persist::save(std::path::Path::new(&d), &p).unwrap(); println!("saved choices under {}", p.signature); }
@@ -436,8 +509,10 @@ fn reload(path: &str) -> Vec<(String, f64)> {
         let adv = unsafe { sys(28, [addr as usize, len, 1, 0, 0, 0]) }; // MADV_RANDOM
         let f0 = minflt();
         let q = quartiles(pages.min(60_000), 16, |i| unsafe { black_box(std::ptr::read_volatile((addr as usize + order[i] * P) as *const u8)); });
-        unsafe { sys(11, [addr as usize, len, 0, 0, 0, 0]); }
         let faults = minflt() - f0;
+        let rss = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap().lines().filter(|l| l.starts_with("Rss") || l.starts_with("Shared_Clean") || l.starts_with("Private_Clean")).collect::<Vec<_>>().join(" ");
+        println!("mapping {rep}: {} distinct random pages touched, {rss}", pages.min(60_000));
+        unsafe { sys(11, [addr as usize, len, 0, 0, 0, 0]); }
         let touched = pages.min(60_000) as f64;
         show(&mut out, &format!("minor fault touch (mapping {rep}, madvise {adv}, {:.3} faults per touch; per fault p50 {:.0})", faults as f64 / touched, q.1 * touched / faults.max(1) as f64), q);
         if rep == 2 { out.push(("minor fault per fault p50 ns".into(), q.1 * touched / faults.max(1) as f64)); out.push(("fault-around pages".into(), touched / faults.max(1) as f64)); }
@@ -583,6 +658,7 @@ fn main() {
     if mode == "kernels" { return kernels(std::env::args().nth(2)); }
     if mode == "reload" { reload(&std::env::args().nth(2).expect("file")); return; }
     if mode == "sync" { sync(); return; }
+    if mode == "stream" { stream(); return; }
     if mode == "evict" { payload_rank(); return evict(); }
     if mode == "paged" { return paged(&std::env::args().nth(2).expect("store directory")); }
     if mode == "profile" || mode == "check" {
@@ -605,6 +681,7 @@ fn main() {
             }
             // R-i: synchronization and OS overhead; access-pattern costs of a file if one is given (read only).
             for (n, v) in sync() { p.add(&n, v, "ns", Label::Measured); }
+            for (n, v) in stream() { let u = if n.ends_with("GB/s") { "GB/s" } else { "ns" }; p.add(&n, v, u, Label::Measured); }
             if let Some(f) = std::env::args().nth(3) {
                 for (n, v) in reload(&f) { let l = if n.contains("per fault") || n.contains("pages") { Label::Inferred } else { Label::Measured }; p.add(&n, v, if n.contains("pages") { "pages" } else { "ns" }, l); }
             }
