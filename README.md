@@ -59,7 +59,7 @@ Correctness is a hard constraint. Optimisation decisions must account for discov
 
 | Milestone | Objective |
 | --- | --- |
-| M8 | Bounded-memory persistent storage and integration |
+| M8 | Accepted with documented verification and integration limitations |
 | Q1 | Verified algebraic computation avoidance over GF(2), including amortisation and negative controls |
 | Q2 | Adaptive memory and hardware hierarchy optimisation |
 | Q3 | Reuse of established knowledge in place of repeated computation |
@@ -67,15 +67,15 @@ Correctness is a hard constraint. Optimisation decisions must account for discov
 
 ## Development status — 23 December 2026
 
-M8 remains open. Internal development reports record 3,201 passing RustedDuck library tests, 58 passing integration tests, 12 skipped library tests, 24 passing CrocMonster tests and 76 successful targeted process-termination recovery tests. Windows compilation checks passed; native Windows execution and power-loss safety have not been established.
+M8 has been accepted with documented limitations. Earlier internal development reports record 3,201 passing RustedDuck library tests, 58 passing integration tests, 12 skipped library tests, 24 passing CrocMonster tests and 76 successful targeted process-termination recovery tests. Windows compilation checks passed; native Windows execution and power-loss safety have not been established.
 
-Reported storage scaling from 12 to 16,392 versions retained approximately 54 KB of heap after opening, with a peak of 65 MiB and byte-exact verification of the latest state. The storage growth test passed 4 GiB; the 100 GB acceptance run remains incomplete.
+Reported storage scaling from 12 to 16,392 versions retained approximately 54 KB of heap after opening, with a peak of 65 MiB and byte-exact verification of the latest state. The earlier storage growth test passed 4 GiB; the subsequent 100 GB storage acceptance run has now completed.
 
 At 1 GiB, reported benchmarks against RustedDuck commit `8929452d` show 2.4× faster writing, 41% less opening time and 2.34× higher warm point-read latency. The point-read regression remains an open optimisation issue.
 
 An integrated development test with 500,000 segments reported a 77.5 MiB process peak and at most 31 MiB of heap. Performance remains under investigation. A counting workload recorded 1.18 million page accesses across approximately 90,000 distinct pages. Import profiling attributed 52% of measured computation time to kernel page-management work and 20% to SHA-256. These findings identify investigation targets, not proven avoidable costs.
 
-These are reported internal results, not independently reproduced benchmarks. Full integrated memory acceptance, the 100 GB deployment target and end-to-end CPU-only AI performance have not yet been demonstrated. Q1–Q4 must not begin before M8 acceptance and remain subsequent research assignments.
+These are reported internal results, not independently reproduced benchmarks. The 100 GB storage capacity test is complete, but integrated operation at that capacity and end-to-end CPU-only AI performance have not been demonstrated. Q1 is the next authorised research assignment after cleanup.
 
 ## M8 research findings — 23 December 2026, 01:11 CET
 
@@ -96,7 +96,7 @@ The count now uses transactionally maintained directory metadata instead of repe
 
 Search results remained exact. A development-only batching overflow that returned 4,937 instead of 10,000 sources was corrected and covered by a dedicated regression test. All 10,000 sources were subsequently retrieved. The development report records 31 passing tests before the latest import changes; the full post-change suite remains pending.
 
-### Root-cause analysis
+### Access-pattern analysis
 
 The original counting path recorded approximately 1.18 million page accesses across 90,000 distinct pages, or about 13.1 accesses per distinct page. These are reported page accesses, not necessarily distinct physical disk operations or kernel calls.
 
@@ -112,15 +112,45 @@ For a batch of keys with tree paths P₁, …, Pₖ, the repeated path-visit mod
 
 The shared-path expression represents an idealised model for compatible updates on a common tree structure, not a general runtime bound. Actual costs include ordering, conflict detection, node reconstruction, persistence, verification and memory management.
 
-The existing insertion implementation is being adapted to process batches in storage-route order and reconstruct shared parent nodes once per batch, while preserving content ordering and transactional semantics. No new index or storage engine is introduced.
+At the time of this experiment, the existing insertion implementation was being adapted to process batches in storage-route order and reconstruct shared parent nodes once per batch, while preserving content ordering and transactional semantics. No new index or storage engine is introduced.
 
-The preregistered import prediction is below 75 seconds compared with approximately 136 seconds for 500,000 segments; above 100 seconds is the stated falsification threshold. The implementation has passed type checking, but performance and full correctness validation are pending. No new commit containing these latest changes has yet been reported.
+The preregistered import prediction is below 75 seconds compared with approximately 136 seconds for 500,000 segments; above 100 seconds is the stated falsification threshold. At that reporting point, the implementation had passed type checking. The prediction is retained as historical evidence; its final benchmark outcome is not established by the available reports.
 
 ### Relevance to CPU-only AI
 
 These experiments illustrate the project's central strategy: improve effective computational capacity by reducing necessary execution work rather than relying on additional hardware. Their transfer to neural inference and token processing remains a future research objective, not an established AI performance result.
 
-M8 remains open. The 100 GB run is a storage acceptance test, not proof of integrated AI scalability. Q1–Q4 remain unchanged and have not started.
+The 100 GB run is a storage acceptance test, not proof of integrated AI scalability. The subsequent acceptance decision is recorded below.
+
+## M8 final acceptance — 23 December 2026
+
+**Status: accepted with documented limitations.** The project owner authorised closure of M8 and continuation to Q1 after resource cleanup.
+
+| Acceptance item | Reported outcome |
+| --- | --- |
+| RustedDuck storage capacity | 100 GB (approximately 93 GiB) completed |
+| Peak memory during storage filling | 58 MiB |
+| Integrated CrocMonster workload | 5 million segments, 8.3 GB |
+| Latest storage version | Key-by-key checksum-based content verification |
+| Historical storage versions | File-level checksum verification only |
+| Integrated CrocMonster at 100 GB | Not verified |
+| End-to-end CPU-only neural inference | Not yet demonstrated |
+
+The originally planned direct byte comparison of the entire 100 GB dataset was replaced by an authorised checksum-based verification procedure. Matching SHA-256 checksums provide cryptographic integrity evidence, not unconditional mathematical proof of byte equality. Historical versions were not individually verified key by key. Acceptance is a project decision with these explicit limitations, not a claim that every original test was completed unchanged.
+
+For the 500,000-segment store containing 10,000 documents, complete document verification was performed with an earlier intermediate implementation; the final implementation verified 2,000 documents in that store. The final implementation verified all documents in the reported 5,000-, 50,000- and two 250,000-segment tests.
+
+### Scaling and practical performance
+
+Reported import measurements show approximately one read request per new segment at 500,000 segments and eight to nine at five million segments. Under concurrent load the storage device reached approximately 10,000 accesses per second. Randomly distributed tree pages are a plausible explanation, not an established cause. Larger batches and alternative storage layouts remain untested possibilities; neither is an established requirement.
+
+The 80 MiB memory contract is a bounded-memory acceptance condition, not the sole optimisation objective. Practical execution time, total computational work, memory consumption and data movement must be evaluated together. Repeated multi-hour acceptance runs require a specific unresolved technical requirement and explicit approval.
+
+### Cleanup and next milestone
+
+The owner authorised deletion of the experimental dataset at `/root/m8-measure/g` after preservation of measurement records, verification evidence and implementation references. Unnecessary experimental artifacts must be removed and remaining processes released. Unrelated data must not be deleted. Cleanup completion and recovered disk space have not yet been confirmed in the available report.
+
+Q1 — verified algebraic computation avoidance over GF(2) — is the next authorised assignment after cleanup. Q2–Q4 retain their existing scope. No additional M8 experiments are authorised.
 
 ## Documentation
 
