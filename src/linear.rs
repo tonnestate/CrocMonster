@@ -483,6 +483,9 @@ pub struct Costs {
     dense: Grid,
     /// For groups of 4 and of 8 columns; the step through memory differs.
     lookup: [Grid; 2],
+    /// The inner loop of `mul`: a word of a separate row of A picks a table row, added into a different output
+    /// row each step. `lookup` adds into one vector in L1 and predicted all 35 batches of runs 13-19 too fast (H70).
+    update: Grid,
     /// One entry of R.
     rest: f64,
     /// Unpredictable branch after each inner product of the factored form.
@@ -515,6 +518,7 @@ impl Costs {
                 c.dense[b][w] = mid(&|x| x.dense[b][w]);
                 c.lookup[0][b][w] = mid(&|x| x.lookup[0][b][w]);
                 c.lookup[1][b][w] = mid(&|x| x.lookup[1][b][w]);
+                c.update[b][w] = mid(&|x| x.update[b][w]);
             }
         }
         for w in 0..WORDS.len() {
@@ -526,7 +530,7 @@ impl Costs {
     }
 
     fn calibrate_once() -> Self {
-        let mut c = Self { dot: Default::default(), dense: Default::default(), lookup: Default::default(), rest: 0.0, branch: 0.0, get: 0.0, row: [0.0; WORDS.len()], transpose: 0.0, fresh: 0.0 };
+        let mut c = Self { dot: Default::default(), dense: Default::default(), lookup: Default::default(), update: Default::default(), rest: 0.0, branch: 0.0, get: 0.0, row: [0.0; WORDS.len()], transpose: 0.0, fresh: 0.0 };
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         // The first row twice: the first pass only warms up. Two runs differed by up to 45 % in exactly
         // the row measured first, and by under 10 % elsewhere (ledger/q1_prediction.md, round 3).
@@ -556,6 +560,17 @@ impl Costs {
                         y
                     });
                 }
+                let table: Vec<_> = (0..256).map(|_| random(words * 64, &mut seed)).collect();
+                let picks: Vec<_> = (0..count).map(|_| random(64, &mut seed)).collect();
+                let mut ys = pool.clone();
+                c.update[b][w] = best(count, || {
+                    for (y, p) in ys.iter_mut().zip(&picks) {
+                        let part = p.words()[0] & 255;
+                        if part != 0 {
+                            y.xor_assign(&table[part as usize]).expect("equal widths");
+                        }
+                    }
+                });
             }
         }
         for (w, &words) in WORDS.iter().enumerate() {
@@ -617,7 +632,7 @@ impl Costs {
         let (entries, b) = ((1usize << group) - 1, bytes(width));
         let table = (entries + 1) * b;
         q.div_ceil(group) as f64 * (3.0 * entries as f64 * at(&self.lookup[1], width, table)
-            + p as f64 * at(&self.lookup[1], width, table + p * b))
+            + p as f64 * at(&self.update, width, table + p * b))
     }
 
     /// The better group for `mul`.
