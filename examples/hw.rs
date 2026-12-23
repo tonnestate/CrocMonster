@@ -367,9 +367,188 @@ fn kernels() {
     }
 }
 
+/// Raw Linux system call with up to six arguments (no libc dependency in this crate).
+unsafe fn sys(nr: usize, a: [usize; 6]) -> isize {
+    let ret: isize;
+    asm!("syscall", inlateout("rax") nr as isize => ret, in("rdi") a[0], in("rsi") a[1], in("rdx") a[2],
+         in("r10") a[3], in("r8") a[4], in("r9") a[5], lateout("rcx") _, lateout("r11") _, options(nostack));
+    ret
+}
+
+/// Minor faults of this process so far (/proc/self/stat field 10).
+fn minflt() -> u64 {
+    let st = std::fs::read_to_string("/proc/self/stat").unwrap();
+    st[st.rfind(')').unwrap() + 2..].split(' ').nth(7).unwrap().parse().unwrap()
+}
+
+/// Quartiles (p25, p50, p75) of nanoseconds per operation, timed in batches of `batch` operations.
+fn quartiles(ops: usize, batch: usize, mut f: impl FnMut(usize)) -> (f64, f64, f64) {
+    let mut v: Vec<f64> = (0..ops / batch).map(|b| {
+        let t = Instant::now();
+        for i in 0..batch { f(b * batch + i); }
+        t.elapsed().as_nanos() as f64 / batch as f64
+    }).collect();
+    v.sort_by(f64::total_cmp);
+    let q = |p: usize| v[(v.len() - 1) * p / 4];
+    (q(1), q(2), q(3))
+}
+
+/// T_reload per 4 KiB at random page offsets, the three cases of H20 kept apart: RAM copy, page cache (pread; and a minor
+/// fault on a fresh shared mapping, MADV_RANDOM), device (O_DIRECT). The file is only read.
+fn reload(path: &str) {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    use std::os::fd::AsRawFd;
+    const P: usize = 4096;
+    let file = std::fs::File::open(path).expect("file");
+    let len = file.metadata().unwrap().len() as usize;
+    let pages = len / P;
+    let mut s = 0x5132_0005u64;
+    let mut order: Vec<usize> = (0..pages).collect();
+    for i in (1..pages).rev() { order.swap(i, (next(&mut s) % (i as u64 + 1)) as usize); }
+    let show = |name: &str, (a, b, c): (f64, f64, f64)| println!("reload {name}: p25 {a:.0} p50 {b:.0} p75 {c:.0} ns per 4 KiB");
+    // RAM: a buffer of the file's size, copied page by page in random order (working set far above L3).
+    let ram: Vec<u8> = (0..len).map(|i| i as u8).collect();
+    let mut buf = vec![0u8; P];
+    show("RAM copy", quartiles(pages.min(60_000), 16, |i| { let o = order[i] * P; buf.copy_from_slice(&ram[o..o + P]); black_box(&buf); }));
+    drop(ram);
+    // Page cache: warm the file, then pread.
+    let mut all = vec![0u8; 1 << 20];
+    for o in (0..len).step_by(1 << 20) { file.read_at(&mut all, o as u64).unwrap(); }
+    show("page cache pread", quartiles(pages.min(60_000), 16, |i| { file.read_at(&mut buf, (order[i] * P) as u64).unwrap(); black_box(&buf); }));
+    // Minor fault: fresh mapping per sample, every page touched once (cached file, so no device read).
+    for rep in 0..3 {
+        let addr = unsafe { sys(9, [0, len, 1, 1, file.as_raw_fd() as usize, 0]) }; // PROT_READ, MAP_SHARED
+        assert!(addr > 0, "mmap");
+        let adv = unsafe { sys(28, [addr as usize, len, 1, 0, 0, 0]) }; // MADV_RANDOM
+        let f0 = minflt();
+        let q = quartiles(pages.min(60_000), 16, |i| unsafe { black_box(std::ptr::read_volatile((addr as usize + order[i] * P) as *const u8)); });
+        unsafe { sys(11, [addr as usize, len, 0, 0, 0, 0]); }
+        let faults = minflt() - f0;
+        let touched = pages.min(60_000) as f64;
+        show(&format!("minor fault (mapping {rep}, madvise {adv}, {:.3} faults per touch; per fault p50 {:.0})", faults as f64 / touched, q.1 * touched / faults.max(1) as f64), q);
+    }
+    // Device: O_DIRECT reads into an aligned buffer; offsets not read in this run before.
+    let direct = std::fs::OpenOptions::new().read(true).custom_flags(0o40000).open(path).expect("O_DIRECT");
+    let layout = std::alloc::Layout::from_size_align(P, P).unwrap();
+    let ptr = unsafe { std::alloc::alloc(layout) };
+    let dbuf = unsafe { std::slice::from_raw_parts_mut(ptr, P) };
+    show("device O_DIRECT", quartiles(4000.min(pages), 4, |i| { direct.read_at(dbuf, (order[pages - 1 - i] * P) as u64).unwrap(); black_box(&dbuf); }));
+    unsafe { std::alloc::dealloc(ptr, layout); }
+}
+
+/// The M8 read trace (tests/paged_contents.rs: 5 rounds of 50000 xorshift64 keys) as page numbers of 4 KiB payloads stored
+/// back to back from byte `shift`; replayed against LRU, Clock, TinyLFU, Belady OPT and a model of the M8 release-all
+/// account (64 KiB windows; all mappings dropped when the account is full). Simulation, not a measurement.
+fn evict() {
+    use std::collections::{BTreeSet, HashMap};
+    const KEYS: u64 = 65536;
+    const LEN: u64 = 4096;
+    let cap = 64usize << 20 >> 12; // pages in a 64 MiB account
+    for shift in [0u64, 2048] {
+        let mut trace: Vec<Vec<u64>> = Vec::new();
+        for round in 0..5u64 {
+            let mut x = round + 99;
+            for _ in 0..50_000 {
+                x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                let i = x % KEYS;
+                let (a, b) = (shift + i * LEN, shift + i * LEN + LEN - 1);
+                trace.push((a / 4096..=b / 4096).collect());
+            }
+        }
+        let flat: Vec<u64> = trace.iter().flatten().copied().collect();
+        let n = flat.len();
+        // LRU
+        let (mut last, mut by_time, mut miss) = (HashMap::<u64, usize>::new(), BTreeSet::<(usize, u64)>::new(), 0usize);
+        for (t, &p) in flat.iter().enumerate() {
+            match last.insert(p, t) { Some(old) => { by_time.remove(&(old, p)); } None => {
+                miss += 1;
+                if by_time.len() == cap { let v = *by_time.iter().next().unwrap(); by_time.remove(&v); last.remove(&v.1); }
+            } }
+            by_time.insert((t, p));
+        }
+        let lru = miss;
+        // Clock
+        let (mut frame_of, mut frames, mut refb, mut hand, mut miss) = (HashMap::new(), Vec::<u64>::new(), Vec::<bool>::new(), 0usize, 0usize);
+        for &p in &flat {
+            if let Some(&f) = frame_of.get(&p) { refb[f] = true; continue; }
+            miss += 1;
+            if frames.len() < cap { frame_of.insert(p, frames.len()); frames.push(p); refb.push(true); continue; }
+            while refb[hand] { refb[hand] = false; hand = (hand + 1) % cap; }
+            frame_of.remove(&frames[hand]); frames[hand] = p; frame_of.insert(p, hand); refb[hand] = true; hand = (hand + 1) % cap;
+        }
+        let clock = miss;
+        // TinyLFU: count-min sketch (4 rows, 4-bit counters, halved every 10 x cap samples) admits a missed page only if it
+        // is estimated more frequent than the LRU victim (Einziger et al.; no window cache, no doorkeeper).
+        let width = (4 * cap).next_power_of_two();
+        let mut cm = vec![0u8; 4 * width];
+        let h = |p: u64, r: usize| ((p.wrapping_add(r as u64 * 0x9e37_79b9_7f4a_7c15)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 20) as usize & (width - 1);
+        let (mut last, mut by_time, mut miss, mut samples) = (HashMap::<u64, usize>::new(), BTreeSet::<(usize, u64)>::new(), 0usize, 0usize);
+        for (t, &p) in flat.iter().enumerate() {
+            for r in 0..4 { let c = &mut cm[r * width + h(p, r)]; if *c < 15 { *c += 1; } }
+            samples += 1;
+            if samples == 10 * cap { for c in cm.iter_mut() { *c >>= 1; } samples = 0; }
+            let est = |q: u64, cm: &[u8]| (0..4).map(|r| cm[r * width + h(q, r)]).min().unwrap();
+            if let Some(old) = last.get(&p).copied() { by_time.remove(&(old, p)); by_time.insert((t, p)); last.insert(p, t); continue; }
+            miss += 1;
+            if by_time.len() == cap {
+                let v = *by_time.iter().next().unwrap();
+                if est(p, &cm) <= est(v.1, &cm) { continue; }
+                by_time.remove(&v); last.remove(&v.1);
+            }
+            by_time.insert((t, p)); last.insert(p, t);
+        }
+        let tiny = miss;
+        // Belady OPT
+        let mut next_use = vec![usize::MAX; n];
+        let mut seen: HashMap<u64, usize> = HashMap::new();
+        for t in (0..n).rev() { if let Some(&u) = seen.get(&flat[t]) { next_use[t] = u; } seen.insert(flat[t], t); }
+        let (mut res, mut by_next, mut miss) = (HashMap::<u64, usize>::new(), BTreeSet::<(usize, u64)>::new(), 0usize);
+        for (t, &p) in flat.iter().enumerate() {
+            match res.insert(p, next_use[t]) { Some(old) => { by_next.remove(&(old, p)); } None => {
+                miss += 1;
+                if by_next.len() == cap { let v = *by_next.iter().next_back().unwrap(); by_next.remove(&v); res.remove(&v.1); }
+            } }
+            by_next.insert((next_use[t], p));
+        }
+        let opt = miss;
+        // M8 release-all model: charge 64 KiB windows per access; over the account, drop every mapped page, then touch.
+        let (mut recent, mut charged, mut mapped, mut miss) = (vec![u64::MAX; 4096], 0usize, std::collections::HashSet::new(), 0usize);
+        let (mut blocks, mut faults) = (std::collections::HashSet::new(), 0usize); // kernel fault-around: 16 pages per fault
+        for acc in &trace {
+            let (first, last) = (acc[0] * 4096 / 65536, (acc[acc.len() - 1] * 4096 + 4095) / 65536);
+            let mut bytes = 0;
+            for w in first..=last { if recent[w as usize % 4096] != w { recent[w as usize % 4096] = w; bytes += 65536; } }
+            if bytes != 0 { charged += bytes; if charged > 64 << 20 {
+                mapped.clear(); blocks.clear(); for r in recent.iter_mut() { *r = u64::MAX; }
+                for w in first..=last { recent[w as usize % 4096] = w; }
+                charged = (last - first + 1) as usize * 65536;
+            } }
+            for &p in acc { if mapped.insert(p) { miss += 1; } if blocks.insert(p / 16) { faults += 1; } }
+        }
+        let rel = miss;
+        let r = |m: usize| m as f64 / n as f64;
+        println!("evict shift {shift}: {n} page accesses, capacity {cap} pages; miss ratio LRU {:.4} Clock {:.4} TinyLFU {:.4} OPT {:.4} release-all {:.4}; misses per read LRU {:.3} release-all {:.3}, release-all faults per read with 16-page fault-around {:.3}",
+            r(lru), r(clock), r(tiny), r(opt), r(rel), lru as f64 / trace.len() as f64, rel as f64 / trace.len() as f64, faults as f64 / trace.len() as f64);
+    }
+}
+
+/// GF(2) rank of the M8 test payloads (tests/paged_contents.rs `payload`, seeds i+1, 4096 bytes) by incremental elimination.
+fn payload_rank() {
+    let mut basis: Vec<(usize, Vec<u64>)> = Vec::new();
+    for i in 0..65536u64 {
+        let mut x = i + 1;
+        let mut row: Vec<u64> = (0..512).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x }).collect();
+        for (piv, b) in &basis { if row[piv / 64] >> (piv % 64) & 1 == 1 { for (r, v) in row.iter_mut().zip(b) { *r ^= v; } } }
+        if let Some(w) = row.iter().position(|&v| v != 0) { basis.push((w * 64 + row[w].trailing_zeros() as usize, row)); }
+    }
+    println!("payload rank over GF(2): {} (65536 rows x 32768 bits)", basis.len());
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
     if mode == "kernels" { return kernels(); }
+    if mode == "reload" { return reload(&std::env::args().nth(2).expect("file")); }
+    if mode == "evict" { payload_rank(); return evict(); }
     if mode == "paged" { return paged(&std::env::args().nth(2).expect("store directory")); }
     if mode == "profile" || mode == "check" {
         use crocmonster::profile::{host_facts, persist, signature, Label, Profile};
