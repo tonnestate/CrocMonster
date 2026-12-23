@@ -169,10 +169,20 @@ CPU first, x86-64 with SSE2 as the baseline, optional newer instructions, Linux 
 - **Rejected:** tables for U and V on top of the factors. They were 1.3 to 22 times slower than the factors alone in all six cases, so the form was removed.
 - **Not reached:** the cost model had to be within 20 % for 80 % of the predictions. It reached 64 %, and 67 % on new matrices after one correction. Dense and factored forms were mostly within the limit; the tables were not. The choice was still the fastest form in 13 of 14 cases, and 5 % off in the other.
 
-**Status:** four of the five conditions set for Q1 hold (proposed automatically, quantified in advance per product, checked independently, total cost beats the reference). One-time costs were measured, not predicted. The fifth, prediction within the limit, does not. Q1 is therefore not complete.
+**Second round: many vectors at once** (2026-12-23, two runs with different matrices, code `ffc6a9c`; a batch of B vectors is an n x B bit matrix):
+
+- **Strongest batched reference:** the method of M4RI (lookup tables per group of rows, kept in cache) on RustedDuck's AVX2 XOR, without Strassen. It beats the best single-vector form only at B = 4096, by 1.8 to 3.7 times; at B up to 1024 it is slower, because narrow rows cost a whole call each.
+- **Batching does not remove the gain:** factors beat that reference at every batch size from 64 to 4096, by 3.6 to 58 times at B = 4096 (predicted from call counts: 3.0 to 40 times).
+- **Few changed bits become cheap:** the noisy matrix that gained only 9 % one vector at a time gains 20 to 28 times in batches, since each entry of R costs one XOR for all B vectors.
+- **Factors themselves** gain from batching only from about B = 1024; below that, one vector at a time is faster. The choice of form therefore depends on B.
+- **Layout:** converting separate vectors into the batch layout (bit by bit, not optimised) cost more per vector than a batched product with factors. The batched gains hold for data already in that layout.
+- **Predicted in advance, on new matrices:** the model now also predicts search, verification, storing and loading, and the break-even. Of all predictions, 64 % and 79 % were within 20 % (required: 80 %). Causes: the calibration varies by up to 40 % between runs on this shared machine; the search is underestimated by 22 to 50 % because allocations per row are not modelled; loading varies with the file system; tables remain hard to predict.
+- **Decisions were right:** in all 12 new cases the decision taken from the predictions alone was correct. In the 10 cases with factors, the whole path was slower at a quarter of the predicted break-even and faster at four times it; both random matrices were rejected.
+
+**Status:** of the five conditions set for Q1, three hold: the transformation is proposed automatically, it is now quantified in advance including one-time costs, and the total cost beats the reference. Accuracy within the limit was missed twice. Correctness was checked against an independent way of computing, but only by the author; no third party has reproduced the results. Q1 is therefore not complete.
 
 **Limits**
 
 - The matrices were made to have low rank. Whether matrices of real workloads do is not shown.
-- The reference is the best of three own forms. M4RI and products with many vectors at once were not measured; blocking many vectors could favour the reference.
+- The reference is the best of three own forms. M4RI itself and Strassen multiplication were not measured; with them the batched reference could be up to about 1.3 to 2 times faster.
 - **Energy:** not measurable on this machine. In every form, processor time equals execution time within about 1 %, so per product the estimated energy ratio equals the speedup if both forms draw equal average power. This is a conditional estimate for the processor, not a statement about the whole system.

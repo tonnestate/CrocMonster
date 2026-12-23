@@ -894,7 +894,7 @@ repository = "CrocMonster"
 revision = "commit that contains this entry"
 license = "none detected"
 paths = ["src/linear.rs"]
-interface = "linear::{Matrix, Factors, Operator, Costs, Form, Shape}"
+interface = "linear::{Matrix, Factors, Operator, Costs, Form, Shape, mul}"
 domain = "y = A x over GF(2) for a fixed matrix"
 input = "Matrix, BitVector"
 output = "BitVector; predicted cost per form; chosen form"
@@ -905,6 +905,6 @@ bounds = "caller gives the memory limit; rank at most 1/8 of the smaller side"
 depends_on = ["algebra.gf2.bitvector", "algebra.gf2.and-popcount"]
 integration = ["CrocBounds", "CrocSelect"]
 status = "experimentally-validated"
-evidence = "cargo test --release: 35 passed, 0 failed, 2026-12-23; IMPLEMENTATION_PLAN.md, section 8"
+evidence = "cargo test --release: 36 passed, 0 failed, 2026-12-23; IMPLEMENTATION_PLAN.md, section 8"
 benchmark = "examples/avoid.rs"
-note = "Cost predictions miss their limit of 20 % for tables. Factors pay only for matrices of low rank and many products."
+note = "Batched products (mul, Factors::product) follow the M4RI table method without Strassen. Cost predictions, including one-time costs, missed the 20 % limit in 2 of 2 runs (64 % and 79 % within it); decisions taken from them were right in 12 of 12 new cases."
