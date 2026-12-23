@@ -1,5 +1,5 @@
 //! Q1: exact computation avoidance for `y = A x` over GF(2), with all costs.
-//! Usage: cargo run --release --example avoid -- <new directory> [batch [salt]]
+//! Usage: cargo run --release --example avoid -- <new directory> [batch|validate [salt]]
 //! Times are medians [lower, upper quartile]; every output is compared with the dense form.
 
 fn main() {
@@ -320,12 +320,187 @@ mod unix {
         println!("within 20 %, all: {good} of {all} = {:.0} %; {}", 100.0 * good as f64 / all as f64, peak_kib());
     }
 
+    /// Rows, columns, then the words of every row, little-endian; read by the M4RI harness.
+    fn dump(path: &Path, a: &Matrix) {
+        let mut out: Vec<u8> = [a.rows().len(), a.cols()].iter().flat_map(|n| (*n as u64).to_le_bytes()).collect();
+        a.rows().iter().for_each(|r| out.extend(r.words().iter().flat_map(|w| w.to_le_bytes())));
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// Fitted to runs 3-5 only (ledger/q1_fit_2026-12-23.txt): ms = a X w + b X + c m.
+    fn prepare(s: Shape, (a, b, c): (f64, f64, f64)) -> f64 {
+        let x = Costs::steps(s);
+        1e6 * (a * x * s.cols.div_ceil(64) as f64 + b * x + c * s.rows as f64)
+    }
+    const SEARCH: (f64, f64, f64) = (4.044828e-07, 3.260587e-05, 2.606417e-04);
+    const VERIFY: (f64, f64, f64) = (2.607339e-07, 1.751535e-05, 1.250763e-04);
+    fn store_ns(bytes: usize) -> f64 { 1e6 * (1.228229 + 1.679652e-05 * bytes as f64) }
+    fn load_ns(bytes: usize) -> f64 { 1e6 * (0.2299383 + 1.478865e-05 * bytes as f64) }
+
+    /// Q1, third round: matrices for the M4RI harness, then predictions on new matrices, then measurement.
+    fn validate(dir: &Path, salt: u64) {
+        let files = dir.join("m4ri");
+        std::fs::create_dir(&files).unwrap();
+        let (t, costs) = ms(Costs::calibrate);
+        println!("calibration {t:.0} ms (first row warmed up)\n{costs:?}");
+        let save = |name: &str, a: &Matrix, f: Option<&Factors>, x: Option<&Matrix>| {
+            dump(&files.join(format!("{name}.A")), a);
+            if let (Some(f), Some(x)) = (f, x) {
+                dump(&files.join(format!("{name}.X")), x);
+                dump(&files.join(format!("{name}.Y")), &mul(a, x, 8));
+                dump(&files.join(format!("{name}.U")), &f.rows_of_u());
+                dump(&files.join(format!("{name}.V")), f.rows_of_v());
+            }
+        };
+        // Part A: the matrices of runs 3-5 again (same seeds), search and check timed in the same session as M4RI.
+        let seen = [("h", 2048, 2048, 24, 0xc0c0_0000u64, 0), ("i", 3072, 6144, 48, 0xc0c0_0000, 0), ("j", 6144, 3072, 150, 0xc0c0_0000, 0),
+            ("k", 8192, 4096, 32, 0xc0c0_0000, 0), ("n", 4096, 4096, 480, 0xc0c0_0000, 0),
+            ("o", 2560, 2560, 40, 0xd0d0_0000, 0), ("p", 4096, 2048, 64, 0xd0d0_0000, 0), ("q", 1536, 6144, 96, 0xd0d0_0000, 0), ("r", 5120, 5120, 200, 0xd0d0_0000, 0),
+            ("o", 2560, 2560, 40, 0xd0d0_0000, 1), ("p", 4096, 2048, 64, 0xd0d0_0000, 1), ("q", 1536, 6144, 96, 0xd0d0_0000, 1), ("r", 5120, 5120, 200, 0xd0d0_0000, 1)];
+        for (id, m, n, rank, base, s) in seen {
+            let mut seed = (base + u64::from(id.as_bytes()[0]) * 104_729) ^ s;
+            let a = matrix(m, n, rank, 0.0, &mut seed);
+            let (find, f) = ms(|| Factors::find(&a, costs.max_rank(m, n, MAX_BYTES), costs.tolerance(m, n)).unwrap());
+            let (check, ok) = ms(|| f.equals(&a));
+            assert!(ok && f.rank() == rank);
+            let x = (base == 0xc0c0_0000).then(|| Matrix::new(4096, (0..n).map(|_| random(4096, &mut seed)).collect()).unwrap());
+            save(&format!("{id}{s}"), &a, Some(&f), x.as_ref());
+            println!("ours {id}{s}: {m}x{n} rank {} search {find:.2} ms verify {check:.2} ms", f.rank());
+        }
+
+        // Part B: new matrices. All predictions are printed and hashed before the first measurement.
+        let unseen = [("u", 3584, 3584, 56, 0.0), ("v", 6144, 2048, 100, 0.0), ("w", 2048, 5120, 32, 0.0), ("x", 4608, 4608, 320, 0.0),
+            ("y", 2560, 2560, 24, 1e-5), ("z", 3072, 3072, 0, 0.0)];
+        let mut plan = vec![];
+        let mut text = String::new();
+        for (id, m, n, rank, noise) in unseen {
+            let shape = Shape { rows: m, cols: n, rank, rest: (noise * (m * n) as f64) as usize };
+            let max_rank = costs.max_rank(m, n, MAX_BYTES);
+            let forms = [Form::Dense, Form::Table4, Form::Table8, Form::Factors];
+            let single: Vec<f64> = forms.iter().map(|f| costs.apply(*f, shape)).collect();
+            let build = [0.0, costs.table(shape, 4), costs.table(shape, 8)];
+            let p = if rank == 0 {
+                (single, vec![prepare(Shape { rows: max_rank + 1, cols: n, rank: max_rank, rest: 0 }, SEARCH)], vec![])
+            } else {
+                let bytes = 32 + rank * (m.div_ceil(64) + n.div_ceil(64)) * 8 + shape.rest * 8;
+                let once = vec![prepare(shape, SEARCH), prepare(shape, VERIFY), store_ns(bytes), load_ns(bytes)];
+                let total: f64 = once.iter().sum();
+                let one = (0..3).map(|i| ((total - build[i]) / (single[i] - single[3])).floor().max(0.0) + 1.0).fold(1.0, f64::max);
+                let (rb, fb) = (costs.batch(Form::Dense, shape, 1024) / 1024.0, costs.batch(Form::Factors, shape, 1024) / 1024.0);
+                let many = ((total + costs.rows_of_u(shape)) / (rb - fb)).floor().max(0.0) + 1.0;
+                (single, once, vec![one, many, rb, fb])
+            };
+            text += &format!("{id}: single ns {:?}; one-time ns [search, verify, store, load] {:?}; [break-even B=1, B=1024, batch ns/vector dense, factors] {:?}\n", p.0, p.1, p.2);
+            plan.push(p);
+        }
+        print!("PREDICTIONS (before any measurement of u-z)\n{text}");
+        println!("blake3 of the predictions: {}", blake3::hash(text.as_bytes()));
+
+        let mut score = Score::default();
+        let mut decisions = (0, 0);
+        for ((id, m, n, rank, noise), (single, once, even)) in unseen.into_iter().zip(plan) {
+            let mut seed = (0xe0e0_0000 + u64::from(id.as_bytes()[0]) * 104_729) ^ salt;
+            let a = matrix(m, n, rank, noise, &mut seed);
+            let xs: Vec<_> = (0..64).map(|_| random(n, &mut seed)).collect();
+            let x = Matrix::new(1024, (0..n).map(|_| random(1024, &mut seed)).collect()).unwrap();
+            let (max_rank, tolerance) = (costs.max_rank(m, n, MAX_BYTES), costs.tolerance(m, n));
+            let (find, f) = ms(|| Factors::find(&a, max_rank, tolerance));
+            println!("== {id}: {m}x{n} rank {rank} noise {noise}; found {:?}; search {find:.2} ms", f.as_ref().map(|f| (f.rank(), f.rest())));
+            let dense = Operator::Dense(a.clone());
+            let want: Vec<_> = xs.iter().map(|v| dense.apply(v)).collect();
+            let ops = [Operator::Dense(a.clone()), Operator::table(&a, 4), Operator::table(&a, 8)];
+            let build = [0.0, ms(|| Operator::table(&a, 4)).0, ms(|| Operator::table(&a, 8)).0];
+            let mut time1 = vec![];
+            for (k, op) in ops.iter().enumerate() {
+                assert!(xs.iter().zip(&want).all(|(x, y)| op.apply(x) == *y));
+                let (ns, lo, hi, share) = time(64, || xs.iter().for_each(|x| { black_box(op.apply(x)); }));
+                println!("single {:?} {ns:.0} ns [{lo:.0}, {hi:.0}] {} build {:.2} ms cpu/wall {share:.2}", FORMS[k], score.add(1, single[k], ns), build[k]);
+                time1.push(ns);
+            }
+            let Some(f) = f else {
+                println!("no factors (decision: reject) search {}", score.add(2, once[0], find * 1e6));
+                decisions.0 += usize::from(rank == 0);
+                decisions.1 += 1;
+                save(id, &a, None, None);
+                continue;
+            };
+            let op = Operator::Factors(f.clone());
+            assert!(xs.iter().zip(&want).all(|(x, y)| op.apply(x) == *y));
+            let (fac, lo, hi, share) = time(64, || xs.iter().for_each(|x| { black_box(op.apply(x)); }));
+            println!("single Factors {fac:.0} ns [{lo:.0}, {hi:.0}] {} cpu/wall {share:.2}", score.add(1, single[3], fac));
+            let (check, ok) = ms(|| f.equals(&a));
+            assert!(ok);
+            let bytes = f.encode();
+            let (store, load, back) = keep(dir, &format!("{id}-{salt}"), &bytes);
+            let (decode, again) = ms(|| Factors::decode(&back).unwrap());
+            assert_eq!(again, f);
+            let measured = [find, check, store, load + decode];
+            for (k, name) in ["search", "verify", "store", "load+decode"].iter().enumerate() {
+                println!("{name:<12} {}", score.add(2, once[k], measured[k] * 1e6));
+            }
+            println!("secondary (primitive model, not counted): search {:.2} ms, verify {:.2} ms; {} bytes",
+                costs.search(Shape { rows: m, cols: n, rank: f.rank(), rest: f.rest() }) / 1e6, costs.verify(Shape { rows: m, cols: n, rank: f.rank(), rest: f.rest() }) / 1e6, bytes.len());
+            let total: f64 = measured.iter().sum();
+            let one = (0..3).map(|i| ((total - build[i]) * 1e6 / (time1[i] - fac)).floor().max(0.0) + 1.0).fold(1.0, f64::max);
+            println!("break-even B=1   {}", score.add(3, even[0], one));
+            let vectors = x.transposed();
+            let wanted: Vec<_> = vectors.rows().iter().map(|v| dense.apply(v)).collect();
+            let g = costs.group(m, n, 1024);
+            assert!(mul(&a, &x, g).transposed().rows().iter().zip(&wanted).all(|(y, w)| y == w));
+            let rb = time(1024, || { black_box(mul(&a, &x, g)); }).0;
+            let (tu, u) = ms(|| f.rows_of_u());
+            let groups = (costs.group(f.rank(), n, 1024), costs.group(m, f.rank(), 1024));
+            assert!(f.product(&u, &x, groups).transposed().rows().iter().zip(&wanted).all(|(y, w)| y == w));
+            let fb = time(1024, || { black_box(f.product(&u, &x, groups)); }).0;
+            println!("batch 1024: M4RM{g} {}; factors {}; gain {:.2}x", score.add(0, even[2], rb), score.add(0, even[3], fb), rb / fb);
+            let many = ((total + tu) * 1e6 / (rb - fb)).floor().max(0.0) + 1.0;
+            println!("break-even B=1024 {}", score.add(3, even[1], many));
+            save(id, &a, Some(&f), Some(&x));
+            // Whole path, single vectors, at fixed fractions of the PREDICTED break-even.
+            for share in [0.25, 0.8, 1.25, 4.0] {
+                let count = (share * even[0]).round() as usize;
+                let i = (0..3).min_by(|i, j| (build[*i] * 1e6 + count as f64 * time1[*i]).total_cmp(&(build[*j] * 1e6 + count as f64 * time1[*j]))).unwrap();
+                let (mut plain, mut ours) = (vec![], vec![]);
+                for round in 0..5 {
+                    plain.push(ms(|| {
+                        let table = match i { 0 => None, 1 => Some(Operator::table(&a, 4)), _ => Some(Operator::table(&a, 8)) };
+                        let op = table.as_ref().unwrap_or(&dense);
+                        (0..count).for_each(|i| { black_box(op.apply(&xs[i % 64])); });
+                    }).0);
+                    ours.push(ms(|| {
+                        let f = Factors::find(&a, max_rank, tolerance).unwrap();
+                        assert!(f.equals(&a));
+                        let (_, _, back) = keep(dir, &format!("{id}-{salt}-{share}-{round}"), &f.encode());
+                        let op = Operator::Factors(Factors::decode(&back).unwrap());
+                        (0..count).for_each(|i| { black_box(op.apply(&xs[i % 64])); });
+                    }).0);
+                }
+                plain.sort_by(f64::total_cmp);
+                ours.sort_by(f64::total_cmp);
+                let ratio = plain[2] / ours[2];
+                let right = (share < 1.0) == (ratio < 1.0);
+                decisions.0 += usize::from(right);
+                decisions.1 += 1;
+                println!("whole path at {share} x predicted break-even = {count}: {:?} {:.2} ms [{:.2}, {:.2}], transformed {:.2} ms [{:.2}, {:.2}], ratio {ratio:.2}, decision {}",
+                    FORMS[i], plain[2], plain[0], plain[4], ours[2], ours[0], ours[4], if right { "right" } else { "WRONG" });
+            }
+        }
+        let names = ["batch", "single", "one-time", "break-even"];
+        let (good, all) = score.0.iter().fold((0, 0), |s, c| (s.0 + c.0, s.1 + c.1));
+        for (n, c) in names.iter().zip(score.0) { println!("within 20 %, {n}: {} of {}", c.0, c.1); }
+        println!("within 20 %, all: {good} of {all} = {:.0} %; decisions right {} of {}; {}", 100.0 * good as f64 / all as f64, decisions.0, decisions.1, peak_kib());
+    }
+
     pub fn main() {
         let dir = std::path::PathBuf::from(std::env::args_os().nth(1).expect("usage: avoid <new directory>"));
         std::fs::create_dir(&dir).expect("new directory");
         if std::env::args().nth(2).as_deref() == Some("batch") {
             let salt = std::env::args().nth(3).map_or(0, |s| s.parse().expect("number"));
             return batch(&dir, salt);
+        }
+        if std::env::args().nth(2).as_deref() == Some("validate") {
+            let salt = std::env::args().nth(3).map_or(0, |s| s.parse().expect("number"));
+            return validate(&dir, salt);
         }
         let (t, costs) = ms(Costs::calibrate);
         println!("calibration (once per machine): {t:.0} ms\n{costs:?}\n");

@@ -208,6 +208,11 @@ impl Factors {
         same && rest.next().is_none()
     }
 
+    /// Rows of V.
+    pub fn rows_of_v(&self) -> &Matrix {
+        &self.right
+    }
+
     /// Rows of U, needed once before batched products.
     pub fn rows_of_u(&self) -> Matrix {
         self.left.transposed()
@@ -348,7 +353,10 @@ impl Costs {
     pub fn calibrate() -> Self {
         let mut c = Self { dot: Default::default(), lookup: Default::default(), rest: 0.0, branch: 0.0, get: 0.0, row: [0.0; WORDS.len()] };
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        for (b, &bytes) in BYTES.iter().enumerate() {
+        // The first row twice: the first pass only warms up. Two runs differed by up to 45 % in exactly
+        // the row measured first, and by under 10 % elsewhere (ledger/q1_prediction.md, round 3).
+        for b in std::iter::once(0).chain(0..BYTES.len()) {
+            let bytes = BYTES[b];
             for (w, &words) in WORDS.iter().enumerate() {
                 // Vectors carry a header and an allocation of their own.
                 let count = (bytes / (words * 8 + 32)).max(256);
@@ -439,7 +447,7 @@ impl Costs {
     }
 
     /// Basis vectors added to the rows of A during elimination, summed over the rows.
-    fn steps(s: Shape) -> f64 {
+    pub fn steps(s: Shape) -> f64 {
         let (m, r) = (s.rows as f64, s.rank.min(s.rows) as f64);
         (m * r - r * r / 2.0) / 2.0
     }
