@@ -60,8 +60,8 @@ Correctness is a hard constraint. Optimisation decisions must account for discov
 | Milestone | Objective |
 | --- | --- |
 | M8 | Closed; accepted with documented limitations (`EVIDENZ`) |
-| Q1 | In progress: verified algebraic computation avoidance over GF(2), including amortisation and negative controls. First results: [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md), section 8 |
-| Q2 | Adaptive memory and hardware hierarchy optimisation |
+| Q1 | Provisionally frozen; independent acceptance outstanding. First results: [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md), section 8 |
+| Q2 | Active: adaptive memory and hardware hierarchy optimisation; D4 validation in progress |
 | Q3 | Reuse of established knowledge in place of repeated computation |
 | Q4 | Validation on a real neural inference workload |
 
@@ -75,7 +75,7 @@ At 1 GiB, reported benchmarks against RustedDuck commit `8929452d` show 2.4× fa
 
 An integrated development test with 500,000 segments reported a 77.5 MiB process peak and at most 31 MiB of heap. Performance remains under investigation. A counting workload recorded 1.18 million page accesses across approximately 90,000 distinct pages. Import profiling attributed 52% of measured computation time to kernel page-management work and 20% to SHA-256. These findings identify investigation targets, not proven avoidable costs.
 
-These are reported internal results, not independently reproduced benchmarks. The 100 GB storage capacity test is complete, but integrated operation at that capacity and end-to-end CPU-only AI performance have not been demonstrated. Cleanup is complete. Q1 is in progress.
+These are reported internal results, not independently reproduced benchmarks. The 100 GB storage capacity test is complete, but integrated operation at that capacity and end-to-end CPU-only AI performance have not been demonstrated. Cleanup is complete. See the latest Q1/Q2 update below.
 
 ## M8 research findings — 23 December 2026, 01:11 CET
 
@@ -152,7 +152,28 @@ The 80 MiB memory contract is a bounded-memory acceptance condition, not the sol
 
 The owner authorised deletion of the experimental dataset at `/root/m8-measure/g` after preservation of measurement records, verification evidence and implementation references. Unnecessary experimental artifacts must be removed and remaining processes released. Unrelated data must not be deleted. Cleanup was completed on 23 December 2026: the dataset was deleted after the evidence had been preserved, and 99.7 GB of disk space were recovered. Reported system RAM usage changed from 14.0 to 13.9 GB; this fluctuation was attributed to other services, not to the cleanup. No RAM saving is claimed from this operation.
 
-Q1 — verified algebraic computation avoidance over GF(2) — is in progress. M8 is closed, cleanup is complete, and no experimental jobs remain running according to the final internal report. Q2–Q4 retain their existing scope. No additional M8 experiments are authorised.
+At M8 closure, Q1 was in progress and no M8 experimental jobs remained running according to the final internal report. See the subsequent Q1/Q2 update below. No additional M8 experiments are authorised.
+
+## Q1 and Q2 research update — 23 December 2026
+
+Q1 is provisionally frozen pending independent acceptance. The reported single-vector experiments on ten synthetic exactly low-rank GF(2) matrices achieved 3.6–84× product speedups, with retrospective amortisation thresholds of 86–1,246 products. These are host- and workload-specific measurements. Noisy matrices achieved at most 10% improvement in the initial experiments; random matrices yielded no useful decomposition. The prediction criterion (80% within 20% relative error) was reported as met in three later runs (salts 16–18), but independent verification and validation under different load remain outstanding. The mechanism behind H69 is unconfirmed; a controlled comparison with and without synchronisation remains outstanding.
+
+Q2 is active. The permanent reuse-first protocol includes read-only searches of PNP-001 and YM-001 for transferable mathematical properties, subject to existing access restrictions.
+
+### Q2 — D4 residency and remapping
+
+- The original page-accounting proposal has been rejected and recorded as falsified in the private research ledger.
+- The current D4 implementation extends the existing RustedDuck `Region`/`Residency` mechanism. It introduces neither a separate cache nor a new storage subsystem.
+- The earlier prediction of approximately 16× fewer releases and a reduction in remapping cost from 4.7 to approximately 0.3 microseconds per read belongs to the earlier proposal; it is not a validated result for the revised implementation.
+- Predictions for the revised experiment were recorded before measurement. Their numerical values have not been supplied in the current report.
+- At the latest reported checkpoint, the build and targeted tests were still running. No successful test outcome, measured speedup or push of the revised D4 implementation is claimed.
+- Validation must preserve memory limits, transaction and snapshot semantics, and recovery behaviour, while accounting for total runtime, CPU time, memory and management overhead.
+
+### Q2 — bit-matrix transposition
+
+The internal reuse audit found no word-wise GF(2) bit-matrix transpose in RustedDuck or CrocMonster. Existing element-wise transpositions and CrocMonster's bitwise `Matrix::transposed` were identified. Block transposition remains a research candidate, pending primary-source review and measured benefit. Stage 5 and Stage 6 search records are reported in the private ledger (`ledger/q2_audit.md`).
+
+Direct CPU and system energy measurements are unavailable on the current virtual host. CPU-time-based energy ratios may be reported only as conditional estimates under equal average CPU power; they are not measurements of total system energy.
 
 ## Documentation
 
