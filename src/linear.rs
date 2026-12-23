@@ -81,6 +81,21 @@ pub fn mul(a: &Matrix, x: &Matrix, group: usize) -> Matrix {
     Matrix { rows: y, cols: width }
 }
 
+/// reduce(e_lead_k) over the basis rows, plus e_lead_k: the sum of basis rows it equals, and which ones.
+fn correction(basis: &[(usize, BitVector)], k: usize, cols: usize, width: usize) -> (BitVector, BitVector) {
+    let mut e = BitVector::zero(cols);
+    e.set(basis[k].0, true).expect("index in range");
+    let mut c = BitVector::zero(width);
+    for (kk, (l, b)) in basis.iter().enumerate() {
+        if e.get(*l) == Some(true) {
+            e.xor_assign(b).expect("equal widths");
+            flip(&mut c, kk);
+        }
+    }
+    flip(&mut e, basis[k].0);
+    (e, c)
+}
+
 fn flip(v: &mut BitVector, k: usize) {
     let bit = v.get(k) == Some(true);
     v.set(k, !bit).expect("index in range");
@@ -185,6 +200,7 @@ impl Factors {
         let mut basis: Vec<(usize, BitVector)> = vec![];
         // Per basis row k: reduce(e_lead_k) + e_lead_k, and the basis rows it is the sum of.
         let mut fix: Vec<(BitVector, BitVector)> = vec![];
+        let mut active = false;
         let mut source = vec![];
         let mut mine = vec![BitVector::zero(width); a.rows.len()];
         let mut rest = vec![];
@@ -197,7 +213,7 @@ impl Factors {
                     flip(used, k);
                 }
             }
-            if row.count_ones() > tolerance as u64 {
+            if row.count_ones() > tolerance as u64 && active {
                 if let Some((v, c)) = fix.iter().find(|(v, _)| within(&row, v, tolerance)) {
                     row.xor_assign(v).expect("equal widths");
                     used.xor_assign(c).expect("equal widths");
@@ -205,6 +221,12 @@ impl Factors {
             }
             if row.count_ones() <= tolerance as u64 {
                 rest.extend(ones(&row).map(|j| (i as u32, j as u32)));
+                // The first row inside the span is the first sign of low rank; only then are corrections kept.
+                // A matrix without low rank never pays for them (z: 2.4x search time otherwise, run 10).
+                if !active {
+                    active = true;
+                    fix = (0..basis.len()).map(|k| correction(&basis, k, a.cols, width)).collect();
+                }
                 continue;
             }
             if basis.len() == max_rank {
@@ -212,26 +234,19 @@ impl Factors {
             }
             let (k, lead) = (basis.len(), row.highest().expect("not zero"));
             flip(used, k);
+            basis.push((lead, row));
+            source.push(i);
+            if !active {
+                continue;
+            }
+            let row = &basis[k].1;
             for (v, c) in fix.iter_mut() {
                 if v.get(lead) == Some(true) {
-                    v.xor_assign(&row).expect("equal widths");
+                    v.xor_assign(row).expect("equal widths");
                     flip(c, k);
                 }
             }
-            basis.push((lead, row));
-            source.push(i);
-            // reduce(e_lead) over all basis rows, then + e_lead: the sum of the basis rows used.
-            let mut e = BitVector::zero(a.cols);
-            e.set(lead, true).expect("index in range");
-            let mut c = BitVector::zero(width);
-            for (kk, (l, b)) in basis.iter().enumerate() {
-                if e.get(*l) == Some(true) {
-                    e.xor_assign(b).expect("equal widths");
-                    flip(&mut c, kk);
-                }
-            }
-            flip(&mut e, lead);
-            fix.push((e, c));
+            fix.push(correction(&basis, k, a.cols, width));
         }
         let mut left = vec![BitVector::zero(a.rows.len()); basis.len()];
         for (i, used) in mine.iter().enumerate() {
@@ -473,12 +488,41 @@ pub struct Costs {
     get: f64,
     /// Copy and count of one row, per vector size; the per-row work of search and check.
     row: [f64; WORDS.len()],
+    /// Setting one bit of the transpose, per one of the matrix: a table is built from the columns.
+    transpose: f64,
+    /// First write to fresh memory, per byte (page faults); a table is new memory.
+    fresh: f64,
 }
 
 impl Costs {
-    /// Takes a few seconds. The result belongs to this machine and may be reused on it.
+    /// Takes under a minute. The result belongs to this machine and may be reused on it.
+    /// Median of five complete calibrations: single calibrations of the memory-bound points differed by
+    /// 40-75 % between runs on this shared machine while the measured forms varied by about 5 % (H66).
     pub fn calibrate() -> Self {
-        let mut c = Self { dot: Default::default(), lookup: Default::default(), rest: 0.0, branch: 0.0, get: 0.0, row: [0.0; WORDS.len()] };
+        let all: Vec<Self> = (0..5).map(|_| Self::calibrate_once()).collect();
+        let mid = |f: &dyn Fn(&Self) -> f64| {
+            let mut v: Vec<f64> = all.iter().map(f).collect();
+            v.sort_by(f64::total_cmp);
+            v[2]
+        };
+        let mut c = all[0].clone();
+        for b in 0..BYTES.len() {
+            for w in 0..WORDS.len() {
+                c.dot[b][w] = mid(&|x| x.dot[b][w]);
+                c.lookup[0][b][w] = mid(&|x| x.lookup[0][b][w]);
+                c.lookup[1][b][w] = mid(&|x| x.lookup[1][b][w]);
+            }
+        }
+        for w in 0..WORDS.len() {
+            c.row[w] = mid(&|x| x.row[w]);
+        }
+        (c.rest, c.branch, c.get) = (mid(&|x| x.rest), mid(&|x| x.branch), mid(&|x| x.get));
+        (c.transpose, c.fresh) = (mid(&|x| x.transpose), mid(&|x| x.fresh));
+        c
+    }
+
+    fn calibrate_once() -> Self {
+        let mut c = Self { dot: Default::default(), lookup: Default::default(), rest: 0.0, branch: 0.0, get: 0.0, row: [0.0; WORDS.len()], transpose: 0.0, fresh: 0.0 };
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         // The first row twice: the first pass only warms up. Two runs differed by up to 45 % in exactly
         // the row measured first, and by under 10 % elsewhere (ledger/q1_prediction.md, round 3).
@@ -507,6 +551,13 @@ impl Costs {
             let pool: Vec<_> = (0..256).map(|_| random(words * 64, &mut seed)).collect();
             c.row[w] = best(pool.len(), || pool.iter().map(|v| { let mut v = v.clone(); v.xor_assign(&pool[0]).expect("equal widths"); v.count_ones() }).sum::<u64>());
         }
+        let square = Matrix { rows: (0..2048).map(|_| random(2048, &mut seed)).collect(), cols: 2048 };
+        c.transpose = best(2048 * 1024, || square.transposed());
+        c.fresh = best(64 << 20, || {
+            let mut v = vec![0u8; 64 << 20];
+            v.iter_mut().step_by(4096).for_each(|b| *b = 1);
+            v
+        });
         let bits = random(1 << 16, &mut seed);
         let at: Vec<usize> = (0..1 << 16).map(|_| (next(&mut seed) % (1 << 16)) as usize).collect();
         c.get = best(at.len(), || at.iter().filter(|&&i| bits.get(i) == Some(true)).count());
@@ -606,7 +657,10 @@ impl Costs {
 
     /// Predicted nanoseconds to build the lookup table over groups of 4 or 8 columns.
     pub fn table(&self, s: Shape, group: usize) -> f64 {
-        (s.cols.div_ceil(group) << group) as f64 * self.row(s.rows)
+        // Transpose (about m n / 2 ones), then one row and its fresh memory per entry. Without the first and
+        // the last term the build was predicted 17x too low (run 10).
+        let entries = (s.cols.div_ceil(group) << group) as f64;
+        (s.rows * s.cols) as f64 / 2.0 * self.transpose + entries * (self.row(s.rows) + bytes(s.rows) as f64 * self.fresh)
     }
 
     /// Bytes that the form keeps in memory.

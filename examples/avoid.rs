@@ -355,6 +355,12 @@ mod unix {
         let x = Costs::steps(s);
         1e6 * (a * x * s.cols.div_ceil(64) as f64 + b * x + c * s.rows as f64)
     }
+
+    /// Expected eliminations of the search for a matrix with `rest` flipped bits: one, plus one more when a
+    /// row chosen as basis row carries a flip (H64), with probability 1 - exp(-flips per row * rank).
+    fn passes(s: Shape) -> f64 {
+        1.0 + 1.0 - (-(s.rest as f64 / s.rows as f64) * s.rank as f64).exp()
+    }
     const SEARCH: (f64, f64, f64) = (4.044828e-07, 3.260587e-05, 2.606417e-04);
     const VERIFY: (f64, f64, f64) = (2.607339e-07, 1.751535e-05, 1.250763e-04);
     fn store_ns(bytes: usize) -> f64 { 1e6 * (1.228229 + 1.679652e-05 * bytes as f64) }
@@ -406,7 +412,7 @@ mod unix {
                 (single, vec![prepare(Shape { rows: max_rank + 1, cols: n, rank: max_rank, rest: 0 }, SEARCH)], vec![])
             } else {
                 let bytes = 32 + rank * (m.div_ceil(64) + n.div_ceil(64)) * 8 + shape.rest * 8;
-                let once = vec![prepare(shape, SEARCH), prepare(shape, VERIFY), store_ns(bytes), load_ns(bytes)];
+                let once = vec![prepare(shape, SEARCH) * passes(shape), prepare(shape, VERIFY), store_ns(bytes), load_ns(bytes)];
                 let total: f64 = once.iter().sum();
                 let one = (0..3).map(|i| ((total - build[i]) / (single[i] - single[3])).floor().max(0.0) + 1.0).fold(1.0, f64::max);
                 let (rb, fb) = (costs.batch(Form::Dense, shape, 1024) / 1024.0, costs.batch(Form::Factors, shape, 1024) / 1024.0);
