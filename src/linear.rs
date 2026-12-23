@@ -328,7 +328,8 @@ pub struct Shape {
 }
 
 const WORDS: [usize; 5] = [1, 4, 16, 64, 128];
-const BYTES: [usize; 4] = [16 << 10, 256 << 10, 4 << 20, 64 << 20];
+/// 16 MiB is the size of L3 here; without it the model interpolated across that step.
+const BYTES: [usize; 5] = [16 << 10, 256 << 10, 4 << 20, 16 << 20, 64 << 20];
 
 type Grid = [[f64; WORDS.len()]; BYTES.len()];
 
