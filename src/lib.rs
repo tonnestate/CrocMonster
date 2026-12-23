@@ -11,6 +11,7 @@ pub mod ir;
 #[cfg(unix)]
 pub mod knowledge;
 pub mod linear;
+pub mod profile;
 mod runs;
 pub mod store;
 pub mod symbol;
