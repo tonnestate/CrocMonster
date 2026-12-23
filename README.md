@@ -114,7 +114,7 @@ The shared-path expression represents an idealised model for compatible updates 
 
 At the time of this experiment, the existing insertion implementation was being adapted to process batches in storage-route order and reconstruct shared parent nodes once per batch, while preserving content ordering and transactional semantics. No new index or storage engine is introduced.
 
-The preregistered import prediction is below 75 seconds compared with approximately 136 seconds for 500,000 segments; above 100 seconds is the stated falsification threshold. At that reporting point, the implementation had passed type checking. The prediction is retained as historical evidence; its final benchmark outcome is not established by the available reports.
+The preregistered import prediction is below 75 seconds compared with approximately 136 seconds for 500,000 segments; above 100 seconds is the stated falsification threshold. At that reporting point, the implementation had passed type checking. The prediction is retained as historical evidence. Outcome: the predicted change alone took 102–108 seconds, so the prediction was falsified. Together with later changes, the final version averaged 74.6 seconds over four runs.
 
 ### Relevance to CPU-only AI
 
@@ -148,7 +148,7 @@ The 80 MiB memory contract is a bounded-memory acceptance condition, not the sol
 
 ### Cleanup and next milestone
 
-The owner authorised deletion of the experimental dataset at `/root/m8-measure/g` after preservation of measurement records, verification evidence and implementation references. Unnecessary experimental artifacts must be removed and remaining processes released. Unrelated data must not be deleted. Cleanup completion and recovered disk space have not yet been confirmed in the available report.
+The owner authorised deletion of the experimental dataset at `/root/m8-measure/g` after preservation of measurement records, verification evidence and implementation references. Unnecessary experimental artifacts must be removed and remaining processes released. Unrelated data must not be deleted. Cleanup was completed on 23 December 2026: the dataset was deleted after the evidence had been preserved, and 99.7 GB of disk space were recovered.
 
 Q1 — verified algebraic computation avoidance over GF(2) — is the next authorised assignment after cleanup. Q2–Q4 retain their existing scope. No additional M8 experiments are authorised.
 

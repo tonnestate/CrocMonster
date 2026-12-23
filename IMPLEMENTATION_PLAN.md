@@ -22,7 +22,7 @@ This uses the existing `BitVector` and `DurableDatabase`. It tests ownership, ex
 | M3 | Durable storage on Windows in RustedDuck, then the Windows build | M1, a Windows test machine | M1 checks pass on Windows, including interrupted writes |
 | M4 | Hardware profile, bounds and first CrocSelect rule | M2 | Selection works within limits and is compared with a fixed choice |
 | M5 (done) | CrocSymbol, CrocGraph and CrocAtlas over existing RustedDuck functions | M1 | Exact expansion and sourced candidates are tested |
-| M8 (in progress, critical) | Adaptive storage: contents, versions and all indexes under one fixed memory budget | M5 | A store several times larger than the budget opens, answers and survives crashes; resident memory stays within the budget |
+| M8 (done, accepted 2026-12-23 with limitations) | Adaptive storage: contents, versions and all indexes under one fixed memory budget | M5 | A store several times larger than the budget opens, answers and survives crashes; resident memory stays within the budget |
 | M6 | CrocCompile over existing code generation | M4 | Compiled and interpreted results are equal |
 | M7 | Tokenizer, inference and attention contracts | M4, M5, model decision | One selected model has a reference result to test against |
 
@@ -104,11 +104,11 @@ cargo run --release --example knowledge -- <text directory> <new directory>
 cargo run --release --example knowledge -- --open <that directory>
 ```
 
-## 5. Next milestone: M8, adaptive storage
+## 5. M8, adaptive storage (closed)
 
 100 GB of persistent data must not need 100 GB of RAM. This extends CrocMemory and RustedDuck; it is not a new engine.
 
-**State:** the store, the Atlas, the Graph, imports and ranking all work within one memory account of 64 MiB. The whole process passed its tests under a hard limit of 80 MiB without swap, up to 5,000,000 segments. Memory stays constant; imports and searches slow down in large stores. The store alone passed at 99.68 GB. The planned checks of M8 are done; its acceptance is up to the owner. Details and limits: REUSE_AUDIT.md, section 8.
+**State:** the store, the Atlas, the Graph, imports and ranking all work within one memory account of 64 MiB. The whole process passed its tests under a hard limit of 80 MiB without swap, up to 5,000,000 segments. Memory stays constant; imports and searches slow down in large stores. The store alone passed at 99.68 GB. The owner accepted M8 on 2026-12-23. Not verified: the integrated process at 100 GB, power loss, and execution on Windows. Details and limits: REUSE_AUDIT.md, section 8.
 
 1. **First:** page version contents on demand, using RustedDuck's paged table storage and one memory budget with eviction. Keep transactions, crash recovery and old stores readable.
 2. **Then, each only if a measurement shows a benefit:** cache admission (TinyLFU), compression of cold contents, deltas between versions, prefetching, filters against needless reads.
