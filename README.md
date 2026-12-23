@@ -61,7 +61,7 @@ Correctness is a hard constraint. Optimisation decisions must account for discov
 | --- | --- |
 | M8 | Closed; accepted with documented limitations (`EVIDENZ`) |
 | Q1 | Provisionally frozen; independent acceptance outstanding. First results: [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md), section 8 |
-| Q2 | Active: adaptive memory and hardware hierarchy optimisation; D4 validation in progress |
+| Q2 | Completed: hardware profiling and adaptive selection; D4 rejected |
 | Q3 | Reuse of established knowledge in place of repeated computation |
 | Q4 | Validation on a real neural inference workload |
 
@@ -158,20 +158,36 @@ At M8 closure, Q1 was in progress and no M8 experimental jobs remained running a
 
 Q1 is provisionally frozen pending independent acceptance. The reported single-vector experiments on ten synthetic exactly low-rank GF(2) matrices achieved 3.6–84× product speedups, with retrospective amortisation thresholds of 86–1,246 products. These are host- and workload-specific measurements. Noisy matrices achieved at most 10% improvement in the initial experiments; random matrices yielded no useful decomposition. The prediction criterion (80% within 20% relative error) was reported as met in three later runs (salts 16–18), but independent verification and validation under different load remain outstanding. The mechanism behind H69 is unconfirmed; a controlled comparison with and without synchronisation remains outstanding.
 
-Q2 is active. The permanent reuse-first protocol includes read-only searches of PNP-001 and YM-001 for transferable mathematical properties, subject to existing access restrictions.
+Q2 is reported complete (CrocMonster commit `4fe5fc5`); Q3 has not started. The permanent reuse-first protocol includes read-only searches of PNP-001 and YM-001 for transferable mathematical properties, subject to existing access restrictions.
 
-### Q2 — D4 residency and remapping
+### Q2 — D4 residency and remapping (Stage 7)
 
-- The original page-accounting proposal has been rejected and recorded as falsified in the private research ledger.
-- The current D4 implementation extends the existing RustedDuck `Region`/`Residency` mechanism. It introduces neither a separate cache nor a new storage subsystem.
-- The earlier prediction of approximately 16× fewer releases and a reduction in remapping cost from 4.7 to approximately 0.3 microseconds per read belongs to the earlier proposal; it is not a validated result for the revised implementation.
-- Predictions for the revised experiment were recorded before measurement. Their numerical values have not been supplied in the current report.
-- At the latest reported checkpoint, the build and targeted tests were still running. No successful test outcome, measured speedup or push of the revised D4 implementation is claimed.
-- Validation must preserve memory limits, transaction and snapshot semantics, and recovery behaviour, while accounting for total runtime, CPU time, memory and management overhead.
+The original page-accounting proposal was falsified before implementation: measured RSS increased by 64 KiB per touched block rather than 4 KiB per page. The alternative implementation extended the existing `Region`/`Residency` mechanism to remap only the lent range, without introducing a cache or storage subsystem. All 291 targeted version tests passed, including residency budgets, recovery, transactions and snapshots.
 
-### Q2 — bit-matrix transposition
+| Metric (64 MiB budget) | Previous | Experimental |
+| --- | ---: | ---: |
+| Median read latency | 17.2 µs | 17.1 µs |
+| System CPU time | 2.87 s | 2.85 s |
+| Remapping time (strace) | 1.76 s | 1.62 s |
 
-The internal reuse audit found no word-wise GF(2) bit-matrix transpose in RustedDuck or CrocMonster. Existing element-wise transpositions and CrocMonster's bitwise `Matrix::transposed` were identified. Block transposition remains a research candidate, pending primary-source review and measured benefit. Stage 5 and Stage 6 search records are reported in the private ledger (`ledger/q2_audit.md`).
+The preregistered targets of at most 11 µs read latency and 30% less system CPU time were falsified. Release frequency, memory and the release-free 512 MiB read path were reported unchanged. Kernel profiling implicated fault-around mapping of 16 pages per random 4 KiB read and subsequent unmapping; this is a reported host-specific diagnosis, not a universal mmap limitation.
+
+The experimental patch was reverted and preserved in the private ledger (`ledger/q2_stage7_d4_lent_mark.patch`). No D4 change was pushed to RustedDuck; the dependency remains at `169d4599`. Point reads using pread into existing `Payload::Owned` remain an unimplemented candidate; page-cache reading was reported at 1.8 µs, not an end-to-end replacement benchmark.
+
+### Q2 — hardware and adaptive execution (Stages 8–10)
+
+| Experiment | Reported result | Assessment |
+| --- | --- | --- |
+| GF(2) block transpose | 0.27–0.47 vs 6.1–9.5 ns per step; 16–23× speedup | Prediction confirmed; outputs identical by assertion |
+| Sequential bandwidth | 9.6 GB/s | Confirmed |
+| Page versus line access | 2.6–2.8× | Predicted ≥3× falsified; THP inactive |
+| Shared versus separate cache lines, eight threads | 10.1–10.9× slower with sharing | Confirmed |
+| Adaptive selection | No switches in three runs; forced k=1 switched to k=8 with 36–44% gain | Positive control passed |
+| Hardware profile | 33 entries; validation reported VALID | Recorded |
+
+Separate cache lines under eight threads cost 16–19 ns per operation versus 8.9 ns with one thread; the cause remains unresolved. Adaptive selection uses a reported 15% improvement threshold. The contiguous M4RM layout (k=4–8), block transpose and switching threshold are candidates for subsequent integration, not evidence of end-to-end neural inference acceleration.
+
+The internal transpose reuse audit found only element-wise or bitwise implementations. Detailed Q2 evidence is reported in the private ledger (`ledger/q2_audit.md`, Stages 7–10). Results are internal host-specific measurements, not independently reproduced benchmarks.
 
 Direct CPU and system energy measurements are unavailable on the current virtual host. CPU-time-based energy ratios may be reported only as conditional estimates under equal average CPU power; they are not measurements of total system energy.
 
