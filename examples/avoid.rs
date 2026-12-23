@@ -350,21 +350,57 @@ mod unix {
         std::fs::write(path, out).unwrap();
     }
 
-    /// Fitted to runs 3-5 only (ledger/q1_fit_2026-12-23.txt): ms = a X w + b X + c m.
+    /// ms = a X w + b X + c m with X = Costs::steps; the constants are fitted in the same run (Part A of validate).
     fn prepare(s: Shape, (a, b, c): (f64, f64, f64)) -> f64 {
         let x = Costs::steps(s);
         1e6 * (a * x * s.cols.div_ceil(64) as f64 + b * x + c * s.rows as f64)
     }
 
-    /// Expected eliminations of the search for a matrix with `rest` flipped bits: one, plus one more when a
-    /// row chosen as basis row carries a flip (H64), with probability 1 - exp(-flips per row * rank).
+    /// Eliminations of the search for a matrix with `rest` flipped bits: one, plus one more when a row chosen as
+    /// basis row carries a flip (H64), which happens with probability 1 - exp(-flips per row * rank). The count
+    /// is one or two, never the expectation in between (runs 11/12: 1.98 and 4.39 ms against 3.14 predicted),
+    /// so the prediction takes the more likely count.
     fn passes(s: Shape) -> f64 {
-        1.0 + 1.0 - (-(s.rest as f64 / s.rows as f64) * s.rank as f64).exp()
+        if 1.0 - (-(s.rest as f64 / s.rows as f64) * s.rank as f64).exp() < 0.5 { 1.0 } else { 2.0 }
     }
-    const SEARCH: (f64, f64, f64) = (4.044828e-07, 3.260587e-05, 2.606417e-04);
-    const VERIFY: (f64, f64, f64) = (2.607339e-07, 1.751535e-05, 1.250763e-04);
-    fn store_ns(bytes: usize) -> f64 { 1e6 * (1.228229 + 1.679652e-05 * bytes as f64) }
-    fn load_ns(bytes: usize) -> f64 { 1e6 * (0.2299383 + 1.478865e-05 * bytes as f64) }
+
+    /// Least squares with weights 1/y^2 (relative error, as the criterion counts it) for y = sum p_k x_k.
+    fn fit<const K: usize>(points: &[([f64; K], f64)]) -> [f64; K] {
+        let mut g = [[0.0; K]; K];
+        let mut h = [0.0; K];
+        for (x, y) in points {
+            let w = 1.0 / (y * y);
+            for i in 0..K {
+                h[i] += w * x[i] * y;
+                for j in 0..K { g[i][j] += w * x[i] * x[j]; }
+            }
+        }
+        // Gaussian elimination with partial pivoting.
+        for c in 0..K {
+            let p = (c..K).max_by(|a, b| g[*a][c].abs().total_cmp(&g[*b][c].abs())).unwrap();
+            g.swap(c, p);
+            h.swap(c, p);
+            for r in c + 1..K {
+                let f = g[r][c] / g[c][c];
+                for j in c..K { g[r][j] -= f * g[c][j]; }
+                h[r] -= f * h[c];
+            }
+        }
+        let mut out = [0.0; K];
+        for c in (0..K).rev() {
+            out[c] = (h[c] - (c + 1..K).map(|j| g[c][j] * out[j]).sum::<f64>()) / g[c][c];
+        }
+        out
+    }
+
+    /// Median of five durable stores and reloads of the same bytes (store ms, load ms, the bytes read back).
+    fn keep5(dir: &Path, name: &str, bytes: &[u8]) -> (f64, f64, Vec<u8>) {
+        let mut kept: Vec<_> = (0..5).map(|k| keep(dir, &format!("{name}-{k}"), bytes)).collect();
+        let mid = |mut v: Vec<f64>| { v.sort_by(f64::total_cmp); v[2] };
+        let store = mid(kept.iter().map(|k| k.0).collect());
+        let load = mid(kept.iter().map(|k| k.1).collect());
+        (store, load, kept.pop().unwrap().2)
+    }
 
     /// Q1, third round: matrices for the M4RI harness, then predictions on new matrices, then measurement.
     fn validate(dir: &Path, salt: u64) {
@@ -386,16 +422,40 @@ mod unix {
             ("k", 8192, 4096, 32, 0xc0c0_0000, 0), ("n", 4096, 4096, 480, 0xc0c0_0000, 0),
             ("o", 2560, 2560, 40, 0xd0d0_0000, 0), ("p", 4096, 2048, 64, 0xd0d0_0000, 0), ("q", 1536, 6144, 96, 0xd0d0_0000, 0), ("r", 5120, 5120, 200, 0xd0d0_0000, 0),
             ("o", 2560, 2560, 40, 0xd0d0_0000, 1), ("p", 4096, 2048, 64, 0xd0d0_0000, 1), ("q", 1536, 6144, 96, 0xd0d0_0000, 1), ("r", 5120, 5120, 200, 0xd0d0_0000, 1)];
+        let mut samples: (Vec<([f64; 3], f64)>, Vec<([f64; 3], f64)>, Vec<([f64; 2], f64)>, Vec<([f64; 2], f64)>) = Default::default();
         for (id, m, n, rank, base, s) in seen {
             let mut seed = (base + u64::from(id.as_bytes()[0]) * 104_729) ^ s;
             let a = matrix(m, n, rank, 0.0, &mut seed);
-            let (find, f) = ms(|| Factors::find(&a, costs.max_rank(m, n, MAX_BYTES), costs.tolerance(m, n)).unwrap());
-            let (check, ok) = ms(|| f.equals(&a));
+            let (find, f) = ms5(|| Factors::find(&a, costs.max_rank(m, n, MAX_BYTES), costs.tolerance(m, n)).unwrap());
+            let (check, ok) = ms5(|| f.equals(&a));
             assert!(ok && f.rank() == rank);
+            let bytes = f.encode();
+            let (store, load, back) = keep5(dir, &format!("seen-{id}{s}"), &bytes);
+            let (decode, again) = ms5(|| Factors::decode(&back).unwrap());
+            assert_eq!(again, f);
             let x = (base == 0xc0c0_0000).then(|| Matrix::new(4096, (0..n).map(|_| random(4096, &mut seed)).collect()).unwrap());
             save(&format!("{id}{s}"), &a, Some(&f), x.as_ref());
-            println!("ours {id}{s}: {m}x{n} rank {} search {find:.2} ms verify {check:.2} ms", f.rank());
+            println!("ours {id}{s}: {m}x{n} rank {} search {find:.2} ms verify {check:.2} ms store {store:.2} ms load+decode {:.2} ms; {} bytes",
+                f.rank(), load + decode, bytes.len());
+            let shape = Shape { rows: m, cols: n, rank, rest: 0 };
+            let (x, w) = (Costs::steps(shape), n.div_ceil(64) as f64);
+            let prep = [x * w, x, m as f64];
+            samples.0.push((prep, find));
+            samples.1.push((prep, check));
+            samples.2.push(([1.0, bytes.len() as f64], store));
+            samples.3.push(([1.0, bytes.len() as f64], load + decode));
         }
+        // Same protocol and same machine state as the measurements of Part B (runs 11/12: constants fitted in
+        // another session predicted the search 15-30 % too slow).
+        let [a, b, c] = fit(&samples.0);
+        let search = (a, b, c);
+        let [a, b, c] = fit(&samples.1);
+        let verify = (a, b, c);
+        let [s0, s1] = fit(&samples.2);
+        let [l0, l1] = fit(&samples.3);
+        let store_ns = |bytes: usize| 1e6 * (s0 + s1 * bytes as f64);
+        let load_ns = |bytes: usize| 1e6 * (l0 + l1 * bytes as f64);
+        println!("fitted in this run: search {search:?} verify {verify:?} store ({s0:.4e}, {s1:.4e}) load+decode ({l0:.4e}, {l1:.4e})");
 
         // Part B: new matrices. All predictions are printed and hashed before the first measurement.
         let unseen = [("u", 3584, 3584, 56, 0.0), ("v", 6144, 2048, 100, 0.0), ("w", 2048, 5120, 32, 0.0), ("x", 4608, 4608, 320, 0.0),
@@ -409,10 +469,10 @@ mod unix {
             let single: Vec<f64> = forms.iter().map(|f| costs.apply(*f, shape)).collect();
             let build = [0.0, costs.table(shape, 4), costs.table(shape, 8)];
             let p = if rank == 0 {
-                (single, vec![prepare(Shape { rows: max_rank + 1, cols: n, rank: max_rank, rest: 0 }, SEARCH)], vec![])
+                (single, vec![prepare(Shape { rows: max_rank + 1, cols: n, rank: max_rank, rest: 0 }, search)], vec![])
             } else {
                 let bytes = 32 + rank * (m.div_ceil(64) + n.div_ceil(64)) * 8 + shape.rest * 8;
-                let once = vec![prepare(shape, SEARCH) * passes(shape), prepare(shape, VERIFY), store_ns(bytes), load_ns(bytes)];
+                let once = vec![prepare(shape, search) * passes(shape), prepare(shape, verify), store_ns(bytes), load_ns(bytes)];
                 let total: f64 = once.iter().sum();
                 let one = (0..3).map(|i| ((total - build[i]) / (single[i] - single[3])).floor().max(0.0) + 1.0).fold(1.0, f64::max);
                 let (rb, fb) = (costs.batch(Form::Dense, shape, 1024) / 1024.0, costs.batch(Form::Factors, shape, 1024) / 1024.0);
@@ -433,7 +493,7 @@ mod unix {
             let xs: Vec<_> = (0..VECTORS).map(|_| random(n, &mut seed)).collect();
             let x = Matrix::new(1024, (0..n).map(|_| random(1024, &mut seed)).collect()).unwrap();
             let (max_rank, tolerance) = (costs.max_rank(m, n, MAX_BYTES), costs.tolerance(m, n));
-            let (find, f) = ms(|| Factors::find(&a, max_rank, tolerance));
+            let (find, f) = ms5(|| Factors::find(&a, max_rank, tolerance));
             println!("== {id}: {m}x{n} rank {rank} noise {noise}; found {:?}; search {find:.2} ms", f.as_ref().map(|f| (f.rank(), f.rest())));
             let dense = Operator::Dense(a.clone());
             let want: Vec<_> = xs.iter().map(|v| dense.apply(v)).collect();
@@ -457,11 +517,11 @@ mod unix {
             assert!(xs.iter().zip(&want).all(|(x, y)| op.apply(x) == *y));
             let (fac, lo, hi, share) = time(VECTORS, || xs.iter().for_each(|x| { black_box(op.apply(x)); }));
             println!("single Factors {fac:.0} ns [{lo:.0}, {hi:.0}] {} cpu/wall {share:.2}", score.add(1, single[3], fac));
-            let (check, ok) = ms(|| f.equals(&a));
+            let (check, ok) = ms5(|| f.equals(&a));
             assert!(ok);
             let bytes = f.encode();
-            let (store, load, back) = keep(dir, &format!("{id}-{salt}"), &bytes);
-            let (decode, again) = ms(|| Factors::decode(&back).unwrap());
+            let (store, load, back) = keep5(dir, &format!("{id}-{salt}"), &bytes);
+            let (decode, again) = ms5(|| Factors::decode(&back).unwrap());
             assert_eq!(again, f);
             let measured = [find, check, store, load + decode];
             for (k, name) in ["search", "verify", "store", "load+decode"].iter().enumerate() {
