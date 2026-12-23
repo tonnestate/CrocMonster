@@ -347,7 +347,10 @@ mod unix {
     fn dump(path: &Path, a: &Matrix) {
         let mut out: Vec<u8> = [a.rows().len(), a.cols()].iter().flat_map(|n| (*n as u64).to_le_bytes()).collect();
         a.rows().iter().for_each(|r| out.extend(r.words().iter().flat_map(|w| w.to_le_bytes())));
-        std::fs::write(path, out).unwrap();
+        // Synced: dirty pages of these files made the next durable commits of Part A wait for their writeback (H69).
+        let mut file = std::fs::File::create(path).unwrap();
+        std::io::Write::write_all(&mut file, &out).unwrap();
+        file.sync_all().unwrap();
     }
 
     /// ms = a X w + b X + c m with X = Costs::steps; the constants are fitted in the same run (Part A of validate).
