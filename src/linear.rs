@@ -52,6 +52,35 @@ impl Matrix {
     }
 }
 
+/// `A X` for a batch: row j of `x` holds bit j of every vector, so the result holds A times each.
+/// Group after group of `group` rows of `x`: all their sums, then one lookup per row of A, so that the
+/// table stays in cache (the method of M4RI, arXiv 0811.1714, without Strassen; no code taken).
+pub fn mul(a: &Matrix, x: &Matrix, group: usize) -> Matrix {
+    assert!(group == 4 || group == 8, "groups of 4 or 8");
+    assert_eq!(a.cols, x.rows.len(), "inner dimensions");
+    let width = x.cols;
+    let (zero, mask) = (BitVector::zero(width), (1u64 << group) - 1);
+    let mut y = vec![BitVector::zero(width); a.rows.len()];
+    let mut sums = vec![BitVector::zero(width); 1 << group];
+    for (c, rows) in x.rows.chunks(group).enumerate() {
+        for j in 1..1usize << rows.len() {
+            // ponytail: three passes, since BitVector cannot copy in place; a copy kernel saves one.
+            let (low, high) = sums.split_at_mut(j);
+            high[0].and_assign(&zero).expect("equal widths");
+            high[0].xor_assign(&low[j & (j - 1)]).expect("equal widths");
+            high[0].xor_assign(&rows[j.trailing_zeros() as usize]).expect("equal widths");
+        }
+        let (word, shift) = (c * group / 64, c * group % 64);
+        for (y, row) in y.iter_mut().zip(&a.rows) {
+            let part = row.words()[word] >> shift & mask;
+            if part != 0 {
+                y.xor_assign(&sums[part as usize]).expect("equal widths");
+            }
+        }
+    }
+    Matrix { rows: y, cols: width }
+}
+
 fn ones(v: &BitVector) -> impl Iterator<Item = usize> + '_ {
     v.words().iter().enumerate().flat_map(|(i, &w)| {
         std::iter::successors((w != 0).then_some(w), |w| Some(w & (w - 1)).filter(|w| *w != 0))
@@ -179,6 +208,20 @@ impl Factors {
         same && rest.next().is_none()
     }
 
+    /// Rows of U, needed once before batched products.
+    pub fn rows_of_u(&self) -> Matrix {
+        self.left.transposed()
+    }
+
+    /// `A X = U (V X) + R X` for a batch, with the given groups for `V X` and for `U (V X)`.
+    pub fn product(&self, u: &Matrix, x: &Matrix, groups: (usize, usize)) -> Matrix {
+        let mut y = mul(u, &mul(&self.right, x, groups.0), groups.1);
+        for &(i, j) in &self.rest {
+            y.rows[i as usize].xor_assign(&x.rows[j as usize]).expect("equal widths");
+        }
+        y
+    }
+
     fn add_rest(&self, x: &BitVector, y: &mut BitVector) {
         for &(i, j) in &self.rest {
             if x.get(j as usize) == Some(true) {
@@ -294,12 +337,16 @@ pub struct Costs {
     rest: f64,
     /// Unpredictable branch after each inner product of the factored form.
     branch: f64,
+    /// Reading or setting one bit.
+    get: f64,
+    /// Copy and count of one row, per vector size; the per-row work of search and check.
+    row: [f64; WORDS.len()],
 }
 
 impl Costs {
     /// Takes a few seconds. The result belongs to this machine and may be reused on it.
     pub fn calibrate() -> Self {
-        let mut c = Self { dot: Default::default(), lookup: Default::default(), rest: 0.0, branch: 0.0 };
+        let mut c = Self { dot: Default::default(), lookup: Default::default(), rest: 0.0, branch: 0.0, get: 0.0, row: [0.0; WORDS.len()] };
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         for (b, &bytes) in BYTES.iter().enumerate() {
             for (w, &words) in WORDS.iter().enumerate() {
@@ -321,6 +368,13 @@ impl Costs {
                 }
             }
         }
+        for (w, &words) in WORDS.iter().enumerate() {
+            let pool: Vec<_> = (0..256).map(|_| random(words * 64, &mut seed)).collect();
+            c.row[w] = best(pool.len(), || pool.iter().map(|v| { let mut v = v.clone(); v.xor_assign(&pool[0]).expect("equal widths"); v.count_ones() }).sum::<u64>());
+        }
+        let bits = random(1 << 16, &mut seed);
+        let at: Vec<usize> = (0..1 << 16).map(|_| (next(&mut seed) % (1 << 16)) as usize).collect();
+        c.get = best(at.len(), || at.iter().filter(|&&i| bits.get(i) == Some(true)).count());
         // Patterns long enough that the processor cannot learn them.
         let mut y = BitVector::zero(4096);
         let mut f = Factors {
@@ -359,6 +413,65 @@ impl Costs {
                 dots(r, n) + r as f64 * (at(&self.lookup[0], m, r * bytes(m)) / 2.0 + self.branch) + rest
             }
         }
+    }
+
+    /// Predicted nanoseconds of `mul` for a p x q matrix and a batch of `width` vectors.
+    pub fn mul(&self, p: usize, q: usize, width: usize, group: usize) -> f64 {
+        let (entries, b) = ((1usize << group) - 1, bytes(width));
+        let table = (entries + 1) * b;
+        q.div_ceil(group) as f64 * (3.0 * entries as f64 * at(&self.lookup[1], width, table)
+            + p as f64 * at(&self.lookup[1], width, table + p * b))
+    }
+
+    /// The better group for `mul`.
+    pub fn group(&self, p: usize, q: usize, width: usize) -> usize {
+        if self.mul(p, q, width, 4) <= self.mul(p, q, width, 8) { 4 } else { 8 }
+    }
+
+    /// Predicted nanoseconds for one batch of `width` vectors; Dense means `mul` on A.
+    pub fn batch(&self, form: Form, s: Shape, width: usize) -> f64 {
+        let best = |p, q| self.mul(p, q, width, self.group(p, q, width));
+        match form {
+            Form::Factors => best(s.rank, s.cols) + best(s.rows, s.rank)
+                + s.rest as f64 * at(&self.lookup[1], width, (s.rows + s.cols) * bytes(width)),
+            _ => best(s.rows, s.cols),
+        }
+    }
+
+    /// Basis vectors added to the rows of A during elimination, summed over the rows.
+    fn steps(s: Shape) -> f64 {
+        let (m, r) = (s.rows as f64, s.rank.min(s.rows) as f64);
+        (m * r - r * r / 2.0) / 2.0
+    }
+
+    fn row(&self, width: usize) -> f64 {
+        let words = width.div_ceil(64);
+        let i = WORDS.iter().position(|&w| words <= w).unwrap_or(WORDS.len() - 1).max(1);
+        let (w0, w1) = (WORDS[i - 1] as f64, WORDS[i] as f64);
+        self.row[i - 1] + (self.row[i] - self.row[i - 1]) * (words as f64 - w0) / (w1 - w0)
+    }
+
+    /// Predicted nanoseconds of `Factors::find` for factors of this shape. A search that gives up
+    /// at rank limit L costs about `search(L+1 rows, rank L)`.
+    pub fn search(&self, s: Shape) -> f64 {
+        let x = Self::steps(s);
+        s.rows as f64 * self.row(s.cols) + x * at(&self.lookup[0], s.cols, s.rank * bytes(s.cols)) + 2.0 * x * self.get
+    }
+
+    /// Predicted nanoseconds of `Factors::rows_of_u`: one bit set per one of U.
+    pub fn rows_of_u(&self, s: Shape) -> f64 {
+        (Self::steps(s) + s.rank as f64) * self.get
+    }
+
+    /// Predicted nanoseconds of `Factors::equals`.
+    pub fn verify(&self, s: Shape) -> f64 {
+        let x = Self::steps(s);
+        s.rows as f64 * self.row(s.cols) + x * at(&self.lookup[0], s.cols, s.rank * bytes(s.cols)) + x * self.get
+    }
+
+    /// Predicted nanoseconds to build the lookup table over groups of 4 or 8 columns.
+    pub fn table(&self, s: Shape, group: usize) -> f64 {
+        (s.cols.div_ceil(group) << group) as f64 * self.row(s.rows)
     }
 
     /// Bytes that the form keeps in memory.
@@ -500,6 +613,22 @@ mod tests {
                 if k < n { x.set(k, true).unwrap(); } else { (0..n).for_each(|j| x.set(j, next(&mut seed) >> 40 & 1 != 0).unwrap()); }
                 let want = naive(&a, &x);
                 forms.iter().for_each(|f| assert_eq!(f.apply(&x), want));
+            }
+        }
+    }
+
+    #[test]
+    fn batched_products_equal_the_definition() {
+        let mut seed = 17;
+        for (m, n, rank, flips, batch) in [(1, 1, 1, 0, 1), (63, 65, 3, 2, 70), (130, 77, 9, 5, 129), (200, 129, 17, 9, 64)] {
+            let a = sample(m, n, rank, flips, &mut seed);
+            let f = Factors::find(&a, m.min(n), 4).unwrap();
+            let x = sample(n, batch, n.min(batch), 0, &mut seed);
+            let vectors = x.transposed();
+            let want: Vec<_> = vectors.rows.iter().map(|v| naive(&a, v)).collect();
+            let u = f.rows_of_u();
+            for y in [mul(&a, &x, 4), mul(&a, &x, 8), f.product(&u, &x, (4, 8)), f.product(&u, &x, (8, 4))] {
+                assert_eq!(y.transposed().rows, want);
             }
         }
     }
