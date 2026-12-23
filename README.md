@@ -59,8 +59,8 @@ Correctness is a hard constraint. Optimisation decisions must account for discov
 
 | Milestone | Objective |
 | --- | --- |
-| M8 | Accepted with documented verification and integration limitations |
-| Q1 | Verified algebraic computation avoidance over GF(2), including amortisation and negative controls |
+| M8 | Closed; accepted with documented limitations (`EVIDENZ`) |
+| Q1 | Authorised, not yet started: verified algebraic computation avoidance over GF(2), including amortisation and negative controls |
 | Q2 | Adaptive memory and hardware hierarchy optimisation |
 | Q3 | Reuse of established knowledge in place of repeated computation |
 | Q4 | Validation on a real neural inference workload |
@@ -75,7 +75,7 @@ At 1 GiB, reported benchmarks against RustedDuck commit `8929452d` show 2.4× fa
 
 An integrated development test with 500,000 segments reported a 77.5 MiB process peak and at most 31 MiB of heap. Performance remains under investigation. A counting workload recorded 1.18 million page accesses across approximately 90,000 distinct pages. Import profiling attributed 52% of measured computation time to kernel page-management work and 20% to SHA-256. These findings identify investigation targets, not proven avoidable costs.
 
-These are reported internal results, not independently reproduced benchmarks. The 100 GB storage capacity test is complete, but integrated operation at that capacity and end-to-end CPU-only AI performance have not been demonstrated. Q1 is the next authorised research assignment after cleanup.
+These are reported internal results, not independently reproduced benchmarks. The 100 GB storage capacity test is complete, but integrated operation at that capacity and end-to-end CPU-only AI performance have not been demonstrated. Cleanup is complete. Q1 is authorised but has not yet started.
 
 ## M8 research findings — 23 December 2026, 01:11 CET
 
@@ -124,7 +124,7 @@ The 100 GB run is a storage acceptance test, not proof of integrated AI scalabil
 
 ## M8 final acceptance — 23 December 2026
 
-**Status: accepted with documented limitations.** The project owner authorised closure of M8 and continuation to Q1 after resource cleanup.
+**Status: closed and accepted with documented limitations.** The research registry records M8 as `EVIDENZ` (supported by empirical evidence, not mathematically proved). The owner's acceptance and its limitations are recorded in the registry entry.
 
 | Acceptance item | Reported outcome |
 | --- | --- |
@@ -135,6 +135,8 @@ The 100 GB run is a storage acceptance test, not proof of integrated AI scalabil
 | Historical storage versions | File-level checksum verification only |
 | Integrated CrocMonster at 100 GB | Not verified |
 | End-to-end CPU-only neural inference | Not yet demonstrated |
+| Resource cleanup | Completed; 99.7 GB of disk space recovered |
+| Q1 | Authorised, not yet started |
 
 The originally planned direct byte comparison of the entire 100 GB dataset was replaced by an authorised checksum-based verification procedure. Matching SHA-256 checksums provide cryptographic integrity evidence, not unconditional mathematical proof of byte equality. Historical versions were not individually verified key by key. Acceptance is a project decision with these explicit limitations, not a claim that every original test was completed unchanged.
 
@@ -148,9 +150,9 @@ The 80 MiB memory contract is a bounded-memory acceptance condition, not the sol
 
 ### Cleanup and next milestone
 
-The owner authorised deletion of the experimental dataset at `/root/m8-measure/g` after preservation of measurement records, verification evidence and implementation references. Unnecessary experimental artifacts must be removed and remaining processes released. Unrelated data must not be deleted. Cleanup was completed on 23 December 2026: the dataset was deleted after the evidence had been preserved, and 99.7 GB of disk space were recovered.
+The owner authorised deletion of the experimental dataset at `/root/m8-measure/g` after preservation of measurement records, verification evidence and implementation references. Unnecessary experimental artifacts must be removed and remaining processes released. Unrelated data must not be deleted. Cleanup was completed on 23 December 2026: the dataset was deleted after the evidence had been preserved, and 99.7 GB of disk space were recovered. Reported system RAM usage changed from 14.0 to 13.9 GB; this fluctuation was attributed to other services, not to the cleanup. No RAM saving is claimed from this operation.
 
-Q1 — verified algebraic computation avoidance over GF(2) — is the next authorised assignment after cleanup. Q2–Q4 retain their existing scope. No additional M8 experiments are authorised.
+Q1 — verified algebraic computation avoidance over GF(2) — is authorised and has not yet started. M8 is closed, cleanup is complete, and no experimental jobs remain running according to the final internal report. Q2–Q4 retain their existing scope. No additional M8 experiments are authorised.
 
 ## Documentation
 
