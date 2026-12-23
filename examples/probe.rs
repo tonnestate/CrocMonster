@@ -1,5 +1,5 @@
 //! H62 probe: lookup-table cost, measured three ways against the model (ledger/q1_prediction.md).
-use crocmonster::linear::{Costs, Form, Matrix, Operator, Shape};
+use crocmonster::linear::{mul, Costs, Form, Matrix, Operator, Shape};
 use crocmonster::BitVector;
 use std::hint::black_box;
 use std::time::Instant;
@@ -39,6 +39,29 @@ fn sweep(words: usize, bytes: usize, s: &mut u64) -> f64 {
 
 fn main() {
     let mut s = 0x4863_0000u64;
+    if std::env::args().nth(1).as_deref() == Some("mul") {
+        // Where the time of mul goes: table building alone (A of one row), all steps with the real A, and all
+        // steps with an A of the same rows but 64 columns repeated (small footprint), against Costs::mul.
+        let costs = Costs::calibrate();
+        for (id, m, n) in [("u", 3584, 3584), ("v", 6144, 2048), ("w", 2048, 5120), ("x", 4608, 4608), ("y", 2560, 2560)] {
+            let a = Matrix::new(n, (0..m).map(|_| random(n, &mut s)).collect()).unwrap();
+            let x = Matrix::new(1024, (0..n).map(|_| random(1024, &mut s)).collect()).unwrap();
+            let one = Matrix::new(n, vec![random(n, &mut s)]).unwrap();
+            let narrow = Matrix::new(64, (0..m).map(|_| random(64, &mut s)).collect()).unwrap();
+            let x64 = Matrix::new(1024, (0..64).map(|_| random(1024, &mut s)).collect()).unwrap();
+            let full = median(1, || { black_box(mul(&a, &x, 8)); });
+            let table = median(1, || { black_box(mul(&one, &x, 8)); });
+            let small = median(1, || { black_box(mul(&narrow, &x64, 8)); });
+            let small_table = median(1, || { black_box(mul(&Matrix::new(64, vec![random(64, &mut 1)]).unwrap(), &x64, 8)); });
+            let steps = (m * n.div_ceil(8)) as f64;
+            let p_full = costs.mul(m, n, 1024, 8);
+            let p_table = costs.mul(1, n, 1024, 8);
+            println!("{id}: full {:.2} ms (model {:.2}); table {:.2} ms (model {:.2}); per step real A {:.1} ns (model {:.1}), narrow A {:.1} ns",
+                full / 1e6, p_full / 1e6, table / 1e6, p_table / 1e6, (full - table) / steps, (p_full - p_table) / steps,
+                (small - small_table) / (m * 8) as f64);
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("sweep") {
         for kib in [64usize, 128, 256, 512, 1024, 1536, 2048, 3072, 4096, 5120, 6144, 8192, 10240, 12288, 14336, 16384, 20480, 24576, 32768, 65536] {
             println!("words 56 KiB {kib}: {:.1} ns/lookup", sweep(56, kib << 10, &mut s));

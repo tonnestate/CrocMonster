@@ -483,6 +483,9 @@ pub struct Costs {
     dense: Grid,
     /// For groups of 4 and of 8 columns; the step through memory differs.
     lookup: [Grid; 2],
+    /// One row of A in one group of `mul`, measured with `mul` itself: `lookup` gave 15.8-19.1 ns where `mul`
+    /// took 20.1-21.4 ns (ledger/q1_h71_mul_probe_2026-12-23.txt, H71).
+    step: Grid,
     /// One entry of R.
     rest: f64,
     /// Unpredictable branch after each inner product of the factored form.
@@ -515,6 +518,7 @@ impl Costs {
                 c.dense[b][w] = mid(&|x| x.dense[b][w]);
                 c.lookup[0][b][w] = mid(&|x| x.lookup[0][b][w]);
                 c.lookup[1][b][w] = mid(&|x| x.lookup[1][b][w]);
+                c.step[b][w] = mid(&|x| x.step[b][w]);
             }
         }
         for w in 0..WORDS.len() {
@@ -526,7 +530,7 @@ impl Costs {
     }
 
     fn calibrate_once() -> Self {
-        let mut c = Self { dot: Default::default(), dense: Default::default(), lookup: Default::default(), rest: 0.0, branch: 0.0, get: 0.0, row: [0.0; WORDS.len()], transpose: 0.0, fresh: 0.0 };
+        let mut c = Self { dot: Default::default(), dense: Default::default(), lookup: Default::default(), step: Default::default(), rest: 0.0, branch: 0.0, get: 0.0, row: [0.0; WORDS.len()], transpose: 0.0, fresh: 0.0 };
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         // The first row twice: the first pass only warms up. Two runs differed by up to 45 % in exactly
         // the row measured first, and by under 10 % elsewhere (ledger/q1_prediction.md, round 3).
@@ -556,6 +560,13 @@ impl Costs {
                         y
                     });
                 }
+                let p = (bytes / (words * 8 + 32)).max(256);
+                let a = Matrix { rows: (0..p).map(|_| random(512, &mut seed)).collect(), cols: 512 };
+                let one = Matrix { rows: vec![random(512, &mut seed)], cols: 512 };
+                let x = Matrix { rows: (0..512).map(|_| random(words * 64, &mut seed)).collect(), cols: words * 64 };
+                let steps = p * 64;
+                let all = best(steps, || mul(&a, &x, 8)) * steps as f64;
+                c.step[b][w] = (all - best(1, || mul(&one, &x, 8))) / steps as f64;
             }
         }
         for (w, &words) in WORDS.iter().enumerate() {
@@ -617,7 +628,7 @@ impl Costs {
         let (entries, b) = ((1usize << group) - 1, bytes(width));
         let table = (entries + 1) * b;
         q.div_ceil(group) as f64 * (3.0 * entries as f64 * at(&self.lookup[1], width, table)
-            + p as f64 * at(&self.lookup[1], width, table + p * b))
+            + p as f64 * at(&self.step, width, table + p * b))
     }
 
     /// The better group for `mul`.
