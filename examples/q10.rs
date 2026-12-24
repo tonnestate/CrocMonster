@@ -203,7 +203,7 @@ fn score(tasks: &str, answers: &str) {
         let e = agg.entry((class.clone(), f[1].into())).or_default();
         e.0 += ok as u32;
         e.1 += 1;
-        e.2.push(f[2].parse().unwrap_or(f64::NAN));
+        e.2.push(f[2].replace(',', ".").parse().unwrap_or(f64::NAN));
     }
     let mut keys: Vec<_> = agg.keys().cloned().collect();
     keys.sort();
