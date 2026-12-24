@@ -12,6 +12,7 @@ pub mod ir;
 pub mod knowledge;
 pub mod linear;
 pub mod profile;
+pub mod startup;
 mod runs;
 pub mod store;
 pub mod symbol;
