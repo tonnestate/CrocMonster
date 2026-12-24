@@ -15,6 +15,7 @@ pub mod ir;
 #[cfg(unix)]
 pub mod knowledge;
 pub mod linear;
+pub mod pipeline;
 pub mod profile;
 pub mod select;
 pub mod startup;

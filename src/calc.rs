@@ -18,6 +18,12 @@ fn gcd(a: i128, b: i128) -> i128 {
     a
 }
 
+impl std::fmt::Display for Q {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if self.den == 1 { write!(f, "{}", self.num) } else { write!(f, "{}/{}", self.num, self.den) }
+    }
+}
+
 impl Q {
     fn new(num: i128, den: i128) -> Option<Self> {
         if den == 0 {
