@@ -5,6 +5,7 @@
 #![cfg_attr(not(unix), allow(dead_code))]
 
 pub mod atlas;
+pub mod calc;
 pub mod constraint;
 pub mod graph;
 pub mod ir;

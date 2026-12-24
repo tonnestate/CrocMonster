@@ -1,0 +1,141 @@
+//! Exact rational evaluation of an arithmetic expression given as text:
+//! `+ - * /`, parentheses, unary minus, decimal numbers. i128 numerator and
+//! denominator, every operation checked; `None` on syntax error, overflow or
+//! division by zero. Used when a model writes the formula and the machine
+//! computes it.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q {
+    pub num: i128,
+    pub den: i128,
+}
+
+fn gcd(a: i128, b: i128) -> i128 {
+    let (mut a, mut b) = (a.abs(), b.abs());
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+impl Q {
+    fn new(num: i128, den: i128) -> Option<Self> {
+        if den == 0 {
+            return None;
+        }
+        let g = gcd(num, den).max(1);
+        let s = if den < 0 { -1 } else { 1 };
+        Some(Q { num: s * num / g, den: s * den / g })
+    }
+    fn add(self, o: Q) -> Option<Q> {
+        Q::new(self.num.checked_mul(o.den)?.checked_add(o.num.checked_mul(self.den)?)?, self.den.checked_mul(o.den)?)
+    }
+    fn mul(self, o: Q) -> Option<Q> {
+        Q::new(self.num.checked_mul(o.num)?, self.den.checked_mul(o.den)?)
+    }
+    fn neg(self) -> Option<Q> {
+        Some(Q { num: self.num.checked_neg()?, den: self.den })
+    }
+    fn inv(self) -> Option<Q> {
+        Q::new(self.den, self.num)
+    }
+    pub fn integer(self) -> Option<i128> {
+        (self.den == 1).then_some(self.num)
+    }
+}
+
+/// Safe recursive-descent parser over a fixed grammar; nothing is executed.
+pub fn evaluate(text: &str) -> Option<Q> {
+    // "2 3" is not 23: digits separated only by blanks are a syntax error.
+    let (mut last_digit, mut gap) = (false, false);
+    for c in text.bytes() {
+        if c.is_ascii_whitespace() {
+            gap = true;
+            continue;
+        }
+        if c.is_ascii_digit() && last_digit && gap {
+            return None;
+        }
+        (last_digit, gap) = (c.is_ascii_digit(), false);
+    }
+    let b: Vec<u8> = text.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    let mut i = 0;
+    let v = expr(&b, &mut i, 0)?;
+    (i == b.len()).then_some(v)
+}
+
+fn expr(b: &[u8], i: &mut usize, depth: u32) -> Option<Q> {
+    if depth > 64 {
+        return None;
+    }
+    let mut v = term(b, i, depth)?;
+    while let Some(&c) = b.get(*i) {
+        if c != b'+' && c != b'-' {
+            break;
+        }
+        *i += 1;
+        let t = term(b, i, depth)?;
+        v = v.add(if c == b'+' { t } else { t.neg()? })?;
+    }
+    Some(v)
+}
+
+fn term(b: &[u8], i: &mut usize, depth: u32) -> Option<Q> {
+    let mut v = factor(b, i, depth)?;
+    while let Some(&c) = b.get(*i) {
+        if c != b'*' && c != b'/' {
+            break;
+        }
+        *i += 1;
+        let f = factor(b, i, depth)?;
+        v = v.mul(if c == b'*' { f } else { f.inv()? })?;
+    }
+    Some(v)
+}
+
+fn factor(b: &[u8], i: &mut usize, depth: u32) -> Option<Q> {
+    match *b.get(*i)? {
+        b'-' => {
+            *i += 1;
+            factor(b, i, depth + 1)?.neg()
+        }
+        b'(' => {
+            *i += 1;
+            let v = expr(b, i, depth + 1)?;
+            (b.get(*i) == Some(&b')')).then(|| *i += 1)?;
+            Some(v)
+        }
+        _ => {
+            let (mut num, mut den, mut frac, start) = (0i128, 1i128, false, *i);
+            while let Some(&c) = b.get(*i) {
+                match c {
+                    b'0'..=b'9' => {
+                        num = num.checked_mul(10)?.checked_add((c - b'0') as i128)?;
+                        if frac {
+                            den = den.checked_mul(10)?;
+                        }
+                    }
+                    b'.' | b',' if !frac => frac = true,
+                    _ => break,
+                }
+                *i += 1;
+            }
+            (*i > start).then_some(())?;
+            Q::new(num, den)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact() {
+        assert_eq!(evaluate("12*7 + 3*(5-2)").unwrap().integer(), Some(93));
+        assert_eq!(evaluate("1/3+1/6").unwrap(), Q { num: 1, den: 2 });
+        assert_eq!(evaluate("-(2.5*4)").unwrap().integer(), Some(-10));
+        assert_eq!(evaluate("1/0"), None);
+        assert_eq!(evaluate("2*(3"), None);
+        assert_eq!(evaluate("2 3"), None);
+    }
+}

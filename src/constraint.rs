@@ -105,6 +105,20 @@ impl Instance {
         Ok(r.rows().get(&Vec::new()).cloned().unwrap_or_else(S::zero))
     }
 
+    /// Number of satisfying assignments of all `vars` variables: the kernel
+    /// counts over the constrained ones, each free variable doubles it.
+    pub fn count(&self) -> Result<u128, Error> {
+        let mut used = vec![false; self.vars as usize];
+        for c in &self.constraints {
+            for v in c.scope() {
+                used[v as usize] = true;
+            }
+        }
+        let free = used.iter().filter(|u| !**u).count() as u32;
+        let c = self.count_support::<u128>(&[])?;
+        c.checked_mul(1u128.checked_shl(free).ok_or(Error::Overflow)?).ok_or(Error::Overflow)
+    }
+
     /// Decide, then rebuild a witness one variable at a time (one kernel call
     /// per constrained variable) and check it.
     pub fn solve(&self) -> Result<(Answer, Work), Error> {
@@ -177,6 +191,10 @@ mod tests {
             let inst = Instance { vars, constraints: cs };
             let (a, _) = inst.solve().unwrap();
             assert_eq!(matches!(a, Answer::Sat(_)), brute(&inst), "round {round}: {inst:?}");
+            let n = (0u64..1 << inst.vars)
+                .filter(|b| inst.check(&(0..inst.vars).map(|i| b >> i & 1 == 1).collect::<Vec<_>>()))
+                .count() as u128;
+            assert_eq!(inst.count().unwrap(), n, "count, round {round}");
         }
     }
 }
