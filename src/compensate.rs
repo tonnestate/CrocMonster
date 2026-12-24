@@ -26,6 +26,7 @@ pub struct Stats {
     pub states: usize,    // enumerated states reported by the contraction
     pub branches: usize,  // branching nodes (V28 Thm 5.13)
     pub phase: usize,     // rounds that found phase-cancellation equations (V28 Thm 5.15)
+    pub core: usize,      // blocks set aside by core reduction and lifted afterwards (V28 Thm 5.23)
 }
 
 fn rref(mut rows: Vec<Row>, n: usize) -> Option<(Vec<Row>, Vec<usize>)> {
@@ -370,6 +371,65 @@ pub fn count(inst: &Instance, max_states: usize) -> Option<(u128, Stats)> {
     count_rec(inst.vars as usize, eqs, pending, max_states, &mut stats).map(|c| (c, stats))
 }
 
+/// V28 Thm 5.23 (core reduction), greedy split. An option of a block is an affine hyperplane
+/// m.t = c of its local space contained in its support. A block moves from the core K to R when one
+/// option's linear part is independent of all forms of the other core blocks and of the options
+/// already in R. Returns (K, R with (block, m, c)).
+fn core_split(blocks: &[Block]) -> (Vec<usize>, Vec<(usize, usize, bool)>) {
+    fn insert(basis: &mut Vec<u128>, mut v: u128) -> bool {
+        for &b in basis.iter() {
+            v = v.min(v ^ b);
+        }
+        if v == 0 {
+            return false;
+        }
+        basis.push(v);
+        basis.sort_unstable_by(|a, b| b.cmp(a));
+        true
+    }
+    let mut in_k = vec![true; blocks.len()];
+    let mut r: Vec<(usize, usize, bool)> = Vec::new();
+    loop {
+        let mut moved = false;
+        for j in 0..blocks.len() {
+            if !in_k[j] {
+                continue;
+            }
+            let mut basis = Vec::new();
+            for (i, b) in blocks.iter().enumerate() {
+                if in_k[i] && i != j {
+                    b.forms.iter().for_each(|&f| {
+                        insert(&mut basis, f);
+                    });
+                }
+            }
+            for &(i, m, _) in &r {
+                insert(&mut basis, lin(&blocks[i], m));
+            }
+            let b = &blocks[j];
+            let pick = (1..1usize << b.vars.len())
+                .flat_map(|m| [(m, false), (m, true)])
+                .find(|&(m, c)| {
+                    (0..b.sup.len()).all(|t| b.sup[t] || ((m & t).count_ones() & 1 == 1) != c)
+                        && insert(&mut basis.clone(), lin(b, m))
+                });
+            if let Some((m, c)) = pick {
+                in_k[j] = false;
+                r.push((j, m, c));
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    ((0..blocks.len()).filter(|&i| in_k[i]).collect(), r)
+}
+
+fn lin(b: &Block, m: usize) -> u128 {
+    (0..b.forms.len()).filter(|i| m >> i & 1 == 1).fold(0, |a, i| a ^ b.forms[i])
+}
+
 fn solve_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, stats: &mut Stats) -> Option<Option<Vec<bool>>> {
     if stats.branches > MAX_BRANCHES {
         return None;
@@ -378,6 +438,28 @@ fn solve_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, stats: &mut 
         Reduced::Unsat => Some(None),
         Reduced::Open { x0, blocks, .. } if blocks.is_empty() => Some(Some(x0)),
         Reduced::Open { x0, blocks, .. } => {
+            let (k, r) = core_split(&blocks);
+            if !r.is_empty() {
+                // V28 Thm 5.23: SAT(F) iff SAT(core); a core witness lifts by one elimination
+                stats.core += r.len();
+                let core: Vec<Constraint> = k.iter().map(|&i| blocks[i].c.clone()).collect();
+                let Some(x) = solve_rec(n, eqs.clone(), core, stats)? else { return Some(None) };
+                let mut lift = eqs;
+                for &i in &k {
+                    for &v in &blocks[i].vars {
+                        lift.push(row(n, &[v], x[v as usize]));
+                    }
+                }
+                for (i, m, c) in r {
+                    let vs: Vec<u32> = (0..blocks[i].vars.len()).filter(|b| m >> b & 1 == 1).map(|b| blocks[i].vars[b]).collect();
+                    let rhs = vs.iter().fold(c, |a, &v| a ^ x0[v as usize]);
+                    lift.push(row(n, &vs, rhs));
+                }
+                return match reduce(n, &mut lift, Vec::new(), stats)? {
+                    Reduced::Open { x0, .. } => Some(Some(x0)),
+                    Reduced::Unsat => unreachable!("V28 Lemma 5.22: independent options are consistent"),
+                };
+            }
             stats.branches += 1;
             for (e, p) in branch(n, &eqs, blocks, &x0) {
                 if let Some(x) = solve_rec(n, e, p, stats)? {
@@ -422,7 +504,7 @@ mod tests {
             s ^= s << 17;
             s % m
         };
-        let (mut done, mut absorbed, mut branched, mut phase) = (0, 0, 0, 0);
+        let (mut done, mut absorbed, mut branched, mut phase, mut core) = (0, 0, 0, 0, 0);
         for _ in 0..2000 {
             let n = 3 + rnd(10) as u32;
             let mut cs = Vec::new();
@@ -451,10 +533,12 @@ mod tests {
                     phase += st.phase;
                 }
             }
-            if let Some((x, _)) = solve(&inst) {
+            if let Some((x, st)) = solve(&inst) {
                 assert_eq!(x.is_some(), brute > 0, "{inst:?}");
+                core += st.core;
             }
         }
         assert!(done > 3800 && absorbed > 0 && branched > 0 && phase > 0, "done {done} absorbed {absorbed} branched {branched} phase {phase}");
+        assert!(core > 0, "core reduction (V28 Thm 5.23) never applied");
     }
 }
