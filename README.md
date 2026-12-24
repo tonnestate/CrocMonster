@@ -263,6 +263,8 @@ One run per prompt; evidence, not a general claim:
 - **Capability reuse:** 20/24 correct with 20 model calls instead of 48, 0 errors.
 - **Limitation:** all four failures were grammar failures in one family; the parser now accepts the model's Boolean syntax. Detection of a wrong but well-formed formalisation has not been measured yet.
 
+The answer path is a library function (`src/pipeline.rs`, CLI `examples/croc.rs`): stored capability first, otherwise two checked formalisations, then the confirmed template is stored. Example: after the Q10-2 run, a new coat-price task with unseen numbers was answered from the stored capability in about 1 ms without a model call. Through the model it takes about 100 s. A Q10-3 set with deliberately confusable wording measures whether the second formalisation catches misreadings.
+
 ### Q11 — Exact procedures from the PNP-001 corpus
 
 `src/select.rs` chooses the exact procedure from the structure of a Boolean constraint instance before execution:
@@ -277,6 +279,7 @@ Every witness is checked.
 - **Exact defect elimination:** locally empty, full or affine constraints are absorbed into the parity space.
 - **Primal/dual contraction:** the remainder is counted on the smaller of image and kernel.
 - **Affine branching:** used where the contraction would be too large. It decides with a witness in polynomial space.
+- **Phase cancellation:** combinations of two-variable defects whose quadratic parts cancel yield affine equations valid on every solution. This passes the barrier of purely affine local rules.
 
 The implementation agrees with brute force on 4000 random counts and 2000 random decisions. On 90 generated instances (n ≤ 120) it agrees with the kernel, the selector and a DPLL baseline on every instance.
 

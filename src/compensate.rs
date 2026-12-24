@@ -25,6 +25,7 @@ pub struct Stats {
     pub blocks: usize,    // residual local factors
     pub states: usize,    // enumerated states reported by the contraction
     pub branches: usize,  // branching nodes (V28 Thm 5.13)
+    pub phase: usize,     // rounds that found phase-cancellation equations (V28 Thm 5.15)
 }
 
 fn rref(mut rows: Vec<Row>, n: usize) -> Option<(Vec<Row>, Vec<usize>)> {
@@ -178,6 +179,22 @@ fn reduce(n: usize, eqs: &mut Vec<Row>, mut pending: Vec<Constraint>, stats: &mu
             }
             blocks.push(Block { c, vars, forms: basis.iter().map(|e| e.1).collect(), sup });
         }
+        if !changed {
+            // phase cancellation (V28 Thm 5.15): affine members of the span of the rank-2 defects
+            let free: Vec<usize> = (0..n).filter(|&i| pr[i] == usize::MAX).collect();
+            match phase_equations(d, &blocks) {
+                None => return Some(Reduced::Unsat),
+                Some(found) if !found.is_empty() => {
+                    for (lin, c) in found {
+                        let vs: Vec<u32> = (0..d).filter(|&i| lin >> i & 1 == 1).map(|i| free[i] as u32).collect();
+                        eqs.push(row(n, &vs, c));
+                    }
+                    stats.phase += 1;
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
         if changed {
             pending = blocks.into_iter().map(|b| b.c).collect();
             continue;
@@ -185,6 +202,71 @@ fn reduce(n: usize, eqs: &mut Vec<Row>, mut pending: Vec<Constraint>, stats: &mu
         let x0 = (0..n).map(|i| param[i].0).collect();
         return Some(Reduced::Open { d, x0, blocks });
     }
+}
+
+/// V28 Thm 5.15 (phase cancellation is exact): every defect with one forbidden point on two forms
+/// f, g is the product q = (f.z + a + 1)(g.z + b + 1), and q = 0 on Sol. A combination of such
+/// products whose quadratic part cancels is an affine function vanishing on Sol. Returns the
+/// equations lin.z = c found this way; None when the constant 1 is among them (UNSAT).
+fn phase_equations(d: usize, blocks: &[Block]) -> Option<Vec<(u128, bool)>> {
+    let words = (d * d).div_ceil(64).max(1);
+    let mut rows: Vec<(Vec<u64>, u128, bool)> = Vec::new();
+    for b in blocks {
+        let pts: Vec<usize> = (0..b.sup.len()).filter(|&t| b.sup[t]).collect();
+        if b.forms.len() != 2 || pts.len() != 3 {
+            continue;
+        }
+        let t0 = (0..4).find(|t| !b.sup[*t]).unwrap();
+        let (f, g) = (b.forms[0], b.forms[1]);
+        let (a, bb) = (t0 & 1 == 0, t0 & 2 == 0); // a + 1 and b + 1
+        let mut quad = vec![0u64; words];
+        let mut lin = 0u128;
+        for i in (0..d).filter(|i| f >> i & 1 == 1) {
+            for k in (0..d).filter(|k| g >> k & 1 == 1) {
+                if i == k {
+                    lin ^= 1 << i; // z_i^2 = z_i
+                } else {
+                    let (lo, hi) = (i.min(k), i.max(k));
+                    let bit = lo * d + hi;
+                    quad[bit / 64] ^= 1 << (bit % 64);
+                }
+            }
+        }
+        if bb {
+            lin ^= f;
+        }
+        if a {
+            lin ^= g;
+        }
+        rows.push((quad, lin, a && bb));
+    }
+    // eliminate the quadratic part; rows that become zero there are affine members
+    let mut r = 0;
+    for col in 0..d * d {
+        let (w, m) = (col / 64, 1u64 << (col % 64));
+        let Some(p) = (r..rows.len()).find(|&i| rows[i].0[w] & m != 0) else { continue };
+        rows.swap(r, p);
+        let pr = rows[r].clone();
+        for (i, row) in rows.iter_mut().enumerate() {
+            if i != r && row.0[w] & m != 0 {
+                row.0.iter_mut().zip(&pr.0).for_each(|(x, y)| *x ^= y);
+                row.1 ^= pr.1;
+                row.2 ^= pr.2;
+            }
+        }
+        r += 1;
+    }
+    let mut out = Vec::new();
+    for (_, lin, c) in &rows[r..] {
+        if *lin == 0 {
+            if *c {
+                return None;
+            }
+            continue;
+        }
+        out.push((*lin, *c));
+    }
+    Some(out)
 }
 
 /// Disjoint affine pieces of a block's support (V28 Thm 5.13 branching, generalised to rank 3).
@@ -324,6 +406,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phase_cancellation_example() {
+        // V28 Thm 5.15 example: not(x and y) and not(!x and !y) gives x + y = 1 without branching
+        let inst = Instance { vars: 3, constraints: vec![Constraint::Clause(vec![(0, false), (1, false)]), Constraint::Clause(vec![(0, true), (1, true)])] };
+        let (c, st) = count(&inst, 1 << 10).unwrap();
+        assert_eq!((c, st.phase, st.blocks), (4, 1, 0));
+    }
+
+    #[test]
     fn agrees_with_brute_force() {
         let mut s = 0x9e3779b97f4a7c15u64;
         let mut rnd = |m: u64| {
@@ -332,7 +422,7 @@ mod tests {
             s ^= s << 17;
             s % m
         };
-        let (mut done, mut absorbed, mut branched) = (0, 0, 0);
+        let (mut done, mut absorbed, mut branched, mut phase) = (0, 0, 0, 0);
         for _ in 0..2000 {
             let n = 3 + rnd(10) as u32;
             let mut cs = Vec::new();
@@ -358,12 +448,13 @@ mod tests {
                     done += 1;
                     absorbed += st.absorbed;
                     branched += st.branches;
+                    phase += st.phase;
                 }
             }
             if let Some((x, _)) = solve(&inst) {
                 assert_eq!(x.is_some(), brute > 0, "{inst:?}");
             }
         }
-        assert!(done > 3800 && absorbed > 0 && branched > 0, "done {done} absorbed {absorbed} branched {branched}");
+        assert!(done > 3800 && absorbed > 0 && branched > 0 && phase > 0, "done {done} absorbed {absorbed} branched {branched} phase {phase}");
     }
 }

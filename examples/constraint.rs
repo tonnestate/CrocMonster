@@ -193,7 +193,7 @@ fn run(family: &str, size: u32, seed: u64, inst: &Instance, timeout: f64) {
     let t = Instant::now();
     eprintln!("{family} {size} {seed} comp-count");
     // same gate as select::count: compensation only with a parity part (clause-only branching measured slow)
-    let parity = inst.constraints.iter().any(|c| !matches!(c, Constraint::Clause(_)));
+    let parity = std::env::var_os("COMP_ALL").is_some() || inst.constraints.iter().any(|c| !matches!(c, Constraint::Clause(_)));
     let pc = parity.then(|| crocmonster::compensate::count(inst, std::env::var("COMP_STATES").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 10))).flatten();
     let tpc = t.elapsed().as_secs_f64();
     if let (Ok(a), Some((b, _))) = (&kc, &pc) {
