@@ -196,6 +196,30 @@ impl Capabilities {
         )))
     }
 
+    /// Stores an arbitrary text capability (e.g. a CrocFormal template),
+    /// hex-encoded so any byte is allowed; the class is a hash of the input class.
+    pub fn put_text(&mut self, class_text: &str, payload: &str, domain: &str, evidence: &str) -> Result<String, String> {
+        let class = blake3::hash(class_text.as_bytes()).to_hex().to_string();
+        if ![domain, evidence].iter().all(|s| plain(s)) {
+            return Err("text outside the allowed character set".into());
+        }
+        let hex: String = payload.bytes().map(|b| format!("{b:02x}")).collect();
+        let e = |r: Result<_, rustedduck::database::DatabaseError>| r.map(|_| ()).map_err(|x| format!("{x:?}"));
+        e(self.db.execute(&format!("DELETE FROM croc_capability WHERE class='{class}'")))?;
+        e(self.db.execute(&format!("INSERT INTO croc_capability VALUES('{class}','{hex}','{domain}','{evidence}')")))?;
+        Ok(class)
+    }
+
+    pub fn get_text(&mut self, class_text: &str) -> Option<(String, String)> {
+        let class = blake3::hash(class_text.as_bytes()).to_hex().to_string();
+        let r = self.db.execute(&format!("SELECT formula, domain FROM croc_capability WHERE class='{class}'")).ok()?;
+        let rustedduck::database::ResultSet::Rows { rows, .. } = r else { return None };
+        let [row] = rows.as_slice() else { return None };
+        let [rustedduck::database::Value::Text(f), rustedduck::database::Value::Text(d)] = row.as_slice() else { return None };
+        let bytes: Option<Vec<u8>> = (0..f.len()).step_by(2).map(|i| u8::from_str_radix(f.get(i..i + 2)?, 16).ok()).collect();
+        Some((String::from_utf8(bytes?).ok()?, d.to_string()))
+    }
+
     pub fn get(&mut self, class: &str) -> Option<(Formula, String)> {
         if !plain(class) {
             return None;
@@ -219,6 +243,19 @@ impl Capabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_capability_round_trip() {
+        let dir = std::env::temp_dir().join(format!("croc-cap-{}", std::process::id()));
+        let mut c = Capabilities::open(&dir).unwrap();
+        let tpl = "v0=$0*(100-$1)/100;answer=v0+$2 count[a,b]{or(a,!b)}";
+        c.put_text("Ein Mantel kostet # Euro", tpl, "formal", "agreed 2 instances").unwrap();
+        assert_eq!(c.get_text("Ein Mantel kostet # Euro").unwrap().0, tpl);
+        assert!(c.get_text("other").is_none());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&dir);
+    }
 
     #[test]
     fn recovers_ab_plus_3c_with_two_wrong_rows() {

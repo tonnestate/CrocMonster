@@ -66,6 +66,8 @@ Correctness is a hard constraint. Optimisation decisions must account for discov
 | Q3 | Exact computation reuse demonstrated on synthetic workloads; independent audit pending |
 | Q4 | Real CPU inference acceleration demonstrated on Broadwell; follow-up optimisation and independent validation ongoing |
 | Q5 | CPU-native low-rank adaptation and adapter recombination; research authorised, results pending |
+| Q10 | System intelligence: formalise multistage tasks, check the formalisation, reuse checked formal capabilities instead of model calls; first results below |
+| Q11 | Transfer of exact procedures from the PNP-001 corpus; first transfer (parity compensation) implemented and measured |
 | Cross-cutting | Evolutionary mathematical optimisation and verified strategy reuse; research direction |
 
 ## Historical development status — 23 December 2026
@@ -244,6 +246,44 @@ The proposed cross-cutting research direction extends the existing architecture 
 The objective is to discover, compose and verify transformations across mathematical expressions, algorithms, representations, persistent storage, memory and processor execution. Exact transformations require verified semantic equivalence; approximate transformations require explicit error and quality criteria. Search, verification and persistence costs must be included in amortisation decisions. SHAP may help prioritise candidates but is not a correctness proof.
 
 Reuse existing Rust implementations and CrocMonster capabilities rather than creating duplicate optimisation engines. The integrated evolutionary search loop, cross-level automatic discovery and neural knowledge extraction remain research objectives, not implemented capabilities. No scientific novelty is claimed for the established constituent methods.
+
+### Q10 — Formalise, check, reuse (24 December 2026)
+
+The local reference model (Qwen3.6-35B-A3B, IQ3_XXS, CPU only) writes a short formal program for a task; CrocMonster evaluates it exactly (`src/calc.rs`, `src/formal.rs`: rational arithmetic, named stages, counting over Boolean constraints). Unused stages are removed before execution. A coverage check requires every number of the task text to be used. Two independently prompted formalisations must agree, and a randomised identity test decides whether two formalisations are the same computation. An accepted formalisation becomes a template stored as a capability. Later tasks with the same structure are then answered without a model call.
+
+One run per prompt; evidence, not a general claim:
+
+| Set | Direct model answer | Via formal program |
+|---|---|---|
+| Q10-1 arithmetic (10) | 6/10 | 10/10 |
+| Q10-1 logic (10) | 2/10 | 10/10 |
+| Q10-2 multistage word problems (24, six families) | 0/24 | 20/24 |
+
+- **Dual check on Q10-2:** 16 answers accepted, 0 of them wrong.
+- **Capability reuse:** 20/24 correct with 20 model calls instead of 48, 0 errors.
+- **Limitation:** all four failures were grammar failures in one family; the parser now accepts the model's Boolean syntax. Detection of a wrong but well-formed formalisation has not been measured yet.
+
+### Q11 — Exact procedures from the PNP-001 corpus
+
+`src/select.rs` chooses the exact procedure from the structure of a Boolean constraint instance before execution:
+- closure classes: constant, affine (Gaussian elimination), bijunctive (2-SAT), Horn and dual-Horn;
+- then parity compensation;
+- then the general factor kernel.
+
+Every witness is checked.
+
+`src/compensate.rs` transfers proved results of the earlier constraint research:
+- **Parity space minus defects:** the solution set is the parity space minus affine defects.
+- **Exact defect elimination:** locally empty, full or affine constraints are absorbed into the parity space.
+- **Primal/dual contraction:** the remainder is counted on the smaller of image and kernel.
+- **Affine branching:** used where the contraction would be too large. It decides with a witness in polynomial space.
+
+The implementation agrees with brute force on 4000 random counts and 2000 random decisions. On 90 generated instances (n ≤ 120) it agrees with the kernel, the selector and a DPLL baseline on every instance.
+
+Measured effect (medians, one host, one run per instance):
+- **Parity-structured families:** select time fell about 95× (Tseitin plus one-in-three constraints) and about 8× (random one-in-three) against the previous kernel route.
+- **Tseitin UNSAT:** decided in about 40 µs, where the DPLL baseline times out after 30 s.
+- **Pure clause instances:** compensation is slower than the kernel, so it is used only when a parity part exists.
 
 ## Documentation
 

@@ -1,0 +1,367 @@
+//! Exact counting by defect compensation over the parity space (PNP-001 T269/T271, transferred).
+//!
+//! Sol(F) = A \ U B_j: A is the affine space cut out by every XOR constraint (and the parity part of
+//! every exact-one constraint); each remaining constraint only removes points of A. Two steps:
+//!   1. Local absorption (T271.1 R0/R1/R-empty, generalised): a constraint whose support on A,
+//!      seen through at most three independent coordinates, is empty (UNSAT), full (drop it) or
+//!      an affine subspace (move its equations into A and recompute). Each step keeps Sol(F) exact.
+//!   2. Contraction (T271.2): #F = sum over z of prod_j w_j(L_j z), enumerated on the smaller of
+//!      im L and ker L^T by RustedDuck's gf2 contraction.
+//! Returns None when the instance is outside the representation (dim A > 128, a constraint of
+//! local rank > 3, or the state budget); the caller then falls back to another exact route.
+
+use crate::constraint::{Constraint, Instance};
+use rustedduck::gf2::{contract_adaptive, BinaryWeight, Gf2Error};
+
+type Row = (Vec<u64>, bool);
+
+/// Branching-node budget; beyond it the caller falls back to another exact route.
+pub const MAX_BRANCHES: usize = 1 << 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub dim: usize,       // dim A after absorption = width of the contraction
+    pub absorbed: usize,  // constraints moved into A or dropped
+    pub blocks: usize,    // residual local factors
+    pub states: usize,    // enumerated states reported by the contraction
+    pub branches: usize,  // branching nodes (V28 Thm 5.13)
+}
+
+fn rref(mut rows: Vec<Row>, n: usize) -> Option<(Vec<Row>, Vec<usize>)> {
+    let mut piv = Vec::new();
+    let mut r = 0;
+    for col in 0..n {
+        let (w, b) = (col / 64, 1u64 << (col % 64));
+        let Some(p) = (r..rows.len()).find(|&i| rows[i].0[w] & b != 0) else { continue };
+        rows.swap(r, p);
+        let pr = rows[r].clone();
+        for (i, row) in rows.iter_mut().enumerate() {
+            if i != r && row.0[w] & b != 0 {
+                row.0.iter_mut().zip(&pr.0).for_each(|(x, y)| *x ^= y);
+                row.1 ^= pr.1;
+            }
+        }
+        piv.push(col);
+        r += 1;
+    }
+    if rows[r..].iter().any(|row| row.1) {
+        return None;
+    }
+    rows.truncate(r);
+    Some((rows, piv))
+}
+
+fn row(n: usize, vars: &[u32], rhs: bool) -> Row {
+    let mut v = vec![0u64; n.div_ceil(64)];
+    for &i in vars {
+        v[i as usize / 64] ^= 1 << (i % 64);
+    }
+    (v, rhs)
+}
+
+/// Local factors: each is a list of variables and a predicate on their values.
+fn locals(c: &Constraint) -> Vec<Constraint> {
+    match c {
+        Constraint::Xor(..) => vec![],
+        Constraint::ExactOne(v) if v.len() <= 2 => vec![],
+        // parity 1 is in A; "exactly one" then means "no two are true"
+        Constraint::ExactOne(v) => (0..v.len())
+            .flat_map(|i| (i + 1..v.len()).map(move |j| (i, j)))
+            .map(|(i, j)| Constraint::Clause(vec![(v[i], false), (v[j], false)]))
+            .collect(),
+        Constraint::Clause(_) => vec![c.clone()],
+    }
+}
+
+fn affine_support(s: &[bool]) -> bool {
+    let pts: Vec<usize> = (0..s.len()).filter(|&t| s[t]).collect();
+    pts.iter().all(|&a| pts.iter().all(|&b| pts.iter().all(|&c| s[a ^ b ^ c])))
+}
+
+struct Block {
+    c: Constraint,
+    vars: Vec<u32>, // basis variables (at most 3), t_b = x_{vars[b]} + c_{vars[b]}
+    forms: Vec<u128>,
+    sup: Vec<bool>,
+}
+
+enum Reduced {
+    Unsat,
+    Open { d: usize, x0: Vec<bool>, blocks: Vec<Block> },
+}
+
+fn span_mask(basis: &[(u32, u128)], f: u128) -> Option<usize> {
+    (0..1usize << basis.len())
+        .find(|&m| basis.iter().enumerate().fold(0u128, |a, (b, e)| if m >> b & 1 == 1 { a ^ e.1 } else { a }) == f)
+}
+
+/// Equations (over x) of the affine hull of the points `pts` of a block's local space.
+fn hull_eqs(n: usize, pts: &[usize], r: usize, vars: &[u32], c: &dyn Fn(u32) -> bool) -> Vec<Row> {
+    let t0 = pts[0];
+    (1..1usize << r)
+        .filter(|&m| pts.iter().all(|&t| (m & t).count_ones() & 1 == (m & t0).count_ones() & 1))
+        .map(|m| {
+            let vs: Vec<u32> = (0..r).filter(|b| m >> b & 1 == 1).map(|b| vars[b]).collect();
+            let rhs = ((m & t0).count_ones() & 1 == 1) ^ vs.iter().fold(false, |a, &v| a ^ c(v));
+            row(n, &vs, rhs)
+        })
+        .collect()
+}
+
+/// Absorb locally empty/full/affine constraints into A until none applies (T271.1 generalised).
+/// None: outside the representation (dim A > 128 or local rank > 3).
+fn reduce(n: usize, eqs: &mut Vec<Row>, mut pending: Vec<Constraint>, stats: &mut Stats) -> Option<Reduced> {
+    loop {
+        let Some((rows, piv)) = rref(eqs.clone(), n) else { return Some(Reduced::Unsat) };
+        let d = n - piv.len();
+        if d > 128 {
+            return None;
+        }
+        let mut pr = vec![usize::MAX; n];
+        piv.iter().enumerate().for_each(|(r, &c)| pr[c] = r);
+        let mut fidx = vec![0usize; n];
+        let mut k = 0;
+        for i in 0..n {
+            if pr[i] == usize::MAX {
+                fidx[i] = k;
+                k += 1;
+            }
+        }
+        // x_i = c_i + form_i . z
+        let param: Vec<(bool, u128)> = (0..n)
+            .map(|i| match pr[i] {
+                usize::MAX => (false, 1u128 << fidx[i]),
+                r => {
+                    let f = (0..n)
+                        .filter(|&j| j != i && pr[j] == usize::MAX && rows[r].0[j / 64] >> (j % 64) & 1 == 1)
+                        .fold(0u128, |f, j| f | 1u128 << fidx[j]);
+                    (rows[r].1, f)
+                }
+            })
+            .collect();
+        let cv = |v: u32| param[v as usize].0;
+        let mut blocks = Vec::new();
+        let mut changed = false;
+        for c in pending.drain(..) {
+            let Constraint::Clause(lits) = &c else { unreachable!() };
+            let mut basis: Vec<(u32, u128)> = Vec::new();
+            for &(v, _) in lits {
+                if span_mask(&basis, param[v as usize].1).is_none() {
+                    basis.push((v, param[v as usize].1));
+                }
+            }
+            if basis.len() > 3 {
+                return None;
+            }
+            let r = basis.len();
+            let coef: Vec<usize> = lits.iter().map(|&(v, _)| span_mask(&basis, param[v as usize].1).unwrap()).collect();
+            // t_b is the value of basis form b, so x_v = c_v + parity(m & t)
+            let sup: Vec<bool> = (0..1usize << r)
+                .map(|t| lits.iter().zip(&coef).any(|(&(v, pos), &m)| (cv(v) ^ ((m & t).count_ones() & 1 == 1)) == pos))
+                .collect();
+            let pts: Vec<usize> = (0..sup.len()).filter(|&t| sup[t]).collect();
+            let vars: Vec<u32> = basis.iter().map(|e| e.0).collect();
+            if pts.is_empty() {
+                return Some(Reduced::Unsat);
+            }
+            if pts.len() == sup.len() {
+                stats.absorbed += 1;
+                continue;
+            }
+            if affine_support(&sup) {
+                eqs.extend(hull_eqs(n, &pts, r, &vars, &cv));
+                stats.absorbed += 1;
+                changed = true;
+                continue;
+            }
+            blocks.push(Block { c, vars, forms: basis.iter().map(|e| e.1).collect(), sup });
+        }
+        if changed {
+            pending = blocks.into_iter().map(|b| b.c).collect();
+            continue;
+        }
+        let x0 = (0..n).map(|i| param[i].0).collect();
+        return Some(Reduced::Open { d, x0, blocks });
+    }
+}
+
+/// Disjoint affine pieces of a block's support (V28 Thm 5.13 branching, generalised to rank 3).
+fn pieces(pts: Vec<usize>, r: usize, j: usize, out: &mut Vec<Vec<usize>>) {
+    if pts.is_empty() {
+        return;
+    }
+    let mut s = vec![false; 1 << r];
+    pts.iter().for_each(|&t| s[t] = true);
+    if affine_support(&s) || j >= r {
+        out.push(pts);
+        return;
+    }
+    let (p1, p0): (Vec<usize>, Vec<usize>) = pts.into_iter().partition(|&t| t >> j & 1 == 1);
+    pieces(p1, r, j + 1, out);
+    pieces(p0, r, j + 1, out);
+}
+
+fn branch(n: usize, eqs: &[Row], blocks: Vec<Block>, x0: &[bool]) -> Vec<(Vec<Row>, Vec<Constraint>)> {
+    // fewest pieces first: rank-2 defects give the Fibonacci recurrence of V28 Thm 5.13
+    let mut best = (usize::MAX, 0, Vec::new());
+    for (i, b) in blocks.iter().enumerate() {
+        let mut out = Vec::new();
+        pieces((0..b.sup.len()).filter(|&t| b.sup[t]).collect(), b.vars.len(), 0, &mut out);
+        if out.len() < best.0 {
+            best = (out.len(), i, out);
+        }
+    }
+    let (_, i, ps) = best;
+    let vars = blocks[i].vars.clone();
+    let rest: Vec<Constraint> = blocks.into_iter().enumerate().filter(|(j, _)| *j != i).map(|(_, b)| b.c).collect();
+    let cv = |v: u32| x0[v as usize];
+    ps.iter()
+        .map(|p| {
+            let mut e = eqs.to_vec();
+            e.extend(hull_eqs(n, p, vars.len(), &vars, &cv));
+            (e, rest.clone())
+        })
+        .collect()
+}
+
+fn start(inst: &Instance) -> (Vec<Row>, Vec<Constraint>) {
+    let n = inst.vars as usize;
+    let eqs = inst
+        .constraints
+        .iter()
+        .filter_map(|c| match c {
+            Constraint::Xor(v, p) => Some(row(n, v, *p)),
+            Constraint::ExactOne(v) => Some(row(n, v, true)),
+            Constraint::Clause(_) => None,
+        })
+        .collect();
+    (eqs, inst.constraints.iter().flat_map(locals).collect())
+}
+
+fn count_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, max_states: usize, stats: &mut Stats) -> Option<u128> {
+    if stats.branches > MAX_BRANCHES {
+        return None;
+    }
+    match reduce(n, &mut eqs, pending, stats)? {
+        Reduced::Unsat => Some(0),
+        Reduced::Open { d, blocks, .. } if blocks.is_empty() => (d < 128).then(|| 1u128 << d),
+        Reduced::Open { d, x0, blocks } => {
+            let tables: Vec<Vec<u128>> = blocks.iter().map(|b| b.sup.iter().map(|&s| s as u128).collect()).collect();
+            let w: Vec<BinaryWeight> =
+                blocks.iter().zip(&tables).map(|(b, t)| BinaryWeight { forms: &b.forms, weights: t }).collect();
+            // gf2::contract stacks all forms into one u128 coordinate space: more than 128 forms
+            // is a representation limit, handled like an exceeded state budget (branch first)
+            let k: usize = blocks.iter().map(|b| b.forms.len()).sum();
+            let res = if k > 128 { Err(Gf2Error::StateBudget) } else { contract_adaptive(d, &w, max_states) };
+            match res {
+                Ok(res) => {
+                    stats.dim = stats.dim.max(d);
+                    stats.blocks += blocks.len();
+                    stats.states += res.result.states;
+                    Some(res.result.value)
+                }
+                Err(Gf2Error::StateBudget) => {
+                    stats.branches += 1;
+                    let mut total = 0u128;
+                    for (e, p) in branch(n, &eqs, blocks, &x0) {
+                        total = total.checked_add(count_rec(n, e, p, max_states, stats)?)?;
+                    }
+                    Some(total)
+                }
+                Err(e) => {
+                    if std::env::var_os("COMP_DEBUG").is_some() {
+                        eprintln!("contract error {e:?} d={d} blocks={}", blocks.len());
+                    }
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Exact count. Contraction (T271.2) where it fits `max_states`, otherwise branching (V28 Thm 5.13).
+pub fn count(inst: &Instance, max_states: usize) -> Option<(u128, Stats)> {
+    let (eqs, pending) = start(inst);
+    let mut stats = Stats::default();
+    count_rec(inst.vars as usize, eqs, pending, max_states, &mut stats).map(|c| (c, stats))
+}
+
+fn solve_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, stats: &mut Stats) -> Option<Option<Vec<bool>>> {
+    if stats.branches > MAX_BRANCHES {
+        return None;
+    }
+    match reduce(n, &mut eqs, pending, stats)? {
+        Reduced::Unsat => Some(None),
+        Reduced::Open { x0, blocks, .. } if blocks.is_empty() => Some(Some(x0)),
+        Reduced::Open { x0, blocks, .. } => {
+            stats.branches += 1;
+            for (e, p) in branch(n, &eqs, blocks, &x0) {
+                if let Some(x) = solve_rec(n, e, p, stats)? {
+                    return Some(Some(x));
+                }
+            }
+            Some(None)
+        }
+    }
+}
+
+/// Exact decision with witness by depth-first branching (V28 Thm 5.13), polynomial space.
+/// Some(None) = UNSAT; None = outside the representation.
+pub fn solve(inst: &Instance) -> Option<(Option<Vec<bool>>, Stats)> {
+    let (eqs, pending) = start(inst);
+    let mut stats = Stats::default();
+    let r = solve_rec(inst.vars as usize, eqs, pending, &mut stats)?;
+    if let Some(x) = &r {
+        assert!(inst.check(x), "compensate witness fails check");
+    }
+    Some((r, stats))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agrees_with_brute_force() {
+        let mut s = 0x9e3779b97f4a7c15u64;
+        let mut rnd = |m: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % m
+        };
+        let (mut done, mut absorbed, mut branched) = (0, 0, 0);
+        for _ in 0..2000 {
+            let n = 3 + rnd(10) as u32;
+            let mut cs = Vec::new();
+            for _ in 0..1 + rnd(2 * n as u64) {
+                let k = 1 + rnd(3) as usize;
+                let mut v: Vec<u32> = (0..k).map(|_| rnd(n as u64) as u32).collect();
+                v.sort_unstable();
+                v.dedup();
+                cs.push(match rnd(3) {
+                    0 => Constraint::Xor(v, rnd(2) == 1),
+                    1 => Constraint::ExactOne(v),
+                    _ => Constraint::Clause(v.iter().map(|&x| (x, rnd(2) == 1)).collect()),
+                });
+            }
+            let inst = Instance { vars: n, constraints: cs };
+            let brute = (0u64..1 << n)
+                .filter(|b| inst.check(&(0..n).map(|i| b >> i & 1 == 1).collect::<Vec<_>>()))
+                .count() as u128;
+            // tiny budget forces the branching path on a share of the instances
+            for budget in [1usize << 20, 2] {
+                if let Some((c, st)) = count(&inst, budget) {
+                    assert_eq!(c, brute, "{inst:?}");
+                    done += 1;
+                    absorbed += st.absorbed;
+                    branched += st.branches;
+                }
+            }
+            if let Some((x, _)) = solve(&inst) {
+                assert_eq!(x.is_some(), brute > 0, "{inst:?}");
+            }
+        }
+        assert!(done > 3800 && absorbed > 0 && branched > 0, "done {done} absorbed {absorbed} branched {branched}");
+    }
+}

@@ -6,7 +6,9 @@
 
 pub mod atlas;
 pub mod calc;
+pub mod compensate;
 pub mod constraint;
+pub mod formal;
 pub mod graph;
 pub mod ir;
 /// RustedDuck's durable version store exists on Unix only so far.
@@ -14,6 +16,7 @@ pub mod ir;
 pub mod knowledge;
 pub mod linear;
 pub mod profile;
+pub mod select;
 pub mod startup;
 mod runs;
 pub mod store;

@@ -5,6 +5,7 @@
 //! here (see ledger/q11_t6_constraint_prereg.md).
 
 use crocmonster::constraint::{Answer, Constraint, Instance};
+use crocmonster::select;
 use std::time::Instant;
 
 struct Rng(u64);
@@ -152,16 +153,28 @@ fn dpll(n: usize, cls: &[Vec<i32>], deadline: Instant, nodes: &mut u64) -> Resul
 
 fn run(family: &str, size: u32, seed: u64, inst: &Instance, timeout: f64) {
     let t = Instant::now();
-    let kernel = inst.solve().expect("kernel");
+    eprintln!("{family} {size} {seed} kernel-solve");
+    // the RustedDuck kernel exhausts memory on horn3 n >= 60 (16 GB observed 2026-12-24): skip it there
+    let skip = family == "horn3" && size > 40;
+    let kernel = (!skip).then(|| inst.solve().expect("kernel"));
     let tk = t.elapsed().as_secs_f64();
-    let (ka, work) = kernel;
-    let kname = match &ka {
-        Answer::Sat(x) => { assert!(inst.check(x)); "SAT" }
-        Answer::Unsat => "UNSAT",
+    let calls = kernel.as_ref().map_or(0, |k| k.1.kernel_calls);
+    let kname = match kernel.as_ref().map(|k| &k.0) {
+        Some(Answer::Sat(x)) => { assert!(inst.check(x)); "SAT" }
+        Some(Answer::Unsat) => "UNSAT",
+        None => "SKIP",
     };
+    let t = Instant::now();
+    eprintln!("{family} {size} {seed} select");
+    let (sa, route) = select::solve(inst);
+    let ts = t.elapsed().as_secs_f64();
+    if let Answer::Sat(x) = &sa { assert!(inst.check(x)); }
+    let sname = if matches!(sa, Answer::Sat(_)) { "SAT" } else { "UNSAT" };
+    if !skip { assert_eq!(sname, kname, "{family} {size} {seed}: select differs"); }
     let cls = cnf(inst);
     let t = Instant::now();
     let mut nodes = 0;
+    eprintln!("{family} {size} {seed} dpll");
     let base = dpll(inst.vars as usize, &cls, t + std::time::Duration::from_secs_f64(timeout), &mut nodes);
     let tb = t.elapsed().as_secs_f64();
     let bname = match &base {
@@ -170,11 +183,35 @@ fn run(family: &str, size: u32, seed: u64, inst: &Instance, timeout: f64) {
         Err(()) => "TIMEOUT",
     };
     if bname != "TIMEOUT" {
-        assert_eq!(kname, bname, "{family} {size} {seed}: answers differ");
+        assert_eq!(sname, bname, "{family} {size} {seed}: answers differ");
     }
+    // counting: kernel vs defect compensation (T269/T271)
+    let t = Instant::now();
+    eprintln!("{family} {size} {seed} kernel-count");
+    let kc = if skip { Err(rustedduck::Error::Overflow) } else { inst.count() };
+    let tkc = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    eprintln!("{family} {size} {seed} comp-count");
+    // same gate as select::count: compensation only with a parity part (clause-only branching measured slow)
+    let parity = inst.constraints.iter().any(|c| !matches!(c, Constraint::Clause(_)));
+    let pc = parity.then(|| crocmonster::compensate::count(inst, 1 << 22)).flatten();
+    let tpc = t.elapsed().as_secs_f64();
+    if let (Ok(a), Some((b, _))) = (&kc, &pc) {
+        assert_eq!(a, b, "{family} {size} {seed}: counts differ");
+    }
+    let t = Instant::now();
+    eprintln!("{family} {size} {seed} comp-solve");
+    let ps = crocmonster::compensate::solve(inst);
+    let tps = t.elapsed().as_secs_f64();
+    if let Some((x, _)) = &ps {
+        assert_eq!(x.is_some(), sname == "SAT", "{family} {size} {seed}: compensate solve differs");
+    }
+    let pss = ps.map_or("NONE".to_string(), |(x, st)| format!("{} br={}", if x.is_some() { "SAT" } else { "UNSAT" }, st.branches));
+    let kcs = kc.map_or("ERR".to_string(), |c| c.to_string());
+    let pcs = pc.map_or("NONE".to_string(), |(c, st)| format!("{c} dim={} abs={} blk={} st={}", st.dim, st.absorbed, st.blocks, st.states));
     println!(
-        "{family}\t{size}\t{seed}\tvars={}\tcons={}\tkernel={kname}\t{tk:.4}s\tcalls={}\tdpll={bname}\t{tb:.4}s\tnodes={nodes}",
-        inst.vars, inst.constraints.len(), work.kernel_calls
+        "{family}\t{size}\t{seed}\tvars={}\tcons={}\tkernel={kname}\t{tk:.4}s\tcalls={}\tselect={route:?}\t{ts:.6}s\tdpll={bname}\t{tb:.4}s\tnodes={nodes}\tkcount={kcs}\t{tkc:.4}s\tcomp={pcs}\t{tpc:.6}s\tcsolve={pss}\t{tps:.6}s",
+        inst.vars, inst.constraints.len(), calls
     );
 }
 
@@ -191,6 +228,21 @@ fn main() {
             let extra = (inst.vars / 20).max(1);
             inst.constraints.extend(one_in_three(inst.vars, extra, &mut r));
             run("mixed", n, seed, &inst, timeout);
+        }
+    }
+    for &n in &[20u32, 40, 60, 80, 120] {
+        for seed in 1..=3u64 {
+            // random 2-SAT at clause ratio 1.0 (near the threshold)
+            let mut r = Rng(seed * 65537 + n as u64);
+            let cs = (0..n).map(|_| { let a = r.below(n); let mut b = r.below(n); while b == a { b = r.below(n) }
+                Constraint::Clause(vec![(a, r.below(2) == 1), (b, r.below(2) == 1)]) }).collect();
+            run("2sat-1.0", n, seed, &Instance { vars: n, constraints: cs }, timeout);
+            // random Horn-3 (one positive literal) plus n/10 positive units
+            let mut r = Rng(seed * 2654435761 + n as u64);
+            let mut cs: Vec<Constraint> = (0..2 * n).map(|_| { let mut v = vec![r.below(n)]; while v.len() < 3 { let x = r.below(n); if !v.contains(&x) { v.push(x) } }
+                Constraint::Clause(v.iter().enumerate().map(|(j, &x)| (x, j == 0)).collect()) }).collect();
+            cs.extend((0..(n / 10).max(1)).map(|_| Constraint::Clause(vec![(r.below(n), true)])));
+            run("horn3", n, seed, &Instance { vars: n, constraints: cs }, timeout);
         }
     }
     for &n in &[20u32, 40, 60, 80, 100] {

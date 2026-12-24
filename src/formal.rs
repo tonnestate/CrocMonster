@@ -1,0 +1,624 @@
+//! CrocFormal: a multistage formal representation of a task, written by a
+//! model (or taken from a stored template) and evaluated exactly.
+//!
+//! Program: statements separated by `;` or newlines, each `name = expr`;
+//! `answer` is the result. `expr` is exact rational arithmetic over earlier
+//! names (`calc`) or a count `count[a,b,c]{one(a,b) or(a,!c) xor(b,c)=1}`
+//! (number of satisfying assignments, `constraint::Instance::count`).
+//!
+//! Before execution, bindings that `answer` does not depend on are removed
+//! (they are never computed). Two checks relate the program to its text:
+//! `coverage` (every number of the text is used) and templates: the
+//! numbers of the text become slots, so a program is a reusable capability
+//! for every text with the same skeleton.
+
+use crate::calc::{evaluate_with, Q};
+use crate::constraint::{Constraint, Instance};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Program {
+    pub stmts: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Work {
+    pub bindings: usize,
+    pub evaluated: usize,
+    pub counts: usize,
+}
+
+fn is_name(s: &str) -> bool {
+    let mut c = s.bytes();
+    matches!(c.next(), Some(b'a'..=b'z' | b'_')) && c.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Splits at top-level `;` and newlines (not inside brackets).
+fn split_top(s: &str) -> Vec<String> {
+    let (mut out, mut cur, mut depth) = (Vec::new(), String::new(), 0i32);
+    for ch in s.chars() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && (ch == ';' || ch == '\n') {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    out.push(cur);
+    out.into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()
+}
+
+/// Splits at top-level `=` (not `==`, not inside brackets).
+fn split_assign(s: &str) -> Vec<String> {
+    let (mut out, mut cur, mut depth) = (Vec::new(), String::new(), 0i32);
+    let c: Vec<char> = s.chars().collect();
+    for (i, &ch) in c.iter().enumerate() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ => {}
+        }
+        let eq = ch == '=' && c.get(i + 1) != Some(&'=') && (i == 0 || c[i - 1] != '=');
+        if depth == 0 && eq {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+impl Program {
+    pub fn parse(text: &str) -> Option<Self> {
+        let t = text.replace(['`', '\u{2212}'], " ").replace('×', "*").replace('·', "*").replace(':', "/");
+        let mut stmts = Vec::new();
+        for s in split_top(&t) {
+            let parts = split_assign(&s);
+            let (e, names) = parts.split_last()?;
+            if names.is_empty() {
+                return None;
+            }
+            let names: Vec<String> = names.iter().map(|n| n.trim().to_lowercase()).collect();
+            if names.iter().any(|n| !is_name(n)) {
+                return None;
+            }
+            // `a = b = e` binds b = e, then a = b
+            let last = names.last()?.clone();
+            stmts.push((last.clone(), e.trim().to_lowercase()));
+            for n in names.iter().rev().skip(1) {
+                stmts.push((n.clone(), last.clone()));
+            }
+        }
+        (stmts.iter().any(|s| s.0 == "answer")).then_some(Program { stmts })
+    }
+
+    /// Names an expression refers to (outside count brackets).
+    fn refs(e: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let b = e.as_bytes();
+        let (mut i, mut depth) = (0, 0);
+        while i < b.len() {
+            match b[i] {
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth -= 1,
+                c if depth == 0 && (c.is_ascii_lowercase() || c == b'_') && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) => {
+                    let s = i;
+                    while i < b.len() && (b[i].is_ascii_lowercase() || b[i].is_ascii_digit() || b[i] == b'_') {
+                        i += 1;
+                    }
+                    let w = &e[s..i];
+                    if w != "count" {
+                        out.push(w.to_string());
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Bindings `answer` depends on (last definition of a name wins).
+    pub fn live(&self) -> HashSet<usize> {
+        let mut def: HashMap<&str, usize> = HashMap::new();
+        let mut deps: Vec<Vec<usize>> = Vec::new();
+        for (k, (n, e)) in self.stmts.iter().enumerate() {
+            deps.push(Self::refs(e).iter().filter_map(|r| def.get(r.as_str()).copied()).collect());
+            def.insert(n, k);
+        }
+        let mut live = HashSet::new();
+        let mut stack: Vec<usize> = def.get("answer").copied().into_iter().collect();
+        while let Some(k) = stack.pop() {
+            if live.insert(k) {
+                stack.extend(deps[k].iter().copied());
+            }
+        }
+        live
+    }
+
+    pub fn eval(&self) -> Option<(Q, Work)> {
+        let live = self.live();
+        let mut env: HashMap<String, Q> = HashMap::new();
+        let mut w = Work { bindings: self.stmts.len(), ..Work::default() };
+        let mut last = None;
+        for (k, (n, e)) in self.stmts.iter().enumerate() {
+            if !live.contains(&k) {
+                continue;
+            }
+            let v = if let Some(rest) = e.trim().strip_prefix("count") {
+                w.counts += 1;
+                count(rest)?
+            } else {
+                let lookup = |x: &str| env.get(x).copied();
+                evaluate_with(e, &lookup)?
+            };
+            w.evaluated += 1;
+            env.insert(n.clone(), v);
+            if n == "answer" {
+                last = Some(v);
+            }
+        }
+        last.map(|v| (v, w))
+    }
+
+    pub fn show(&self) -> String {
+        self.stmts.iter().map(|(n, e)| format!("{n} = {e}")).collect::<Vec<_>>().join("; ")
+    }
+}
+
+/// `[a,b,c]{one(a,b) or(a,!c) xor(b,c)=1}` -> number of satisfying assignments.
+/// Boolean formula of a count body.
+#[derive(Clone, Debug)]
+enum B {
+    Var(u32),
+    Not(Box<B>),
+    And(Vec<B>),
+    Or(Vec<B>),
+    Xor(Vec<B>),
+    One(Vec<B>),
+    Const(bool),
+}
+
+impl B {
+    fn eval(&self, x: &[bool]) -> bool {
+        match self {
+            B::Var(v) => x[*v as usize],
+            B::Not(b) => !b.eval(x),
+            B::And(v) => v.iter().all(|b| b.eval(x)),
+            B::Or(v) => v.iter().any(|b| b.eval(x)),
+            B::Xor(v) => v.iter().fold(false, |a, b| a ^ b.eval(x)),
+            B::One(v) => v.iter().filter(|b| b.eval(x)).count() == 1,
+            B::Const(c) => *c,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Name(String),
+    Open,
+    Close,
+    Comma,
+    Not,
+    And,
+    Or,
+    Xor,
+    Eq(bool),
+    Lit(bool),
+}
+
+fn tokens(s: &str) -> Option<Vec<Tok>> {
+    let c: Vec<char> = s.chars().collect();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < c.len() {
+        let ch = c[i];
+        i += 1;
+        out.push(match ch {
+            ' ' | '\t' | ';' | '.' => continue,
+            '(' | '[' => Tok::Open,
+            ')' | ']' => Tok::Close,
+            ',' => Tok::Comma,
+            '!' | '¬' | '~' => Tok::Not,
+            '&' | '∧' => {
+                if c.get(i) == Some(&'&') { i += 1 }
+                Tok::And
+            }
+            '|' | '∨' => {
+                if c.get(i) == Some(&'|') { i += 1 }
+                Tok::Or
+            }
+            '^' | '⊕' => Tok::Xor,
+            '=' => {
+                if c.get(i) == Some(&'=') { i += 1 }
+                let b = match c.get(i) { Some('1') => true, Some('0') => false, _ => return None };
+                i += 1;
+                Tok::Eq(b)
+            }
+            '0' | '1' => Tok::Lit(ch == '1'),
+            ch if ch.is_ascii_lowercase() || ch == '_' => {
+                let s = i - 1;
+                while i < c.len() && (c[i].is_ascii_lowercase() || c[i].is_ascii_digit() || c[i] == '_') {
+                    i += 1;
+                }
+                match c[s..i].iter().collect::<String>().as_str() {
+                    "and" => Tok::And,
+                    "or" if c.get(i) != Some(&'(') && c.get(i) != Some(&'[') => Tok::Or,
+                    "xor" if c.get(i) != Some(&'(') && c.get(i) != Some(&'[') => Tok::Xor,
+                    "not" => Tok::Not,
+                    w => Tok::Name(w.to_string()),
+                }
+            }
+            _ => return None,
+        });
+    }
+    Some(out)
+}
+
+struct P<'a> {
+    t: Vec<Tok>,
+    i: usize,
+    var: &'a dyn Fn(&str) -> Option<u32>,
+}
+
+impl P<'_> {
+    fn peek(&self) -> Option<&Tok> {
+        self.t.get(self.i)
+    }
+    fn eat(&mut self, t: &Tok) -> bool {
+        let hit = self.peek() == Some(t);
+        self.i += hit as usize;
+        hit
+    }
+    fn or(&mut self) -> Option<B> {
+        let mut v = vec![self.and()?];
+        while self.eat(&Tok::Or) {
+            v.push(self.and()?);
+        }
+        Some(if v.len() == 1 { v.pop()? } else { B::Or(v) })
+    }
+    // juxtaposition is conjunction (old syntax: `or(a,b) one(c,d)`)
+    fn and(&mut self) -> Option<B> {
+        let mut v = vec![self.xor()?];
+        loop {
+            if self.eat(&Tok::And) || matches!(self.peek(), Some(Tok::Name(_) | Tok::Open | Tok::Not | Tok::Lit(_))) {
+                v.push(self.xor()?);
+            } else {
+                break;
+            }
+        }
+        Some(if v.len() == 1 { v.pop()? } else { B::And(v) })
+    }
+    fn xor(&mut self) -> Option<B> {
+        let mut v = vec![self.unary()?];
+        while self.eat(&Tok::Xor) {
+            v.push(self.unary()?);
+        }
+        Some(if v.len() == 1 { v.pop()? } else { B::Xor(v) })
+    }
+    fn unary(&mut self) -> Option<B> {
+        if self.eat(&Tok::Not) {
+            return Some(B::Not(Box::new(self.unary()?)));
+        }
+        let b = self.primary()?;
+        Some(match self.peek() {
+            Some(&Tok::Eq(p)) => {
+                self.i += 1;
+                if p { b } else { B::Not(Box::new(b)) }
+            }
+            _ => b,
+        })
+    }
+    fn primary(&mut self) -> Option<B> {
+        match self.peek()?.clone() {
+            Tok::Open => {
+                self.i += 1;
+                let b = self.or()?;
+                self.eat(&Tok::Close).then_some(b)
+            }
+            Tok::Lit(c) => {
+                self.i += 1;
+                Some(B::Const(c))
+            }
+            Tok::Name(w) => {
+                self.i += 1;
+                if !matches!(w.as_str(), "one" | "or" | "and" | "xor") || !self.eat(&Tok::Open) {
+                    return (self.var)(&w).map(B::Var);
+                }
+                let mut args = vec![self.or()?];
+                while self.eat(&Tok::Comma) {
+                    args.push(self.or()?);
+                }
+                if !self.eat(&Tok::Close) {
+                    return None;
+                }
+                Some(match w.as_str() {
+                    "one" => B::One(args),
+                    "or" => B::Or(args),
+                    "and" => B::And(args),
+                    _ => B::Xor(args),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn lit(b: &B) -> Option<(u32, bool)> {
+    match b {
+        B::Var(v) => Some((*v, true)),
+        B::Not(x) => match **x {
+            B::Var(v) => Some((v, false)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn vars(v: &[B]) -> Option<Vec<u32>> {
+    v.iter().map(|b| if let B::Var(x) = b { Some(*x) } else { None }).collect()
+}
+
+/// A conjunct as a constraint, if it has one of the three native forms.
+fn native(b: &B) -> Option<Option<Constraint>> {
+    Some(Some(match b {
+        B::Const(true) => return Some(None),
+        B::One(v) => Constraint::ExactOne(vars(v)?),
+        B::Xor(v) => Constraint::Xor(vars(v)?, true),
+        B::Not(x) if matches!(**x, B::Xor(_)) => {
+            let B::Xor(v) = &**x else { unreachable!() };
+            Constraint::Xor(vars(v)?, false)
+        }
+        B::Or(v) => Constraint::Clause(v.iter().map(lit).collect::<Option<_>>()?),
+        b => Constraint::Clause(vec![lit(b)?]),
+    }))
+}
+
+fn count(s: &str) -> Option<Q> {
+    let s = s.trim();
+    let (vars_, rest) = s.strip_prefix('[')?.split_once(']')?;
+    let names: Vec<String> = vars_.split(',').map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect();
+    if names.is_empty() || names.len() > 64 || names.iter().any(|n| !is_name(n)) {
+        return None;
+    }
+    let var = |t: &str| names.iter().position(|n| n == t).map(|p| p as u32);
+    let body = rest.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let mut p = P { t: tokens(body)?, i: 0, var: &var };
+    let f = p.or()?;
+    if p.i != p.t.len() {
+        return None;
+    }
+    let conj = match f {
+        B::And(v) => v,
+        b => vec![b],
+    };
+    let n = names.len() as u32;
+    let native: Option<Vec<Option<Constraint>>> = conj.iter().map(native).collect();
+    let c = match native {
+        Some(cs) => crate::select::count(&Instance { vars: n, constraints: cs.into_iter().flatten().collect() }).0,
+        // general formula: exhaustive, bounded
+        None if n <= 24 => (0u64..1 << n)
+            .filter(|b| {
+                let x: Vec<bool> = (0..n).map(|i| b >> i & 1 == 1).collect();
+                conj.iter().all(|c| c.eval(&x))
+            })
+            .count() as u128,
+        None => return None,
+    };
+    Some(Q { num: i128::try_from(c).ok()?, den: 1 })
+}
+
+/// Numbers of a text, in order (decimal comma or point).
+pub fn numbers(text: &str) -> Vec<Q> {
+    let mut out = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            let s = i;
+            while i < b.len() && (b[i].is_ascii_digit() || ((b[i] == b',' || b[i] == b'.') && i + 1 < b.len() && b[i + 1].is_ascii_digit())) {
+                i += 1;
+            }
+            if let Some(q) = crate::calc::evaluate(&text[s..i]) {
+                out.push(q);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn literals(p: &Program) -> Vec<Q> {
+    p.stmts.iter().filter(|(_, e)| !e.trim().starts_with("count")).flat_map(|(_, e)| numbers(e)).collect()
+}
+
+/// Numbers of the text that no live arithmetic statement uses (count
+/// bodies carry no numbers). Empty = covered.
+pub fn coverage(text: &str, p: &Program) -> Vec<Q> {
+    let used = literals(p);
+    numbers(text).into_iter().filter(|q| !used.contains(q)).collect()
+}
+
+/// The text with every number replaced by `#`.
+pub fn skeleton(text: &str) -> String {
+    let mut out = String::new();
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            while i < b.len() && (b[i].is_ascii_digit() || ((b[i] == b',' || b[i] == b'.') && i + 1 < b.len() && b[i + 1].is_ascii_digit())) {
+                i += 1;
+            }
+            out.push('#');
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Template: the program with every literal equal to the k-th text number
+/// written as `$k`, and binding names canonical (`v0, v1, …`, `answer`).
+/// None if a used text number occurs twice in the text (ambiguous slot).
+pub fn template(text: &str, p: &Program) -> Option<String> {
+    let nums = numbers(text);
+    let live = p.live();
+    let mut rename: HashMap<String, String> = HashMap::new();
+    let mut out = Vec::new();
+    for (k, (n, e)) in p.stmts.iter().enumerate() {
+        if !live.contains(&k) {
+            continue;
+        }
+        let mut t = String::new();
+        let b = e.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if c.is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) && !e[..i].contains('{') {
+                let s = i;
+                while i < b.len() && (b[i].is_ascii_digit() || (b[i] == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit())) {
+                    i += 1;
+                }
+                let q = crate::calc::evaluate(&e[s..i])?;
+                let hits: Vec<usize> = nums.iter().enumerate().filter(|(_, x)| **x == q).map(|(j, _)| j).collect();
+                match hits.as_slice() {
+                    [j] => t.push_str(&format!("${j}")),
+                    [] => t.push_str(&e[s..i]),
+                    _ => return None,
+                }
+                continue;
+            }
+            if (c.is_ascii_lowercase() || c == b'_') && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) && !e[..i].contains('[') {
+                let s = i;
+                while i < b.len() && (b[i].is_ascii_lowercase() || b[i].is_ascii_digit() || b[i] == b'_') {
+                    i += 1;
+                }
+                let w = &e[s..i];
+                t.push_str(rename.get(w).map(String::as_str).unwrap_or(w));
+                continue;
+            }
+            if !c.is_ascii_whitespace() {
+                t.push(c as char);
+            } else if e[..i].contains('[') && !t.ends_with(' ') {
+                t.push(' '); // count bodies separate words by spaces (`b or d`)
+            }
+            i += 1;
+        }
+        let canon = if n == "answer" { "answer".to_string() } else { format!("v{}", rename.len()) };
+        rename.insert(n.clone(), canon.clone());
+        out.push(format!("{canon}={t}"));
+    }
+    Some(out.join(";"))
+}
+
+/// Instantiates a template with the numbers of a text of the same skeleton.
+pub fn instantiate(tpl: &str, text: &str) -> Option<Program> {
+    instantiate_with(tpl, &numbers(text))
+}
+
+pub fn instantiate_with(tpl: &str, nums: &[Q]) -> Option<Program> {
+    let mut s = String::new();
+    let mut it = tpl.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '$' {
+            let mut d = String::new();
+            while it.peek().is_some_and(|x| x.is_ascii_digit()) {
+                d.push(it.next().unwrap());
+            }
+            let q = nums.get(d.parse::<usize>().ok()?)?;
+            s.push_str(&format!("({}/{})", q.num, q.den));
+        } else {
+            s.push(c);
+        }
+    }
+    Program::parse(&s)
+}
+
+/// Semantic equivalence of two templates over `slots` numbers: both are
+/// rational functions of the slots (counts are constants), so they are
+/// compared at `trials` pseudo-random points (Schwartz-Zippel: two different
+/// rational functions of low degree agree at a random point of a large
+/// range only with small probability). Points where either side is
+/// undefined are skipped; fewer than `trials` defined points = not shown.
+pub fn equivalent(t1: &str, t2: &str, slots: usize, trials: usize) -> bool {
+    let mut x: u64 = 0x9e3779b97f4a7c15;
+    let (mut agree, mut tries) = (0, 0);
+    while agree < trials && tries < 4 * trials {
+        tries += 1;
+        let pt: Vec<Q> = (0..slots)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                Q { num: (x % 1_000_003) as i128 + 1, den: 1 }
+            })
+            .collect();
+        let v = |t: &str| instantiate_with(t, &pt).and_then(|p| p.eval()).map(|r| r.0);
+        match (v(t1), v(t2)) {
+            (Some(a), Some(b)) if a == b => agree += 1,
+            (Some(_), Some(_)) => return false,
+            _ => {}
+        }
+    }
+    agree == trials
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T1: &str = "Ein Mantel kostet 120 Euro und wird um 25 % reduziert, danach kommen 5 Euro Versand dazu.";
+    const T2: &str = "Ein Mantel kostet 80 Euro und wird um 10 % reduziert, danach kommen 7 Euro Versand dazu.";
+
+    #[test]
+    fn multistage_with_dead_binding() {
+        let p = Program::parse("preis = 120\nrabatt = preis * 25 / 100\nunused = 999*999\nanswer = preis - rabatt + 5").unwrap();
+        let (v, w) = p.eval().unwrap();
+        assert_eq!(v.integer(), Some(95));
+        assert_eq!((w.bindings, w.evaluated), (4, 3), "the dead binding is never computed");
+        assert!(coverage(T1, &p).is_empty());
+        let missing = coverage(T1, &Program::parse("answer = 120 - 30").unwrap());
+        assert_eq!(missing.len(), 2, "25 and 5 unused: {missing:?}");
+    }
+
+    #[test]
+    fn count_inside_arithmetic() {
+        let p = Program::parse("n = count[a,b,c,d,e]{or(b,d) one(c,d,a) one(c,e,a)}; answer = 3*n + 1").unwrap();
+        // the syntax the model wrote in Q10-2 (family 3), chained assignment included
+        let q = Program::parse("t = n = count[a,b,c,d,e]{(b or d) and one[c,d,a] and one[c,e,a]}; answer = 3*t + 1").unwrap();
+        assert_eq!(q.eval().unwrap().0, p.eval().unwrap().0);
+        // a non-native conjunct goes to the bounded exhaustive path
+        let r = Program::parse("answer = count[a,b,c]{(a and b) or not c}").unwrap();
+        assert_eq!(r.eval().unwrap().0, Q { num: 5, den: 1 });
+        let (v, w) = p.eval().unwrap();
+        assert_eq!((v.integer(), w.counts), (Some(13), 1));
+    }
+
+    #[test]
+    fn template_transfers_to_same_skeleton() {
+        assert_eq!(skeleton(T1), skeleton(T2));
+        let p = Program::parse("x = 120 * (100 - 25) / 100; answer = x + 5").unwrap();
+        let tpl = template(T1, &p).unwrap();
+        assert_eq!(tpl, "v0=$0*(100-$1)/100;answer=v0+$2");
+        let q = instantiate(&tpl, T2).unwrap();
+        assert_eq!(q.eval().unwrap().0.integer(), Some(79));
+        // A differently named but identical program gives the same template.
+        let p2 = Program::parse("netto = 120*(100-25)/100\nanswer = netto+5").unwrap();
+        assert_eq!(template(T1, &p2).unwrap(), tpl);
+        // Different structure, same function: equivalent; a wrong role is not.
+        let p3 = Program::parse("p = 120; r = 25; v = 5; x = p - p*r/100; answer = v + x").unwrap();
+        let t3 = template(T1, &p3).unwrap();
+        assert_ne!(t3, tpl);
+        assert!(equivalent(&tpl, &t3, 3, 8));
+        let wrong = template(T1, &Program::parse("answer = 120*(100-5)/100 + 25").unwrap()).unwrap();
+        assert!(!equivalent(&tpl, &wrong, 3, 8));
+    }
+}

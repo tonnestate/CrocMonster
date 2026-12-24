@@ -46,6 +46,13 @@ impl Q {
 
 /// Safe recursive-descent parser over a fixed grammar; nothing is executed.
 pub fn evaluate(text: &str) -> Option<Q> {
+    evaluate_with(text, &|_| None)
+}
+
+type Env<'a> = &'a dyn Fn(&str) -> Option<Q>;
+
+/// As `evaluate`, with names `[a-z_][a-z0-9_]*` resolved by `env`.
+pub fn evaluate_with(text: &str, env: Env) -> Option<Q> {
     // "2 3" is not 23: digits separated only by blanks are a syntax error.
     let (mut last_digit, mut gap) = (false, false);
     for c in text.bytes() {
@@ -60,50 +67,57 @@ pub fn evaluate(text: &str) -> Option<Q> {
     }
     let b: Vec<u8> = text.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
     let mut i = 0;
-    let v = expr(&b, &mut i, 0)?;
+    let v = expr(&b, &mut i, 0, env)?;
     (i == b.len()).then_some(v)
 }
 
-fn expr(b: &[u8], i: &mut usize, depth: u32) -> Option<Q> {
+fn expr(b: &[u8], i: &mut usize, depth: u32, env: Env) -> Option<Q> {
     if depth > 64 {
         return None;
     }
-    let mut v = term(b, i, depth)?;
+    let mut v = term(b, i, depth, env)?;
     while let Some(&c) = b.get(*i) {
         if c != b'+' && c != b'-' {
             break;
         }
         *i += 1;
-        let t = term(b, i, depth)?;
+        let t = term(b, i, depth, env)?;
         v = v.add(if c == b'+' { t } else { t.neg()? })?;
     }
     Some(v)
 }
 
-fn term(b: &[u8], i: &mut usize, depth: u32) -> Option<Q> {
-    let mut v = factor(b, i, depth)?;
+fn term(b: &[u8], i: &mut usize, depth: u32, env: Env) -> Option<Q> {
+    let mut v = factor(b, i, depth, env)?;
     while let Some(&c) = b.get(*i) {
         if c != b'*' && c != b'/' {
             break;
         }
         *i += 1;
-        let f = factor(b, i, depth)?;
+        let f = factor(b, i, depth, env)?;
         v = v.mul(if c == b'*' { f } else { f.inv()? })?;
     }
     Some(v)
 }
 
-fn factor(b: &[u8], i: &mut usize, depth: u32) -> Option<Q> {
+fn factor(b: &[u8], i: &mut usize, depth: u32, env: Env) -> Option<Q> {
     match *b.get(*i)? {
         b'-' => {
             *i += 1;
-            factor(b, i, depth + 1)?.neg()
+            factor(b, i, depth + 1, env)?.neg()
         }
         b'(' => {
             *i += 1;
-            let v = expr(b, i, depth + 1)?;
+            let v = expr(b, i, depth + 1, env)?;
             (b.get(*i) == Some(&b')')).then(|| *i += 1)?;
             Some(v)
+        }
+        c if c.is_ascii_lowercase() || c == b'_' => {
+            let start = *i;
+            while b.get(*i).is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_') {
+                *i += 1;
+            }
+            env(std::str::from_utf8(&b[start..*i]).ok()?)
         }
         _ => {
             let (mut num, mut den, mut frac, start) = (0i128, 1i128, false, *i);
@@ -137,5 +151,8 @@ mod tests {
         assert_eq!(evaluate("1/0"), None);
         assert_eq!(evaluate("2*(3"), None);
         assert_eq!(evaluate("2 3"), None);
+        let env = |n: &str| (n == "x1").then_some(Q { num: 7, den: 2 });
+        assert_eq!(evaluate_with("2*x1 - 1", &env).unwrap().integer(), Some(6));
+        assert_eq!(evaluate_with("y + 1", &env), None);
     }
 }

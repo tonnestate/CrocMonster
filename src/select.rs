@@ -1,0 +1,392 @@
+//! Automatic selection of an exact procedure from the algebra of the
+//! constraint language (Schaefer's dichotomy for Boolean CSP; Bulatov/Zhuk
+//! in general): a relation closed under a polymorphism admits the matching
+//! polynomial algorithm. Every constraint of an instance is tested for
+//! closure under the six Schaefer polymorphisms; the instance gets the
+//! intersection, and the first applicable route runs:
+//!   0-valid / 1-valid  -> constant witness
+//!   affine (minority)  -> Gaussian elimination over GF(2); count = 2^(n-rank)
+//!   bijunctive (majority) -> 2-SAT on the binary projections (SCC)
+//!   Horn (AND) / dual-Horn (OR) -> least / greatest fixpoint
+//!   none -> the generic exact kernel (`Instance::solve` / `count`).
+//! Every witness is checked against the original constraints.
+
+use crate::constraint::{Answer, Constraint, Instance};
+use rustedduck::Var;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Route {
+    ZeroValid,
+    OneValid,
+    Affine,
+    Bijunctive,
+    Horn,
+    DualHorn,
+    Compensate,
+    Kernel,
+}
+
+/// Closure flags in the order of `Route` (first six).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Closure(pub [bool; 6]);
+
+fn scope(c: &Constraint) -> Vec<Var> {
+    let mut s: Vec<Var> = match c {
+        Constraint::ExactOne(v) | Constraint::Xor(v, _) => v.clone(),
+        Constraint::Clause(l) => l.iter().map(|p| p.0).collect(),
+    };
+    s.sort_unstable();
+    s.dedup();
+    s
+}
+
+/// The relation of `c` as bitmasks over its sorted scope (bit i = scope[i]).
+fn relation(c: &Constraint, s: &[Var]) -> Option<Vec<u64>> {
+    if s.len() > 16 {
+        return None;
+    }
+    let n = s.iter().max().map_or(0, |m| *m as usize + 1);
+    let mut x = vec![false; n];
+    let mut out = Vec::new();
+    for m in 0u64..1 << s.len() {
+        for (i, v) in s.iter().enumerate() {
+            x[*v as usize] = m >> i & 1 == 1;
+        }
+        if c.holds(&x) {
+            out.push(m);
+        }
+    }
+    Some(out)
+}
+
+pub fn closure_of(rel: &[u64], k: usize) -> Closure {
+    let full = if k == 64 { u64::MAX } else { (1u64 << k) - 1 };
+    let has = |t: u64| rel.binary_search(&t).is_ok();
+    let bin = |f: &dyn Fn(u64, u64) -> u64| rel.iter().all(|&a| rel.iter().all(|&b| has(f(a, b) & full)));
+    // Ternary closure is O(|R|^3); skip (= not closed) for large relations.
+    let small = rel.len() <= 128;
+    let ter = |f: &dyn Fn(u64, u64, u64) -> u64| {
+        small && rel.iter().all(|&a| rel.iter().all(|&b| rel.iter().all(|&c| has(f(a, b, c) & full))))
+    };
+    Closure([
+        has(0),
+        has(full),
+        ter(&|a, b, c| a ^ b ^ c),
+        ter(&|a, b, c| (a & b) | (b & c) | (a & c)),
+        bin(&|a, b| a & b),
+        bin(&|a, b| a | b),
+    ])
+}
+
+pub fn classify(inst: &Instance) -> (Closure, Vec<(Vec<Var>, Vec<u64>)>) {
+    let mut all = [true; 6];
+    let mut rels = Vec::new();
+    for c in &inst.constraints {
+        let s = scope(c);
+        match relation(c, &s) {
+            Some(r) => {
+                let cl = closure_of(&r, s.len());
+                for i in 0..6 {
+                    all[i] &= cl.0[i];
+                }
+                rels.push((s, r));
+            }
+            None => {
+                all = [false; 6];
+                rels.push((s, Vec::new()));
+            }
+        }
+    }
+    (Closure(all), rels)
+}
+
+/// GF(2) rows over n variables: (bits, rhs).
+type Row = (Vec<u64>, bool);
+
+fn affine_rows(s: &[Var], rel: &[u64], n: usize) -> Option<Vec<Row>> {
+    // R = t0 + V. Equations: a basis of the annihilator of V, with rhs a·t0.
+    let t0 = *rel.first()?;
+    let k = s.len();
+    let mut basis: Vec<u64> = Vec::new();
+    for &t in rel {
+        let mut d = t ^ t0;
+        for b in &basis {
+            d = d.min(d ^ b);
+        }
+        if d != 0 {
+            basis.push(d);
+            basis.sort_unstable_by(|a, b| b.cmp(a));
+        }
+    }
+    let mut rows = Vec::new();
+    for a in 1u64..1 << k {
+        if basis.iter().all(|v| (v & a).count_ones() % 2 == 0) {
+            let mut bits = vec![0u64; n.div_ceil(64)];
+            for i in 0..k {
+                if a >> i & 1 == 1 {
+                    let v = s[i] as usize;
+                    bits[v / 64] |= 1 << (v % 64);
+                }
+            }
+            rows.push((bits, (a & t0).count_ones() % 2 == 1));
+        }
+    }
+    Some(rows)
+}
+
+/// Gaussian elimination: None if inconsistent, else (witness with free = 0, rank).
+fn gauss(mut rows: Vec<Row>, n: usize) -> Option<(Vec<bool>, usize)> {
+    let mut pivots: Vec<(usize, usize)> = Vec::new();
+    let mut r = 0;
+    for col in 0..n {
+        let (w, b) = (col / 64, 1u64 << (col % 64));
+        let Some(p) = (r..rows.len()).find(|&i| rows[i].0[w] & b != 0) else { continue };
+        rows.swap(r, p);
+        let (pr, prhs) = rows[r].clone();
+        for (i, row) in rows.iter_mut().enumerate() {
+            if i != r && row.0[w] & b != 0 {
+                for (x, y) in row.0.iter_mut().zip(&pr) {
+                    *x ^= y;
+                }
+                row.1 ^= prhs;
+            }
+        }
+        pivots.push((r, col));
+        r += 1;
+    }
+    if rows[r..].iter().any(|row| row.1) {
+        return None;
+    }
+    let mut x = vec![false; n];
+    for &(i, col) in &pivots {
+        x[col] = rows[i].1; // free variables are 0, so the pivot equals the rhs
+    }
+    Some((x, r))
+}
+
+fn two_sat(rels: &[(Vec<Var>, Vec<u64>)], n: usize) -> Option<Vec<bool>> {
+    // Literal node: 2v = v true, 2v+1 = v false. A bijunctive relation equals
+    // the conjunction of its unary and binary projections.
+    let mut g: Vec<Vec<usize>> = vec![Vec::new(); 2 * n];
+    let lit = |v: Var, val: bool| 2 * v as usize + (!val) as usize;
+    let mut clause = |a: usize, b: usize| {
+        g[a ^ 1].push(b);
+        g[b ^ 1].push(a);
+    };
+    for (s, rel) in rels {
+        for i in 0..s.len() {
+            for vi in [false, true] {
+                if !rel.iter().any(|t| (t >> i & 1 == 1) == vi) {
+                    let l = lit(s[i], !vi);
+                    clause(l, l);
+                }
+            }
+            for j in i + 1..s.len() {
+                for (vi, vj) in [(false, false), (false, true), (true, false), (true, true)] {
+                    if !rel.iter().any(|t| (t >> i & 1 == 1) == vi && (t >> j & 1 == 1) == vj) {
+                        clause(lit(s[i], !vi), lit(s[j], !vj));
+                    }
+                }
+            }
+        }
+    }
+    // Kosaraju, iterative.
+    let m = 2 * n;
+    let mut rg: Vec<Vec<usize>> = vec![Vec::new(); m];
+    for (u, es) in g.iter().enumerate() {
+        for &v in es {
+            rg[v].push(u);
+        }
+    }
+    let mut order = Vec::with_capacity(m);
+    let mut seen = vec![false; m];
+    for s in 0..m {
+        if seen[s] {
+            continue;
+        }
+        let mut st = vec![(s, 0usize)];
+        seen[s] = true;
+        while let Some((u, i)) = st.pop() {
+            if i < g[u].len() {
+                st.push((u, i + 1));
+                let v = g[u][i];
+                if !seen[v] {
+                    seen[v] = true;
+                    st.push((v, 0));
+                }
+            } else {
+                order.push(u);
+            }
+        }
+    }
+    let mut comp = vec![usize::MAX; m];
+    let mut c = 0;
+    for &s in order.iter().rev() {
+        if comp[s] != usize::MAX {
+            continue;
+        }
+        let mut st = vec![s];
+        comp[s] = c;
+        while let Some(u) = st.pop() {
+            for &v in &rg[u] {
+                if comp[v] == usize::MAX {
+                    comp[v] = c;
+                    st.push(v);
+                }
+            }
+        }
+        c += 1;
+    }
+    // Components are numbered in topological order of the condensation;
+    // a variable is true when its true literal comes later.
+    (0..n)
+        .map(|v| (comp[2 * v] != comp[2 * v + 1]).then(|| comp[2 * v] > comp[2 * v + 1]))
+        .collect()
+}
+
+/// Least model of AND-closed relations (Horn); `dual` = greatest model of OR-closed ones.
+fn fixpoint(rels: &[(Vec<Var>, Vec<u64>)], n: usize, dual: bool) -> Option<Vec<bool>> {
+    let mut x = vec![dual; n];
+    loop {
+        let mut changed = false;
+        for (s, rel) in rels {
+            let cur: u64 = s.iter().enumerate().map(|(i, v)| (x[*v as usize] as u64) << i).sum();
+            if rel.binary_search(&cur).is_ok() {
+                continue;
+            }
+            // Meet (join) of all tuples above (below) the current point.
+            let full = (1u64 << s.len()) - 1;
+            let cand: Vec<u64> = rel.iter().copied().filter(|t| if dual { t & cur == *t } else { t & cur == cur }).collect();
+            let t = if dual { cand.iter().fold(0, |a, b| a | b) } else { cand.iter().fold(full, |a, b| a & b) };
+            if cand.is_empty() {
+                return None;
+            }
+            for (i, v) in s.iter().enumerate() {
+                x[*v as usize] = t >> i & 1 == 1;
+            }
+            changed = true;
+        }
+        if !changed {
+            return Some(x);
+        }
+    }
+}
+
+/// Decide (with a checked witness) by the cheapest applicable route.
+pub fn solve(inst: &Instance) -> (Answer, Route) {
+    let n = inst.vars as usize;
+    let (cl, rels) = classify(inst);
+    let checked = |x: Vec<bool>, r: Route| {
+        assert!(inst.check(&x), "route {r:?} produced a witness that fails the check");
+        (Answer::Sat(x), r)
+    };
+    if cl.0[0] {
+        return checked(vec![false; n], Route::ZeroValid);
+    }
+    if cl.0[1] {
+        return checked(vec![true; n], Route::OneValid);
+    }
+    if cl.0[2] {
+        let rows: Option<Vec<Row>> = rels.iter().map(|(s, r)| affine_rows(s, r, n)).collect::<Option<Vec<_>>>().map(|v| v.concat());
+        return match rows.and_then(|r| gauss(r, n)) {
+            Some((x, _)) => checked(x, Route::Affine),
+            None => (Answer::Unsat, Route::Affine),
+        };
+    }
+    if cl.0[3] {
+        return match two_sat(&rels, n) {
+            Some(x) => checked(x, Route::Bijunctive),
+            None => (Answer::Unsat, Route::Bijunctive),
+        };
+    }
+    for (flag, dual, route) in [(cl.0[4], false, Route::Horn), (cl.0[5], true, Route::DualHorn)] {
+        if flag {
+            return match fixpoint(&rels, n, dual) {
+                Some(x) => checked(x, route),
+                None => (Answer::Unsat, route),
+            };
+        }
+    }
+    // parity part present: affine branching (V28 Thm 5.13) before the kernel; measured 2026-12-24
+    // median 0.34 ms vs 42 ms (mixed) and 0.64 ms vs 5.4 ms (1-in-3)
+    if inst.constraints.iter().any(|c| !matches!(c, Constraint::Clause(_))) {
+        if let Some((x, _)) = crate::compensate::solve(inst) {
+            return match x {
+                Some(x) => checked(x, Route::Compensate),
+                None => (Answer::Unsat, Route::Compensate),
+            };
+        }
+    }
+    (inst.solve().expect("kernel").0, Route::Kernel)
+}
+
+/// Exact count: affine instances in closed form (2^(n - rank)), then defect compensation
+/// (compensate.rs, T269/T271) within a state budget, else the kernel.
+pub fn count(inst: &Instance) -> (u128, Route) {
+    let n = inst.vars as usize;
+    let (cl, rels) = classify(inst);
+    if cl.0[2] && n < 128 {
+        let rows: Option<Vec<Row>> = rels.iter().map(|(s, r)| affine_rows(s, r, n)).collect::<Option<Vec<_>>>().map(|v| v.concat());
+        if let Some(rows) = rows {
+            return (gauss(rows, n).map_or(0, |(_, rank)| 1u128 << (n - rank)), Route::Affine);
+        }
+    }
+    // compensation pays when there is a parity part to absorb (measured 2026-12-24: on pure clause
+    // families it was up to 25x slower than the kernel count)
+    let parity = inst.constraints.iter().any(|c| !matches!(c, Constraint::Clause(_)));
+    if let Some((c, _)) = parity.then(|| crate::compensate::count(inst, 1 << 20)).flatten() {
+        return (c, Route::Compensate);
+    }
+    (inst.count().expect("kernel count"), Route::Kernel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Constraint::*;
+
+    fn brute(inst: &Instance) -> u128 {
+        (0u64..1 << inst.vars)
+            .filter(|b| inst.check(&(0..inst.vars).map(|i| b >> i & 1 == 1).collect::<Vec<_>>()))
+            .count() as u128
+    }
+
+    #[test]
+    fn routes_agree_with_brute_force() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        let mut seen = std::collections::HashSet::new();
+        for round in 0..3000 {
+            let vars = 3 + next(8) as u32;
+            let family = next(5);
+            let mut cs = Vec::new();
+            for _ in 0..1 + next(8) {
+                let k = 1 + next(3) as usize;
+                let mut v: Vec<Var> = (0..k).map(|_| next(vars as u64) as Var).collect();
+                v.sort_unstable();
+                v.dedup();
+                cs.push(match family {
+                    0 => Xor(v, next(2) == 1),                                       // affine
+                    1 => Clause(v.iter().take(2).map(|&i| (i, next(2) == 1)).collect()), // bijunctive
+                    2 => Clause(v.iter().enumerate().map(|(j, &i)| (i, j > 0)).collect()), // Horn: ≤ 1 positive
+                    3 => Clause(v.iter().enumerate().map(|(j, &i)| (i, j == 0)).collect()), // ≤ 1 positive
+                    _ => match next(3) { 0 => ExactOne(v), 1 => Xor(v, next(2) == 1), _ => Clause(v.into_iter().map(|i| (i, next(2) == 1)).collect()) },
+                });
+            }
+            let inst = Instance { vars, constraints: cs };
+            let (a, r) = solve(&inst);
+            seen.insert(r);
+            let b = brute(&inst);
+            assert_eq!(matches!(a, Answer::Sat(_)), b > 0, "round {round} route {r:?}: {inst:?}");
+            assert_eq!(count(&inst).0, b, "count, round {round}");
+        }
+        for r in [Route::Affine, Route::Bijunctive, Route::Horn, Route::Compensate] {
+            assert!(seen.contains(&r), "route {r:?} never exercised: {seen:?}");
+        }
+    }
+}
