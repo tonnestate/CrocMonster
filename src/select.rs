@@ -336,6 +336,140 @@ fn exact_one_matching(inst: &Instance) -> Option<Option<Vec<bool>>> {
     Some(Some(x))
 }
 
+/// V28 Prop 5.7 (component-parity quotient): exact-one, every variable in at most three distinct
+/// clauses. Occurrence-three variables t must satisfy Pt = c (each matching component that has no
+/// private variable keeps an even number of clauses); each of the 2^{d_B} solutions is tested for
+/// disjointness and then by the occurrence-two matching route (Prop 5.6).
+pub const MAX_QUOTIENT_DIM: u32 = 12;
+
+fn exact_one_quotient(inst: &Instance) -> Option<Option<Vec<bool>>> {
+    let n = inst.vars as usize;
+    let m = inst.constraints.len();
+    let mut occ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (j, c) in inst.constraints.iter().enumerate() {
+        let Constraint::ExactOne(v) = c else { return None };
+        for &x in v {
+            if occ[x as usize].contains(&j) {
+                return None;
+            }
+            occ[x as usize].push(j);
+        }
+    }
+    let t: Vec<usize> = (0..n).filter(|&x| occ[x].len() == 3).collect();
+    if t.is_empty() || t.len() > 64 || occ.iter().any(|o| o.len() > 3) {
+        return None;
+    }
+    // components of the occurrence-two graph on clauses
+    let mut up: Vec<usize> = (0..m).collect();
+    fn find(up: &mut [usize], a: usize) -> usize {
+        let mut a = a;
+        while up[a] != a {
+            up[a] = up[up[a]];
+            a = up[a];
+        }
+        a
+    }
+    for o in &occ {
+        if let [a, b] = o.as_slice() {
+            let (ra, rb) = (find(&mut up, *a), find(&mut up, *b));
+            up[ra] = rb;
+        }
+    }
+    let mut free = vec![false; m];
+    let mut row = vec![0u64; m];
+    let mut size = vec![0u8; m];
+    for j in 0..m {
+        let r = find(&mut up, j);
+        size[r] ^= 1;
+    }
+    for o in &occ {
+        if let [a] = o.as_slice() {
+            let r = find(&mut up, *a);
+            free[r] = true;
+        }
+    }
+    for (k, &x) in t.iter().enumerate() {
+        for &j in &occ[x] {
+            let r = find(&mut up, j);
+            row[r] ^= 1 << k;
+        }
+    }
+    // Gauss over GF(2): rows (mask, rhs) for non-free components
+    let mut rows: Vec<(u64, u8)> = (0..m)
+        .filter(|&j| up[j] == j && !free[j])
+        .map(|j| (row[j], size[j]))
+        .collect();
+    let mut pivots = Vec::new();
+    for bit in 0..t.len() {
+        let Some(i) = (pivots.len()..rows.len()).find(|&i| rows[i].0 >> bit & 1 == 1) else { continue };
+        rows.swap(pivots.len(), i);
+        let p = rows[pivots.len()];
+        for (k, r) in rows.iter_mut().enumerate() {
+            if k != pivots.len() && r.0 >> bit & 1 == 1 {
+                r.0 ^= p.0;
+                r.1 ^= p.1;
+            }
+        }
+        pivots.push(bit);
+    }
+    if rows[pivots.len()..].iter().any(|r| r.1 == 1) {
+        return Some(None); // Pt = c inconsistent
+    }
+    let freebits: Vec<usize> = (0..t.len()).filter(|b| !pivots.contains(b)).collect();
+    if freebits.len() as u32 > MAX_QUOTIENT_DIM {
+        return None;
+    }
+    for combo in 0u64..1 << freebits.len() {
+        let mut sel = 0u64;
+        for (i, &b) in freebits.iter().enumerate() {
+            sel |= (combo >> i & 1) << b;
+        }
+        for (i, &b) in pivots.iter().enumerate() {
+            let r = rows[i];
+            let v = r.1 as u64 ^ ((r.0 & sel & !(1 << b)).count_ones() as u64 & 1);
+            sel |= v << b;
+        }
+        let mut covered = vec![false; m];
+        let mut ok = true;
+        for (k, &x) in t.iter().enumerate() {
+            if sel >> k & 1 == 1 {
+                for &j in &occ[x] {
+                    ok &= !std::mem::replace(&mut covered[j], true);
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let constraints = inst
+            .constraints
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| !covered[*j])
+            .map(|(_, c)| match c {
+                Constraint::ExactOne(v) => {
+                    // a variable that also sits in a covered clause must be 0 there
+                    Constraint::ExactOne(
+                        v.iter()
+                            .copied()
+                            .filter(|&x| occ[x as usize].len() < 3 && occ[x as usize].iter().all(|&j| !covered[j]))
+                            .collect(),
+                    )
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        let reduced = Instance { vars: inst.vars, constraints };
+        if let Some(Some(mut x)) = exact_one_matching(&reduced) {
+            for (k, &v) in t.iter().enumerate() {
+                x[v] = sel >> k & 1 == 1;
+            }
+            return Some(Some(x));
+        }
+    }
+    Some(None)
+}
+
 pub fn solve(inst: &Instance) -> (Answer, Route) {
     let n = inst.vars as usize;
     let (cl, rels) = classify(inst);
@@ -370,7 +504,7 @@ pub fn solve(inst: &Instance) -> (Answer, Route) {
             };
         }
     }
-    if let Some(r) = exact_one_matching(inst) {
+    if let Some(r) = exact_one_matching(inst).or_else(|| exact_one_quotient(inst)) {
         return match r {
             Some(x) => checked(x, Route::Matching),
             None => (Answer::Unsat, Route::Matching),
@@ -422,6 +556,11 @@ mod tests {
 
     #[test]
     fn matching_route_agrees_with_brute_force() {
+        matching_family(2, 500);
+        matching_family(3, 300);
+    }
+
+    fn matching_family(cap: u32, want: usize) {
         let mut seed = 0x0dd_ba11_cafe_f00du64;
         let mut next = |m: u64| {
             seed ^= seed << 13;
@@ -429,12 +568,12 @@ mod tests {
             seed ^= seed << 17;
             seed % m
         };
-        let (mut hit, mut sat, mut unsat) = (0, 0, 0);
+        let (mut hit, mut sat, mut unsat, mut q) = (0, 0, 0, 0);
         for _ in 0..2000 {
             let vars = 2 + next(10) as u32;
-            let mut left: Vec<u32> = (0..vars).flat_map(|v| [v, v]).collect(); // each variable at most twice
+            let mut left: Vec<u32> = (0..vars).flat_map(|v| (0..cap).map(move |_| v)).collect(); // each variable at most cap times
             let mut cs = Vec::new();
-            for _ in 0..1 + next(6) {
+            for _ in 0..1 + next(3 + 3 * cap as u64) {
                 let mut v = Vec::new();
                 for _ in 0..1 + next(3) {
                     if left.is_empty() { break }
@@ -449,10 +588,14 @@ mod tests {
             assert_eq!(matches!(a, Answer::Sat(_)), b > 0, "route {r:?}: {inst:?}");
             if r == Route::Matching {
                 hit += 1;
+                let mut o = vec![0; vars as usize];
+                inst.constraints.iter().for_each(|c| scope(c).iter().for_each(|&v| o[v as usize] += 1));
+                q += o.contains(&3) as usize;
                 if b > 0 { sat += 1 } else { unsat += 1 }
             }
         }
-        assert!(hit > 500 && sat > 0 && unsat > 0, "matching {hit} sat {sat} unsat {unsat}");
+        assert!(hit > want && sat > 0 && unsat > 0, "cap {cap}: matching {hit} sat {sat} unsat {unsat}");
+        assert!(cap < 3 || q > 100, "quotient route (V28 Prop 5.7) hit {q} times");
     }
 
     #[test]
