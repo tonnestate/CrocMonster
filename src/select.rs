@@ -22,6 +22,7 @@ pub enum Route {
     Bijunctive,
     Horn,
     DualHorn,
+    Matching,
     Compensate,
     Kernel,
 }
@@ -273,6 +274,68 @@ fn fixpoint(rels: &[(Vec<Var>, Vec<u64>)], n: usize, dual: bool) -> Option<Vec<b
 }
 
 /// Decide (with a checked witness) by the cheapest applicable route.
+/// V28 Prop 5.6 (occurrence-two matching): positive exact-one constraints in which every variable
+/// occurs at most twice (in distinct constraints) are decided by a perfect matching. Clause vertices;
+/// a variable in two constraints is an edge between them, a variable in one is an edge to a private
+/// dummy; dummies form a clique (one extra dummy for parity). Matched variable edges are set to 1.
+/// None: the instance is outside this class.
+fn exact_one_matching(inst: &Instance) -> Option<Option<Vec<bool>>> {
+    use petgraph::graph::UnGraph;
+    let n = inst.vars as usize;
+    let mut occ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (j, c) in inst.constraints.iter().enumerate() {
+        let Constraint::ExactOne(v) = c else { return None };
+        let mut s = v.clone();
+        s.sort_unstable();
+        if s.windows(2).any(|w| w[0] == w[1]) {
+            return None;
+        }
+        for &x in v {
+            occ[x as usize].push(j);
+        }
+    }
+    if occ.iter().any(|o| o.len() > 2) {
+        return None;
+    }
+    let m = inst.constraints.len();
+    let mut g = UnGraph::<(), u32>::new_undirected();
+    let clause: Vec<_> = (0..m).map(|_| g.add_node(())).collect();
+    let mut dummies = Vec::new();
+    let mut var_of = std::collections::HashMap::new();
+    for (x, o) in occ.iter().enumerate() {
+        let (a, b) = match o.as_slice() {
+            [a, b] => (clause[*a], clause[*b]),
+            [a] => {
+                let d = g.add_node(());
+                dummies.push(d);
+                (clause[*a], d)
+            }
+            _ => continue,
+        };
+        g.add_edge(a, b, x as u32);
+        var_of.insert((a.min(b), a.max(b)), x);
+    }
+    if (m + dummies.len()) % 2 == 1 {
+        dummies.push(g.add_node(()));
+    }
+    for i in 0..dummies.len() {
+        for k in i + 1..dummies.len() {
+            g.add_edge(dummies[i], dummies[k], u32::MAX);
+        }
+    }
+    let mt = petgraph::algo::maximum_matching(&g);
+    if !mt.is_perfect() {
+        return Some(None);
+    }
+    let mut x = vec![false; n];
+    for (a, b) in mt.edges() {
+        if let Some(&v) = var_of.get(&(a.min(b), a.max(b))) {
+            x[v] = true;
+        }
+    }
+    Some(Some(x))
+}
+
 pub fn solve(inst: &Instance) -> (Answer, Route) {
     let n = inst.vars as usize;
     let (cl, rels) = classify(inst);
@@ -306,6 +369,12 @@ pub fn solve(inst: &Instance) -> (Answer, Route) {
                 None => (Answer::Unsat, route),
             };
         }
+    }
+    if let Some(r) = exact_one_matching(inst) {
+        return match r {
+            Some(x) => checked(x, Route::Matching),
+            None => (Answer::Unsat, Route::Matching),
+        };
     }
     // parity part present: affine branching (V28 Thm 5.13) before the kernel; measured 2026-12-24
     // median 0.34 ms vs 42 ms (mixed) and 0.64 ms vs 5.4 ms (1-in-3)
@@ -349,6 +418,41 @@ mod tests {
         (0u64..1 << inst.vars)
             .filter(|b| inst.check(&(0..inst.vars).map(|i| b >> i & 1 == 1).collect::<Vec<_>>()))
             .count() as u128
+    }
+
+    #[test]
+    fn matching_route_agrees_with_brute_force() {
+        let mut seed = 0x0dd_ba11_cafe_f00du64;
+        let mut next = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        let (mut hit, mut sat, mut unsat) = (0, 0, 0);
+        for _ in 0..2000 {
+            let vars = 2 + next(10) as u32;
+            let mut left: Vec<u32> = (0..vars).flat_map(|v| [v, v]).collect(); // each variable at most twice
+            let mut cs = Vec::new();
+            for _ in 0..1 + next(6) {
+                let mut v = Vec::new();
+                for _ in 0..1 + next(3) {
+                    if left.is_empty() { break }
+                    let x = left.swap_remove(next(left.len() as u64) as usize);
+                    if !v.contains(&x) { v.push(x) }
+                }
+                if !v.is_empty() { cs.push(ExactOne(v)) }
+            }
+            let inst = Instance { vars, constraints: cs };
+            let (a, r) = solve(&inst);
+            let b = brute(&inst);
+            assert_eq!(matches!(a, Answer::Sat(_)), b > 0, "route {r:?}: {inst:?}");
+            if r == Route::Matching {
+                hit += 1;
+                if b > 0 { sat += 1 } else { unsat += 1 }
+            }
+        }
+        assert!(hit > 500 && sat > 0 && unsat > 0, "matching {hit} sat {sat} unsat {unsat}");
     }
 
     #[test]
