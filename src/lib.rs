@@ -5,6 +5,7 @@
 #![cfg_attr(not(unix), allow(dead_code))]
 
 pub mod atlas;
+pub mod constraint;
 pub mod graph;
 pub mod ir;
 /// RustedDuck's durable version store exists on Unix only so far.
@@ -15,6 +16,7 @@ pub mod profile;
 pub mod startup;
 mod runs;
 pub mod store;
+pub mod symbolic;
 pub mod symbol;
 
 pub use rustedduck::gf2::dynamic::BitVector;
