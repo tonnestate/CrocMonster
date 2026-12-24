@@ -334,7 +334,7 @@ pub fn count(inst: &Instance) -> (u128, Route) {
     // compensation pays when there is a parity part to absorb (measured 2026-12-24: on pure clause
     // families it was up to 25x slower than the kernel count)
     let parity = inst.constraints.iter().any(|c| !matches!(c, Constraint::Clause(_)));
-    if let Some((c, _)) = parity.then(|| crate::compensate::count(inst, 1 << 20)).flatten() {
+    if let Some((c, _)) = parity.then(|| crate::compensate::count(inst, 1 << 10)).flatten() {
         return (c, Route::Compensate);
     }
     (inst.count().expect("kernel count"), Route::Kernel)

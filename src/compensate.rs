@@ -64,7 +64,9 @@ fn locals(c: &Constraint) -> Vec<Constraint> {
     match c {
         Constraint::Xor(..) => vec![],
         Constraint::ExactOne(v) if v.len() <= 2 => vec![],
-        // parity 1 is in A; "exactly one" then means "no two are true"
+        // parity 1 is in A: for three variables the only odd point to forbid is 111 (one defect of
+        // rank 2 on A); for more, "no two are true"
+        Constraint::ExactOne(v) if v.len() == 3 => vec![Constraint::Clause(v.iter().map(|&x| (x, false)).collect())],
         Constraint::ExactOne(v) => (0..v.len())
             .flat_map(|i| (i + 1..v.len()).map(move |j| (i, j)))
             .map(|(i, j)| Constraint::Clause(vec![(v[i], false), (v[j], false)]))
