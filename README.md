@@ -38,6 +38,7 @@ The central question is:
 | CrocMemory | Budgeted memory management and reconstruction |
 | RustedDuck | Persistent knowledge, storage and validated strategies |
 | CrocCore | Native neural inference research |
+| CrocTune | CPU-native model adaptation research (Q5; planned capabilities) |
 | CrocAtlas / CrocGraph | Spatial and relational knowledge structures |
 
 The intended research cycle is:
@@ -62,10 +63,12 @@ Correctness is a hard constraint. Optimisation decisions must account for discov
 | M8 | Closed; accepted with documented limitations (`EVIDENZ`) |
 | Q1 | Provisionally frozen; independent acceptance outstanding. First results: [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md), section 8 |
 | Q2 | Completed: hardware profiling and adaptive selection; D4 rejected |
-| Q3 | Reuse of established knowledge in place of repeated computation |
-| Q4 | Validation on a real neural inference workload |
+| Q3 | Exact computation reuse demonstrated on synthetic workloads; independent audit pending |
+| Q4 | Real CPU inference acceleration demonstrated on Broadwell; follow-up optimisation and independent validation ongoing |
+| Q5 | CPU-native low-rank adaptation and adapter recombination; research authorised, results pending |
+| Cross-cutting | Evolutionary mathematical optimisation and verified strategy reuse; research direction |
 
-## Development status — 23 December 2026
+## Historical development status — 23 December 2026
 
 M8 has been accepted with documented limitations. Earlier internal development reports record 3,201 passing RustedDuck library tests, 58 passing integration tests, 12 skipped library tests, 24 passing CrocMonster tests and 76 successful targeted process-termination recovery tests. Windows compilation checks passed; native Windows execution and power-loss safety have not been established.
 
@@ -154,7 +157,7 @@ The owner authorised deletion of the experimental dataset at `/root/m8-measure/g
 
 At M8 closure, Q1 was in progress and no M8 experimental jobs remained running according to the final internal report. See the subsequent Q1/Q2 update below. No additional M8 experiments are authorised.
 
-## Q1 and Q2 research update — 23 December 2026
+## Historical Q1 and Q2 research update — 23 December 2026
 
 Q1 is provisionally frozen pending independent acceptance. The reported single-vector experiments on ten synthetic exactly low-rank GF(2) matrices achieved 3.6–84× product speedups, with retrospective amortisation thresholds of 86–1,246 products. These are host- and workload-specific measurements. Noisy matrices achieved at most 10% improvement in the initial experiments; random matrices yielded no useful decomposition. The prediction criterion (80% within 20% relative error) was reported as met in three later runs (salts 16–18), but independent verification and validation under different load remain outstanding. The mechanism behind H69 is unconfirmed; a controlled comparison with and without synchronisation remains outstanding.
 
@@ -190,6 +193,57 @@ Separate cache lines under eight threads cost 16–19 ns per operation versus 8.
 The internal transpose reuse audit found only element-wise or bitwise implementations. Detailed Q2 evidence is reported in the private ledger (`ledger/q2_audit.md`, Stages 7–10). Results are internal host-specific measurements, not independently reproduced benchmarks.
 
 Direct CPU and system energy measurements are unavailable on the current virtual host. CPU-time-based energy ratios may be reported only as conditional estimates under equal average CPU power; they are not measurements of total system energy.
+
+## Current research status — 24 December 2026
+
+The first end-to-end CPU inference acceleration has been reported on the Contabo Broadwell virtual host. The following results are internal research evidence, not independent reproduction or general performance guarantees.
+
+### Q3 — Exact computation reuse
+
+CrocIR classifies constant, linear, affine and general bitwise computations and reconstructs algebraic normal forms using the GF(2) Möbius transform. Synthetic experiments reported exact reconstruction and persistent reuse across processes, with 31 passing unit tests at that stage. Absolute cost-model predictions were falsified; the representation-selection rule performed substantially better. Large synthetic speedups do not establish equivalent gains in neural inference. Independent mathematical and implementation audits remain pending.
+
+### Q4 — Reference Workload 01
+
+BitNet b1.58 2B4T, batch-one generation, 2,048 prompt tokens and 256 generated tokens, compared against the pinned optimised bitnet.cpp baseline.
+
+| Metric | Reported outcome |
+| --- | --- |
+| Stock request latency | 82.2 s |
+| Request with dw ternary GEMM kernel | Approximately 65 s (1.26× faster) |
+| Prefill speedup | 1.32–1.89× |
+| CPU time per complete request | 22% lower |
+| Additional memory for dw | 14 MB |
+| Kernel preparation | None |
+| Correctness | Tested final prompt logits bit-identical; 256/256 generated tokens identical |
+| CrocMonster regression tests | 42/42 passed |
+
+The kernel combines established techniques including delayed integer accumulation, lookup-based weight unpacking and aligned accesses. Overflow bounds and implementation correspondence remain subject to independent audit. The public research examples were reported committed as `db20fbb`; the integrated upstream experiment is not claimed to be a public production integration.
+
+The 50% resource-reduction objective has not been reached. Energy is not directly measured on this host. Wall-clock time, CPU time, memory and energy must be evaluated separately.
+
+### Negative results and follow-up research
+
+- Certified LM-head screening preserved tested greedy tokens but did not improve integrated decode latency. Passive OpenMP waiting did not resolve the overhead. Persistent screen loading was slower than reconstruction; reconstruction is preferred for this workload.
+- Under controlled competing CPU load, eight threads achieved only 0.37× the throughput of four threads and consumed approximately three times the CPU time. This is host- and condition-specific evidence, not a universal thread-selection rule. Existing OpenMP mechanisms must be evaluated before implementing a new adaptive selector.
+- RegLUT already implements exact ternary lookup computation relevant to G1. The interleaved single-thread comparison reported near parity with dw (dw/RegLUT ratio approximately 0.97), rather than the predicted advantage. No additional lookup kernel is justified by this result on Broadwell.
+- Batched speculative verification (G2) produced 0/32 bit-identical logit rows, with maximum observed difference approximately 0.653. All 32 tested argmax decisions agreed, but this does not guarantee future agreement. The batch-one positive control matched exactly. The tested verification path is not accepted as exact; attention and the F16 output head require further analysis. The ternary integer matmul path has a separate conditional batch-invariance argument.
+- Combining conservative decision bounds with selective sequential verification is an untested research hypothesis, not a demonstrated improvement.
+- Synchronisation, low-thread-count execution and context reuse remain under investigation. Repeated-context workloads must be reported separately from the unchanged cold-context reference.
+- Independent Kaggle CPU validation was reported in progress; no result is asserted here. Oracle validation and independent audits remain outstanding. No GPU quota is authorised for these experiments.
+
+The current latency decomposition is approximately 40 s prefill plus 25 s decode. For additional speedup factors s_p and s_d, the idealised combined latency is 40/s_p + 25/s_d seconds, before integration overhead. A 50% wall-clock reduction against stock requires at most 41.1 s. This is a cost model, not a benchmark.
+
+### Q5 — CPU-native adaptation
+
+Research is authorised into LoRA, quantised and ternary model adaptation, adaptive rank selection, shared adapter bases, residual compensation and mathematically controlled adapter recombination. Existing implementations and primary literature must be audited before new implementation. Parameter-count reductions are not equivalent to reductions in total training cost. No Q5 performance or training-quality result is claimed.
+
+### Evolutionary mathematical engineering
+
+The proposed cross-cutting research direction extends the existing architecture using established mathematical mechanisms from graph-based genetic programming (TPOT/TPOT2), equality saturation (egg), tensor graph superoptimisation (TASO/Tensat), relational and linear algebra optimisation (SPORES), and instruction-level optimisation (STOKE/LLVM).
+
+The objective is to discover, compose and verify transformations across mathematical expressions, algorithms, representations, persistent storage, memory and processor execution. Exact transformations require verified semantic equivalence; approximate transformations require explicit error and quality criteria. Search, verification and persistence costs must be included in amortisation decisions. SHAP may help prioritise candidates but is not a correctness proof.
+
+Reuse existing Rust implementations and CrocMonster capabilities rather than creating duplicate optimisation engines. The integrated evolutionary search loop, cross-level automatic discovery and neural knowledge extraction remain research objectives, not implemented capabilities. No scientific novelty is claimed for the established constituent methods.
 
 ## Documentation
 
