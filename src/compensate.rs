@@ -11,7 +11,7 @@
 //! local rank > 3, or the state budget); the caller then falls back to another exact route.
 
 use crate::constraint::{Constraint, Instance};
-use rustedduck::gf2::{contract_adaptive, BinaryWeight, Gf2Error};
+use rustedduck::gf2::{contract_adaptive, contract_hybrid, mobius::MobiusBudget, recursive::RecursiveBudget, BinaryWeight, Gf2Error, HybridBudget};
 
 type Row = (Vec<u64>, bool);
 
@@ -27,6 +27,7 @@ pub struct Stats {
     pub branches: usize,  // branching nodes (V28 Thm 5.13)
     pub phase: usize,     // rounds that found phase-cancellation equations (V28 Thm 5.15)
     pub core: usize,      // blocks set aside by core reduction and lifted afterwards (V28 Thm 5.23)
+    pub hybrid: usize,    // counts finished by RustedDuck contract_hybrid (phase sums, Moebius, recursive separators ~ V28 Prop 5.20)
 }
 
 fn rref(mut rows: Vec<Row>, n: usize) -> Option<(Vec<Row>, Vec<usize>)> {
@@ -338,6 +339,29 @@ fn count_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, max_states: 
             // is a representation limit, handled like an exceeded state budget (branch first)
             let k: usize = blocks.iter().map(|b| b.forms.len()).sum();
             let res = if k > 128 { Err(Gf2Error::StateBudget) } else { contract_adaptive(d, &w, max_states) };
+            // adaptive contraction over budget: the hybrid routes with the same per-route allowance before branching
+            let res = match res {
+                Err(Gf2Error::StateBudget) if k <= 128 => {
+                    let m = max_states;
+                    let b = HybridBudget {
+                        states: m,
+                        spectral_products: m,
+                        phase_sums: m,
+                        mobius: MobiusBudget { intersections: m, terms: m },
+                        recursive: RecursiveBudget { nodes: m, interfaces: m },
+                    };
+                    match contract_hybrid(d, &w, b) {
+                        Ok(h) => {
+                            stats.hybrid += 1;
+                            stats.dim = stats.dim.max(d);
+                            stats.blocks += blocks.len();
+                            return Some(h.value());
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                r => r,
+            };
             match res {
                 Ok(res) => {
                     stats.dim = stats.dim.max(d);
@@ -504,7 +528,7 @@ mod tests {
             s ^= s << 17;
             s % m
         };
-        let (mut done, mut absorbed, mut branched, mut phase, mut core) = (0, 0, 0, 0, 0);
+        let (mut done, mut absorbed, mut branched, mut phase, mut core, mut hybrid) = (0, 0, 0, 0, 0, 0);
         for _ in 0..2000 {
             let n = 3 + rnd(10) as u32;
             let mut cs = Vec::new();
@@ -531,6 +555,7 @@ mod tests {
                     absorbed += st.absorbed;
                     branched += st.branches;
                     phase += st.phase;
+                    hybrid += st.hybrid;
                 }
             }
             if let Some((x, st)) = solve(&inst) {
@@ -540,5 +565,6 @@ mod tests {
         }
         assert!(done > 3800 && absorbed > 0 && branched > 0 && phase > 0, "done {done} absorbed {absorbed} branched {branched} phase {phase}");
         assert!(core > 0, "core reduction (V28 Thm 5.23) never applied");
+        eprintln!("hybrid finished {hybrid} counts");
     }
 }
