@@ -9,13 +9,13 @@ extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; 
 /// Q8-START transferred to an 8 GB budget (Q9-22): instead of MAP_POPULATE of the whole 13 GB file (which reads every byte once and keeps
 /// only the tail), request in the background, in execution order, the tensors every token reads (all non-expert tensors except the
 /// token embedding, whose rows are read one per token) and the experts of layers 0 and 1. Returns the bytes requested.
-/// Request pool (Q9-25): CROC_PF_THREADS workers (default 1) share one queue; requests are cut into chunks of at most 8 MiB, so large
+/// Request pool (Q9-25): CROC_PF_THREADS workers (default 1) share one queue; requests are cut into chunks of at most 1 MiB (kernel 5.15 cuts one WILLNEED to max(io_pages, ra_pages) = 1280 KB here, Q9-28), so large
 /// requests reach the device with queue depth (measured: 1 stream 0.75 GB/s, 8 streams 3.7 GB/s on this host).
 pub fn pool(path: &str) -> std::sync::mpsc::Sender<(u64, u64)> {
     let n: usize = std::env::var("CROC_PF_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
     let (tx, rx) = std::sync::mpsc::channel::<(u64, u64)>();
     let (ctx, crx) = std::sync::mpsc::channel::<(u64, u64)>();
-    std::thread::spawn(move || { for (o, len) in rx { let mut p = 0; while p < len { let k = (len - p).min(8 << 20); if ctx.send((o + p, k)).is_err() { return; } p += k; } } });
+    std::thread::spawn(move || { for (o, len) in rx { let mut p = 0; while p < len { let k = (len - p).min(1 << 20); if ctx.send((o + p, k)).is_err() { return; } p += k; } } });
     let crx = std::sync::Arc::new(std::sync::Mutex::new(crx));
     for _ in 0..n {
         let (crx, fd) = (crx.clone(), std::fs::File::open(path).unwrap());
