@@ -34,13 +34,30 @@ extern "C" {
     fn ggml_backend_tensor_get(t: *const c_void, data: *mut c_void, off: usize, size: usize);
 }
 
-struct St { corpus: usize, phase: u8, pos0: usize, rows: Vec<(usize, u8, usize, u32, [i32; 8])> }
+struct St { corpus: usize, phase: u8, pos0: usize, rows: Vec<(usize, u8, usize, u32, [i32; 8])>, dump: Option<std::io::BufWriter<std::fs::File>> }
 
 extern "C" fn cb(t: *mut c_void, ask: bool, ud: *mut c_void) -> bool {
     let name = unsafe { CStr::from_ptr(ggml_get_name(t)) }.to_string_lossy();
+    let st = unsafe { &mut *(ud as *mut St) };
+    // optional dump (env MOETRACE_DUMP) of l_out-<l> and attn_post_norm-<l> on decode tokens:
+    // record = u32 corpus, u32 pos, u32 layer, u32 kind (0 = l_out, 1 = attn_post_norm), then n f32
+    let kind = if name.starts_with("l_out-") { Some(0u32) } else if name.starts_with("attn_post_norm-") { Some(1) } else { None };
+    if let (Some(k), true, true) = (kind, st.dump.is_some(), st.phase == b'G') {
+        if ask { return true; }
+        let n = unsafe { ggml_nelements(t) } as usize;
+        let mut v = vec![0f32; n];
+        unsafe { ggml_backend_tensor_get(t, v.as_mut_ptr() as *mut c_void, 0, n * 4) };
+        let tail = &name[name.find('-').unwrap() + 1..];
+        let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() != tail.len() { eprintln!("note: skipped tensor {name}"); return true; } // views/reshapes of the same data
+        let l: u32 = digits.parse().unwrap();
+        let w = st.dump.as_mut().unwrap();
+        for x in [st.corpus as u32, st.pos0 as u32, l, k] { w.write_all(&x.to_le_bytes()).unwrap(); }
+        for x in v { w.write_all(&x.to_le_bytes()).unwrap(); }
+        return true;
+    }
     let Some(l) = name.strip_prefix("ffn_moe_topk-") else { return !ask };
     if ask { return true; }
-    let st = unsafe { &mut *(ud as *mut St) };
     let n = unsafe { ggml_nelements(t) } as usize;
     assert_eq!(n % 8, 0, "topk not k=8");
     let mut v = vec![0i32; n];
@@ -55,7 +72,8 @@ extern "C" fn cb(t: *mut c_void, ask: bool, ud: *mut c_void) -> bool {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let (n_gen, n_chars): (usize, usize) = (a[2].parse().unwrap(), a[3].parse().unwrap());
-    let mut st = Box::new(St { corpus: 0, phase: b'P', pos0: 0, rows: Vec::new() });
+    let mut st = Box::new(St { corpus: 0, phase: b'P', pos0: 0, rows: Vec::new(),
+        dump: std::env::var("MOETRACE_DUMP").ok().map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap())) });
     unsafe {
         llama_backend_init();
         let mp = llama_model_default_params();
@@ -64,7 +82,7 @@ fn main() {
         let mut cp = llama_context_default_params();
         let put32 = |cp: &mut CtxParams, off: usize, v: u32| cp.0[off..off + 4].copy_from_slice(&v.to_ne_bytes());
         put32(&mut cp, 0, 2048); put32(&mut cp, 4, 2048); put32(&mut cp, 8, 512); put32(&mut cp, 24, 4); put32(&mut cp, 28, 4);
-        cp.0[88..96].copy_from_slice(&(cb as usize).to_ne_bytes());
+        cp.0[88..96].copy_from_slice(&(cb as extern "C" fn(*mut c_void, bool, *mut c_void) -> bool as usize).to_ne_bytes());
         cp.0[96..104].copy_from_slice(&(&mut *st as *mut St as usize).to_ne_bytes());
         let ctx = llama_init_from_model(m, cp);
         assert!(!ctx.is_null(), "context init failed");
@@ -95,6 +113,7 @@ fn main() {
             eprintln!("corpus {ci} {f}: prompt {nt} tokens, rows so far {}", st.rows.len());
         }
     }
+    if let Some(mut w) = st.dump.take() { w.flush().unwrap(); }
     let mut o = std::io::BufWriter::new(std::fs::File::create(&a[4]).unwrap());
     for (c, p, pos, l, e) in &st.rows {
         write!(o, "{c}\t{}\t{pos}\t{l}", *p as char).unwrap();

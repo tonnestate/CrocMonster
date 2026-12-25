@@ -509,10 +509,88 @@ fn js(p: &[f64], q: &[f64]) -> f64 {
     0.5 * kl(p, sp, &m) + 0.5 * kl(q, sq, &m)
 }
 
+/// Q9-9b: exact router recomputation (control) and pre-gate prediction of layer l+1 / l+2 from l_out of layer l.
+/// dump: moetrace MOETRACE_DUMP records (u32 corpus, pos, layer, kind; 2048 f32); trace: moetrace TSV.
+fn pregate(path: &str, dump: &str, trace: &str) {
+    let (mut r, infos, base) = infos(path);
+    let mut f32t = |name: &str| -> Vec<f32> {
+        let (_, dims, ty, off) = infos.iter().find(|i| i.0 == name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(*ty, 0, "{name} not F32");
+        let n: u64 = dims.iter().product();
+        let mut b = vec![0u8; n as usize * 4];
+        r.0.seek(SeekFrom::Start(base + off)).unwrap();
+        r.0.read_exact(&mut b).unwrap();
+        b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+    };
+    let nl = 40usize; let d = 2048usize; let ne = 256usize;
+    let w: Vec<Vec<f32>> = (0..nl).map(|l| f32t(&format!("blk.{l}.ffn_gate_inp.weight"))).collect(); // e*d + i
+    let g: Vec<Vec<f32>> = (0..nl).map(|l| f32t(&format!("blk.{l}.post_attention_norm.weight"))).collect();
+    let mut truth: BTreeMap<(u32, u32, u32), Vec<u32>> = BTreeMap::new();
+    for line in std::fs::read_to_string(trace).unwrap().lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f[1] != "G" { continue; }
+        truth.insert((f[0].parse().unwrap(), f[2].parse().unwrap(), f[3].parse().unwrap()), f[4..12].iter().map(|x| x.parse().unwrap()).collect());
+    }
+    let raw = std::fs::read(dump).unwrap();
+    let rec = 16 + d * 4;
+    assert_eq!(raw.len() % rec, 0);
+    let mut lout: BTreeMap<(u32, u32, u32), Vec<f32>> = BTreeMap::new();
+    let mut apn: BTreeMap<(u32, u32, u32), Vec<f32>> = BTreeMap::new();
+    for c in raw.chunks_exact(rec) {
+        let u = |i: usize| u32::from_le_bytes(c[4 * i..4 * i + 4].try_into().unwrap());
+        let v: Vec<f32> = c[16..].chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect();
+        let k = (u(0), u(1), u(2));
+        if u(3) == 0 { lout.insert(k, v); } else { apn.insert(k, v); }
+    }
+    let rank = |l: usize, x: &[f32], gl: Option<&[f32]>| -> Vec<u32> {
+        let mut s: Vec<(f32, u32)> = (0..ne).map(|e| {
+            let we = &w[l][e * d..(e + 1) * d];
+            let mut a = 0f64;
+            for i in 0..d { a += we[i] as f64 * x[i] as f64 * gl.map_or(1.0, |g| g[i] as f64); }
+            (a as f32, e as u32)
+        }).collect();
+        s.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+        s.into_iter().map(|x| x.1).collect()
+    };
+    let rec_k = |p: &[u32], t: &[u32], k: usize| p.iter().take(k).filter(|e| t.contains(e)).count() as f64 / 8.0;
+    let (mut c0, mut n0) = (0usize, 0usize);
+    let mut acc = [[0f64; 3]; 3]; let mut n1 = [0f64; 3]; // rows: pregate l+1, pregate l+1 ∪ PREV, pregate l+2
+    for (k, x) in &apn {
+        if let Some(t) = truth.get(k) {
+            let p = rank(k.2 as usize, x, None);
+            let mut a: Vec<u32> = p[..8].to_vec(); a.sort(); let mut b = t.clone(); b.sort();
+            n0 += 1; if a == b { c0 += 1; }
+        }
+    }
+    for (&(c, pos, l), x) in &lout {
+        for (row, ahead) in [(0usize, 1u32), (2, 2)] {
+            let l2 = l + ahead;
+            if l2 as usize >= nl { continue; }
+            let Some(t) = truth.get(&(c, pos, l2)) else { continue };
+            let p = rank(l2 as usize, x, Some(&g[l2 as usize]));
+            for (j, kk) in [8usize, 16, 32].iter().enumerate() { acc[row][j] += rec_k(&p, t, *kk); }
+            n1[row] += 1.0;
+            if ahead == 1 {
+                if let Some(prev) = truth.get(&(c, pos.wrapping_sub(1), l2)) {
+                    let mut u: Vec<u32> = p[..8].to_vec(); for e in prev { if !u.contains(e) { u.push(*e); } }
+                    for e in &p[8..] { if !u.contains(e) { u.push(*e); } }
+                    for (j, kk) in [8usize, 16, 32].iter().enumerate() { acc[1][j] += rec_k(&u, t, *kk); }
+                    n1[1] += 1.0;
+                }
+            }
+        }
+    }
+    println!("G0 control: exact top-8 match {c0}/{n0} = {:.4}", c0 as f64 / n0.max(1) as f64);
+    for (row, name) in ["pregate l+1", "pregate l+1 top8 ∪ PREV", "pregate l+2"].iter().enumerate() {
+        println!("{name}\tn={}\trecall@8={:.3}\t@16={:.3}\t@32={:.3}", n1[row], acc[row][0] / n1[row], acc[row][1] / n1[row], acc[row][2] / n1[row]);
+    }
+}
+
 fn main() {
     let files: Vec<String> = std::env::args().skip(1).collect();
     if files.first().map(String::as_str) == Some("scan") { return scan(&files[1]); }
     if files.first().map(String::as_str) == Some("dead") { return dead(&files[1]); }
+    if files.first().map(String::as_str) == Some("pregate") { return pregate(&files[1], &files[2], &files[3]); }
     if files.first().map(String::as_str) == Some("head") { return head(&files[1], &files[2]); }
     if files.first().map(String::as_str) == Some("bytes") {
         // per-token read bytes: tensor size = distance to the next tensor offset (includes alignment padding ≤ 32 B)
