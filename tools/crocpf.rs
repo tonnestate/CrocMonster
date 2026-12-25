@@ -6,7 +6,7 @@
 //! CROC_PROMPT=1 enables streaming of the next layers' experts during prompt batches (default off: no gain in Q9-22).  Without CROC_PREFETCH it is a pure pass-through.
 //! Decode (single-token) batches drive the prefetch; prompt batches only with CROC_PROMPT=1. kick=1 is refuted on this host (Q9-21, warm 1.18x).
 //! Context-params layout: llama.cpp b9918 (cb_eval at 88, user at 96); ik_llama.cpp: CROC_CB_OFF=80 (cb_eval at 80, user at 88).
-//! Q9-38: CROC_TRACE=<file> (instead of prefetch) writes, for every F32/I32 graph tensor, one FNV-1a hash per token row
+//! Q9-38: CROC_TRACE=<file> (instead of prefetch; CROC_TRACE_RAW=prefix,.. selects the raw rows, default l_out-) writes, for every F32/I32 graph tensor, one FNV-1a hash per token row
 //! ("eval name op type ne pos hash"), only while <file>.on exists, the 8 expert ids of ffn_moe_topk-* rows and the raw rows of l_out-* to <file>.f32.
 //! Build: rustc -O --edition 2021 --crate-type cdylib crocpf.rs  (no target-cpu=native: the VDOT kernels enable AVX2/FMA
 //! themselves and croc_vec_dot_cols checks the CPU at run time, so the library also loads on SSE2-only x86-64)
@@ -170,11 +170,11 @@ pub unsafe extern "C" fn croc_vec_dot_cols(ty: i32, n: i32, row: *const u8, cols
 }
 
 // ---- Q9-38 numerical trace -------------------------------------------------------------------------------------------
-struct Trace { out: std::io::BufWriter<std::fs::File>, vals: std::io::BufWriter<std::fs::File>, on: String, active: bool, voff: u64, off: i64, n: i64, eval: u64 }
+struct Trace { out: std::io::BufWriter<std::fs::File>, vals: std::io::BufWriter<std::fs::File>, raw: Vec<String>, on: String, active: bool, voff: u64, off: i64, n: i64, eval: u64 }
 impl Trace {
     fn open(path: &str) -> Trace {
         let f = |p: String| std::io::BufWriter::new(std::fs::File::create(p).expect("crocpf: trace file"));
-        Trace { out: f(path.to_string()), vals: f(format!("{path}.f32")), on: format!("{path}.on"), active: false, voff: 0, off: 0, n: 0, eval: 0 }
+        Trace { out: f(path.to_string()), vals: f(format!("{path}.f32")), raw: std::env::var("CROC_TRACE_RAW").unwrap_or("l_out-".into()).split(',').map(String::from).collect(), on: format!("{path}.on"), active: false, voff: 0, off: 0, n: 0, eval: 0 }
     }
 }
 static TR: Mutex<Option<Trace>> = Mutex::new(None);
@@ -225,7 +225,7 @@ extern "C" fn cb_trace(t: *mut c_void, ask: bool, _ud: *mut c_void) -> bool {
         let pos = if base < 0 { -1 } else { base + r as i64 };
         let extra = if name.starts_with("ffn_moe_topk-") && ty == 26 {
             row.chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap()).to_string()).collect::<Vec<_>>().join(",")
-        } else if name.starts_with("l_out-") && ty == 0 {
+        } else if ty == 0 && tr.raw.iter().any(|p| name.starts_with(p.as_str())) {
             let _ = tr.vals.write_all(row); let o = tr.voff; tr.voff += row.len() as u64; format!("@{o}")
         } else { String::new() };
         let _ = writeln!(tr.out, "{} {} {} {} {},{},{},{} {} {:016x} {}", tr.eval, name, opn, ty, ne[0], ne[1], ne[2], ne[3], pos, fnv(row), extra);

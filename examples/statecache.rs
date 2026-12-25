@@ -6,6 +6,7 @@
 //! restore, and the log-probabilities it yields must equal, bit for bit, those recorded when the state was made.
 //! Afterwards the slot holds the state of the whole prefix, and a request that starts with the prefix continues from it.
 //! CROC_STATE_EXACT=1 (with the server started with -ctxcp 0, see /root/q4/server-8g.sh): the state covers tokens[..n-64]
+//! (tokens[..n-T] with CROC_FA_TILE_MIN=T, then -ctxcp stays on for T <= 4)
 //! and the slot is restored to it again after the probe, so the first request recomputes >= 64 tokens in one ubatch and
 //! equals a cold full prompt bit for bit (reference configuration R64, ledger Q9-38c); costs 64 extra prompt tokens.
 //! Any mismatch removes the entry and rebuilds it; the server itself never depends on this tool.
@@ -126,7 +127,10 @@ fn run(addr: &str, slots: &str, prefix: &str, model: &Path, server: &Path, exec:
     let tok = post(addr, "/tokenize", json!({"content": prefix, "add_special": true, "parse_special": true}))?;
     let tokens: Vec<u32> = tok["tokens"].as_array().ok_or("tokenize")?.iter().filter_map(|t| t.as_u64().map(|x| x as u32)).collect();
     let exact = std::env::var("CROC_STATE_EXACT").is_ok_and(|v| v == "1");
-    let keep = if exact { 64 } else { 1 }; // tokens computed after every restore
+    // tokens computed after every restore: 64 = the stock tiled-FA threshold; with CROC_FA_TILE_MIN=T (patched ggml,
+    // ledger Q9-39b) T tokens suffice, because every prompt ubatch of >= T rows already takes the batch-invariant path
+    let tile_min = std::env::var("CROC_FA_TILE_MIN").ok().and_then(|v| v.parse::<usize>().ok()).filter(|t| (2..=64).contains(t));
+    let keep = if exact { tile_min.unwrap_or(64) } else { 1 };
     if tokens.len() <= keep {
         return Err(format!("prefix needs more than {keep} tokens"));
     }
