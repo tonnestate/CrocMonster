@@ -269,10 +269,12 @@ Q10-3 (confusable wording) and Q10-4 (distractor numbers, inverse percentages, p
 |---|---|---|---|---|---|
 | Q10-3 | 1/24 | 23/24 | 19/24 | 0 | 16 instead of 48 |
 | Q10-4 | 12/24 | 24/24 | 23/24 | 0 | 14 instead of 48 |
+| Q10-5 longer multistage tasks | 7/24 | 24/24 | 24/24 | 0 | 12 instead of 48 |
 
 - Q10-3 and Q10-4 acceptance figures are rescorings with the current acceptance rule. Percentages written as rates or factors (0.3, 1.1) count as uses of the text number. Coverage counts only statements the answer depends on.
 - A task with irrelevant numbers is accepted when both formalisations independently leave exactly the same numbers unused.
 - The traps did not produce a well-formed but wrong formalisation at this model, so the protective value of the dual check is still unmeasured.
+- **Less neural work per formalisation (Q10-6):** a persistent local model server keeps the shared instruction block in its KV cache, so only about 60 instead of about 230 prompt tokens are evaluated per call. This halves the median formalisation call from 37 s to 18 s on the same CPU with the same model, and accuracy is unchanged (24/24). The CLI uses it with `CROC_SERVER=host:port`.
 
 The answer path is a library function (`src/pipeline.rs`, CLI `examples/croc.rs`): stored capability first, otherwise two checked formalisations, then the confirmed template is stored. Example: after the Q10-2 run, a new coat-price task with unseen numbers was answered from the stored capability in about 1 ms without a model call. Through the model it takes about 100 s. A Q10-3 set with deliberately confusable wording measures whether the second formalisation catches misreadings.
 
