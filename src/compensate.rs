@@ -84,10 +84,14 @@ fn affine_support(s: &[bool]) -> bool {
     pts.iter().all(|&a| pts.iter().all(|&b| pts.iter().all(|&c| s[a ^ b ^ c])))
 }
 
-/// Measurement switches: COMP_OFF=hybrid,dual,core disables those steps (read once).
+/// Measurement switches (read once): COMP_OFF=hybrid,dual disables, COMP_ON=core enables.
+/// Core reduction is off by default: n = 3 repetitions (run10, 2026-12-25) showed it 15-24% slower
+/// on the parity families that select routes here, because branching is cheaper at these sizes.
 fn off(step: &str) -> bool {
-    static OFF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    OFF.get_or_init(|| std::env::var("COMP_OFF").unwrap_or_default()).split(',').any(|s| s == step)
+    static ENV: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    let (on, off) = ENV.get_or_init(|| (std::env::var("COMP_ON").unwrap_or_default(), std::env::var("COMP_OFF").unwrap_or_default()));
+    let has = |l: &String| l.split(',').any(|s| s == step);
+    if step == "core" { !has(on) || has(off) } else { has(off) }
 }
 
 struct Block {
@@ -402,22 +406,19 @@ pub fn count(inst: &Instance, max_states: usize) -> Option<(u128, Stats)> {
     count_rec(inst.vars as usize, eqs, pending, max_states, &mut stats).map(|c| (c, stats))
 }
 
-/// V28 Thm 5.23 (core reduction), greedy split. An option of a block is an affine hyperplane
-/// m.t = c of its local space contained in its support. A block moves from the core K to R when one
-/// option's linear part is independent of all forms of the other core blocks and of the options
-/// already in R. Returns (K, R with (block, m, c)).
+/// V28 Thm 5.23 (core reduction), greedy split with a sufficient O(forms) independence test.
+/// An option of a block is an affine hyperplane m.t = c of its local space contained in its
+/// support. It is independent of the forms of all other core blocks and of the options already
+/// moved when its linear part has a coordinate that none of those uses (private coordinate,
+/// C25). The exact span test (first version) cost O(B^2) per node and was slower than branching
+/// (run8, 2026-12-25). Returns (K, R with (block, m, c)).
 fn core_split(blocks: &[Block]) -> (Vec<usize>, Vec<(usize, usize, bool)>) {
-    fn insert(basis: &mut Vec<u128>, mut v: u128) -> bool {
-        for &b in basis.iter() {
-            v = v.min(v ^ b);
-        }
-        if v == 0 {
-            return false;
-        }
-        basis.push(v);
-        basis.sort_unstable_by(|a, b| b.cmp(a));
-        true
+    let support: Vec<u128> = blocks.iter().map(|b| b.forms.iter().fold(0, |a, f| a | f)).collect();
+    let mut cnt = [0u32; 128];
+    for &sp in &support {
+        (0..128).filter(|i| sp >> i & 1 == 1).for_each(|i| cnt[i] += 1);
     }
+    let mut used = 0u128; // coordinates of moved options
     let mut in_k = vec![true; blocks.len()];
     let mut r: Vec<(usize, usize, bool)> = Vec::new();
     loop {
@@ -426,26 +427,19 @@ fn core_split(blocks: &[Block]) -> (Vec<usize>, Vec<(usize, usize, bool)>) {
             if !in_k[j] {
                 continue;
             }
-            let mut basis = Vec::new();
-            for (i, b) in blocks.iter().enumerate() {
-                if in_k[i] && i != j {
-                    b.forms.iter().for_each(|&f| {
-                        insert(&mut basis, f);
-                    });
-                }
-            }
-            for &(i, m, _) in &r {
-                insert(&mut basis, lin(&blocks[i], m));
+            // coordinates no other core block and no moved option touches
+            let private = (0..128).filter(|&i| support[j] >> i & 1 == 1 && cnt[i] == 1 && used >> i & 1 == 0).fold(0u128, |a, i| a | 1 << i);
+            if private == 0 {
+                continue;
             }
             let b = &blocks[j];
-            let pick = (1..1usize << b.vars.len())
-                .flat_map(|m| [(m, false), (m, true)])
-                .find(|&(m, c)| {
-                    (0..b.sup.len()).all(|t| b.sup[t] || ((m & t).count_ones() & 1 == 1) != c)
-                        && insert(&mut basis.clone(), lin(b, m))
-                });
+            let pick = (1..1usize << b.vars.len()).flat_map(|m| [(m, false), (m, true)]).find(|&(m, c)| {
+                lin(b, m) & private != 0 && (0..b.sup.len()).all(|t| b.sup[t] || ((m & t).count_ones() & 1 == 1) != c)
+            });
             if let Some((m, c)) = pick {
                 in_k[j] = false;
+                (0..128).filter(|i| support[j] >> i & 1 == 1).for_each(|i| cnt[i] -= 1);
+                used |= lin(b, m);
                 r.push((j, m, c));
                 moved = true;
             }
@@ -535,7 +529,7 @@ fn dual_choices(blocks: &[Block]) -> Option<Option<Vec<usize>>> {
     Some(Some(u))
 }
 
-fn solve_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, stats: &mut Stats) -> Option<Option<Vec<bool>>> {
+fn solve_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, stats: &mut Stats, core: bool) -> Option<Option<Vec<bool>>> {
     if stats.branches > MAX_BRANCHES {
         return None;
     }
@@ -543,12 +537,12 @@ fn solve_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, stats: &mut 
         Reduced::Unsat => Some(None),
         Reduced::Open { x0, blocks, .. } if blocks.is_empty() => Some(Some(x0)),
         Reduced::Open { x0, blocks, .. } => {
-            let (k, r) = if off("core") { ((0..blocks.len()).collect(), Vec::new()) } else { core_split(&blocks) };
+            let (k, r) = if core { core_split(&blocks) } else { ((0..blocks.len()).collect(), Vec::new()) };
             if !r.is_empty() {
                 // V28 Thm 5.23: SAT(F) iff SAT(core); a core witness lifts by one elimination
                 stats.core += r.len();
-                let core: Vec<Constraint> = k.iter().map(|&i| blocks[i].c.clone()).collect();
-                let Some(x) = solve_rec(n, eqs.clone(), core, stats)? else { return Some(None) };
+                let core_cs: Vec<Constraint> = k.iter().map(|&i| blocks[i].c.clone()).collect();
+                let Some(x) = solve_rec(n, eqs.clone(), core_cs, stats, core)? else { return Some(None) };
                 let mut lift = eqs;
                 for &i in &k {
                     for &v in &blocks[i].vars {
@@ -582,7 +576,7 @@ fn solve_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, stats: &mut 
             }
             stats.branches += 1;
             for (e, p) in branch(n, &eqs, blocks, &x0) {
-                if let Some(x) = solve_rec(n, e, p, stats)? {
+                if let Some(x) = solve_rec(n, e, p, stats, core)? {
                     return Some(Some(x));
                 }
             }
@@ -594,9 +588,14 @@ fn solve_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, stats: &mut 
 /// Exact decision with witness by depth-first branching (V28 Thm 5.13), polynomial space.
 /// Some(None) = UNSAT; None = outside the representation.
 pub fn solve(inst: &Instance) -> Option<(Option<Vec<bool>>, Stats)> {
+    solve_with(inst, !off("core"))
+}
+
+/// As `solve`, with core reduction (V28 Thm 5.23) chosen explicitly.
+pub fn solve_with(inst: &Instance, core: bool) -> Option<(Option<Vec<bool>>, Stats)> {
     let (eqs, pending) = start(inst);
     let mut stats = Stats::default();
-    let r = solve_rec(inst.vars as usize, eqs, pending, &mut stats)?;
+    let r = solve_rec(inst.vars as usize, eqs, pending, &mut stats, core)?;
     if let Some(x) = &r {
         assert!(inst.check(x), "compensate witness fails check");
     }
@@ -745,7 +744,10 @@ mod tests {
                     hybrid += st.hybrid;
                 }
             }
-            if let Some((x, st)) = solve(&inst) {
+            if let Some((x, _)) = solve(&inst) {
+                assert_eq!(x.is_some(), brute > 0, "{inst:?}");
+            }
+            if let Some((x, st)) = solve_with(&inst, true) {
                 assert_eq!(x.is_some(), brute > 0, "{inst:?}");
                 core += st.core;
                 dual += st.dual;
