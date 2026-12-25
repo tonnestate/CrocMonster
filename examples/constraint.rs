@@ -292,7 +292,9 @@ fn main() {
         }
     }
     // T138 family (Delta = 6, unsatisfiable w.h.p.): bounded-degree closure provably fails asymptotically
-    for &n in &[3u32, 4, 5, 6] {
+    // X1N=8,10 overrides the sizes (scaling runs)
+    let x1n: Vec<u32> = std::env::var("X1N").map_or(vec![3, 4, 5, 6], |v| v.split(',').filter_map(|x| x.parse().ok()).collect());
+    for &n in &x1n {
         for seed in 1..=3u64 {
             let mut r = Rng(seed * 15485863 + n as u64);
             run("x1-3sat-d6", n, seed, &t138(n, 6 * n, &mut r), timeout);
