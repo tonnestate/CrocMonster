@@ -5,6 +5,9 @@
 //! The saved state covers the prefix without its last token. That token is always computed by the server after the
 //! restore, and the log-probabilities it yields must equal, bit for bit, those recorded when the state was made.
 //! Afterwards the slot holds the state of the whole prefix, and a request that starts with the prefix continues from it.
+//! CROC_STATE_EXACT=1 (with the server started with -ctxcp 0, see /root/q4/server-8g.sh): the state covers tokens[..n-64]
+//! and the slot is restored to it again after the probe, so the first request recomputes >= 64 tokens in one ubatch and
+//! equals a cold full prompt bit for bit (reference configuration R64, ledger Q9-38c); costs 64 extra prompt tokens.
 //! Any mismatch removes the entry and rebuilds it; the server itself never depends on this tool.
 //! STATECACHE_PRELOAD names the server's LD_PRELOAD library (hashed, not loaded into this tool).
 use crocmonster::statecache::{Manifest, StateCache, STATE_HEADER};
@@ -122,8 +125,10 @@ fn run(addr: &str, slots: &str, prefix: &str, model: &Path, server: &Path, exec:
     let t_ready = t0.elapsed().as_secs_f64();
     let tok = post(addr, "/tokenize", json!({"content": prefix, "add_special": true, "parse_special": true}))?;
     let tokens: Vec<u32> = tok["tokens"].as_array().ok_or("tokenize")?.iter().filter_map(|t| t.as_u64().map(|x| x as u32)).collect();
-    if tokens.len() < 2 {
-        return Err("prefix needs at least two tokens".into());
+    let exact = std::env::var("CROC_STATE_EXACT").is_ok_and(|v| v == "1");
+    let keep = if exact { 64 } else { 1 }; // tokens computed after every restore
+    if tokens.len() <= keep {
+        return Err(format!("prefix needs more than {keep} tokens"));
     }
     let n = tokens.len();
     let m = Manifest { weights, tokenizer, tokens: tokens.clone(), backend, exec: format!("{exec} | {}", env.join(" ")), format: format!("{STATE_HEADER:?}") };
@@ -136,11 +141,12 @@ fn run(addr: &str, slots: &str, prefix: &str, model: &Path, server: &Path, exec:
         let t = Instant::now();
         let r = post(addr, "/slots/0?action=restore", json!({"filename": e.file}))?;
         let t_restore = t.elapsed().as_secs_f64();
-        if r["n_restored"].as_u64() == Some(n as u64 - 1) {
+        if r["n_restored"].as_u64() == Some((n - keep) as u64) {
             let t = Instant::now();
             let v = complete(addr, &tokens, 10)?;
             let t_probe = t.elapsed().as_secs_f64();
-            if check(&v, n - 1, 1) && probe_of(&v) == e.probe {
+            let again = || post(addr, "/slots/0?action=restore", json!({"filename": e.file})).map(|r| r["n_restored"].as_u64() == Some((n - keep) as u64));
+            if check(&v, n - keep, keep) && probe_of(&v) == e.probe && (!exact || again()?) {
                 cache.prune().map_err(|e| e.to_string())?;
                 return Ok(json!({"statecache": "restored", "key": &key[..16], "tokens": n, "identity_s": t_ident, "ready_s": t_ready, "restore_s": t_restore,
                                  "last_token_s": t_probe, "total_s": t0.elapsed().as_secs_f64(), "probe_equal": true}));
@@ -149,21 +155,24 @@ fn run(addr: &str, slots: &str, prefix: &str, model: &Path, server: &Path, exec:
         cache.forget(&key, &e.file).map_err(|e| e.to_string())?; // incompatible after all: never served
         eprintln!("statecache: entry {} failed verification and was removed", &key[..16]);
     }
-    // Create: state of tokens[..n-1], saved; then the last token, whose log-probabilities become the probe.
+    // Create: state of tokens[..n-keep], saved; then the rest, whose last log-probabilities become the probe.
     post(addr, "/slots/0?action=erase", json!({}))?;
     let t = Instant::now();
-    let v = complete(addr, &tokens[..n - 1], 0)?;
-    if !check(&v, 0, n - 1) {
+    let v = complete(addr, &tokens[..n - keep], 0)?;
+    if !check(&v, 0, n - keep) {
         return Err(format!("unexpected prompt accounting: {}", v["timings"]));
     }
     let t_prefix = t.elapsed().as_secs_f64();
     let s = post(addr, "/slots/0?action=save", json!({"filename": file}))?;
-    if s["n_saved"].as_u64() != Some(n as u64 - 1) {
-        return Err(format!("saved {} tokens, expected {}", s["n_saved"], n - 1));
+    if s["n_saved"].as_u64() != Some((n - keep) as u64) {
+        return Err(format!("saved {} tokens, expected {}", s["n_saved"], n - keep));
     }
     let v = complete(addr, &tokens, 10)?;
-    if !check(&v, n - 1, 1) {
+    if !check(&v, n - keep, keep) {
         return Err(format!("unexpected prompt accounting after save: {}", v["timings"]));
+    }
+    if exact && post(addr, "/slots/0?action=restore", json!({"filename": file}))?["n_restored"].as_u64() != Some((n - keep) as u64) {
+        return Err("re-restore after probe failed".into());
     }
     cache.record(&m, &file, &probe_of(&v)).map_err(|e| e.to_string())?;
     cache.prune().map_err(|e| e.to_string())?;
