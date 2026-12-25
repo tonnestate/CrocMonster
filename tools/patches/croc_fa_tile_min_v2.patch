@@ -1,0 +1,104 @@
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -8922,13 +8922,13 @@
+                     }
+                 }
+             }
+-            memset(KQ, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(float));
+-            simd_gemm(KQ, (const float *)Q_q, K_f32, Q_TILE_SZ, DK, KV_TILE_SZ);
+-            ggml_vec_scale_f32(Q_TILE_SZ * KV_TILE_SZ, KQ, scale);
++            memset(KQ, 0, tile_rows * KV_TILE_SZ * sizeof(float));
++            simd_gemm(KQ, (const float *)Q_q, K_f32, tile_rows, DK, KV_TILE_SZ);
++            ggml_vec_scale_f32(tile_rows * KV_TILE_SZ, KQ, scale);
+ 
+             // Set padded KQ entries to -inf so softmax gives them zero weight
+             if (kv_tile < KV_TILE_SZ) {
+-                for (int tq = 0; tq < Q_TILE_SZ; tq++) {
++                for (int tq = 0; tq < tile_rows; tq++) {
+                     for (int tk = kv_tile; tk < KV_TILE_SZ; tk++) {
+                         KQ[tq * KV_TILE_SZ + tk] = -INFINITY;
+                     }
+@@ -8936,8 +8936,8 @@
+             }
+ 
+             if (logit_softcap != 0.0f) {
+-                ggml_vec_tanh_f32(Q_TILE_SZ * KV_TILE_SZ, KQ, KQ);
+-                ggml_vec_scale_f32(Q_TILE_SZ * KV_TILE_SZ, KQ, logit_softcap);
++                ggml_vec_tanh_f32(tile_rows * KV_TILE_SZ, KQ, KQ);
++                ggml_vec_scale_f32(tile_rows * KV_TILE_SZ, KQ, logit_softcap);
+             }
+ 
+             if (mask) {
+@@ -8946,7 +8946,7 @@
+ 
+             bool skip[Q_TILE_SZ] = {};
+ 
+-            for (int tq = 0; tq < Q_TILE_SZ; tq++) {
++            for (int tq = 0; tq < tile_rows; tq++) {
+                 float * kq_row = KQ + tq * KV_TILE_SZ;
+ 
+                 float tile_max;
+@@ -8981,12 +8981,12 @@
+                     memcpy(V32 + tk * DV, v_data, DV * sizeof(float));
+                 }
+             }
+-            for (int tq = 0; tq < Q_TILE_SZ; tq++) {
++            for (int tq = 0; tq < tile_rows; tq++) {
+                 if (skip[tq]) {
+                     memset(KQ + tq * KV_TILE_SZ, 0, KV_TILE_SZ * sizeof(float));
+                 }
+             }
+-            simd_gemm(VKQ32, KQ, V32, Q_TILE_SZ, KV_TILE_SZ, DV);
++            simd_gemm(VKQ32, KQ, V32, tile_rows, KV_TILE_SZ, DV);
+         }
+ 
+         // sinks (apply only to valid rows in the tile)
+@@ -9098,6 +9098,17 @@
+     }
+ }
+ 
++// CrocMonster Q9-39b/d: CROC_FA_TILE_MIN=n (1 <= n <= 64; n=1 also routes decode rows here, Q9-39d) lets prompt ubatches with >= n query rows take the tiled F32
++// path, whose row results do not depend on the batch (zero-filled tile; Q9-38b E64). Unset = stock threshold.
++static int64_t croc_fa_tile_min(int64_t stock) {
++    static const int64_t v = [stock] {
++        const char * e = getenv("CROC_FA_TILE_MIN");
++        const long n = e ? strtol(e, nullptr, 10) : 0;
++        return (n >= 1 && n <= stock) ? (int64_t) n : stock;
++    }();
++    return v;
++}
++
+ static void ggml_compute_forward_flash_attn_ext_f16(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+@@ -9147,7 +9158,7 @@
+     const bool use_ref = params->use_ref;
+ 
+     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
+-    const bool use_split_kv_path = !use_ref && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
++    const bool use_split_kv_path = !use_ref && croc_fa_tile_min(ggml_fa_tile_config::Q) > 1 && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+ 
+     if (use_split_kv_path) {
+         const int64_t chunk_size = (nek1 + nth - 1) / nth;
+@@ -9208,7 +9219,7 @@
+                                (q->type == GGML_TYPE_F32 &&
+                                 kv_is_f32_or_f16 &&
+                                 k->type == v->type &&
+-                                neq1 >= Q_TILE_SZ);
++                                neq1 >= croc_fa_tile_min(Q_TILE_SZ));
+ #ifdef GGML_SIMD
+ #if defined(__ARM_FEATURE_SVE)
+         const int64_t f32_epr = svcntw();
+--- a/ggml/src/ggml-cpu/llamafile/sgemm.cpp
++++ b/ggml/src/ggml-cpu/llamafile/sgemm.cpp
+@@ -3862,7 +3862,9 @@
+ 
+     // only enable sgemm for prompt processing
+ #if !defined(__MMA__)
+-    if (n < 2)
++    // CrocMonster Q9-39d: CROC_FA_TILE_MIN=1 lets F32xF32 take tinyBLAS at n=1 too (per-element chain independent of n).
++    static const bool croc_rowinv = [] { const char * e = getenv("CROC_FA_TILE_MIN"); return e && strtol(e, nullptr, 10) == 1; }();
++    if (n < 2 && !(n == 1 && croc_rowinv && Atype == GGML_TYPE_F32 && Btype == GGML_TYPE_F32))
+         return false;
+ #endif
+ 
