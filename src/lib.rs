@@ -17,6 +17,7 @@ pub mod knowledge;
 pub mod linear;
 pub mod pipeline;
 pub mod profile;
+pub mod search;
 pub mod select;
 pub mod startup;
 mod runs;

@@ -23,9 +23,13 @@ pub enum Route {
     Horn,
     DualHorn,
     Matching,
+    Search,
     Compensate,
     Kernel,
 }
+
+/// Node budget of the search route tried before compensation (run14).
+pub const SEARCH_BUDGET: u64 = 2000;
 
 /// Closure flags in the order of `Route` (first six).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -471,6 +475,11 @@ fn exact_one_quotient(inst: &Instance) -> Option<Option<Vec<bool>>> {
 }
 
 pub fn solve(inst: &Instance) -> (Answer, Route) {
+    solve_with(inst, std::env::var_os("NO_SEARCH").is_none())
+}
+
+/// `search`: try the budgeted search route before compensation.
+pub fn solve_with(inst: &Instance, search: bool) -> (Answer, Route) {
     let n = inst.vars as usize;
     let (cl, rels) = classify(inst);
     let checked = |x: Vec<bool>, r: Route| {
@@ -509,6 +518,15 @@ pub fn solve(inst: &Instance) -> (Answer, Route) {
             Some(x) => checked(x, Route::Matching),
             None => (Answer::Unsat, Route::Matching),
         };
+    }
+    // run14b: with an XOR part compensation is the faster exact route, search is tried without one
+    if search && !inst.constraints.iter().any(|c| matches!(c, Constraint::Xor(..))) {
+        if let Some(r) = crate::search::cnf(inst, 8).and_then(|c| crate::search::dpll(n, &c, SEARCH_BUDGET)) {
+            return match r {
+                Some(x) => checked(x, Route::Search),
+                None => (Answer::Unsat, Route::Search),
+            };
+        }
     }
     // parity part present: affine branching (V28 Thm 5.13) before the kernel; measured 2026-12-24
     // median 0.34 ms vs 42 ms (mixed) and 0.64 ms vs 5.4 ms (1-in-3)
@@ -626,13 +644,15 @@ mod tests {
                 });
             }
             let inst = Instance { vars, constraints: cs };
-            let (a, r) = solve(&inst);
-            seen.insert(r);
             let b = brute(&inst);
-            assert_eq!(matches!(a, Answer::Sat(_)), b > 0, "round {round} route {r:?}: {inst:?}");
+            for search in [false, true] {
+                let (a, r) = solve_with(&inst, search);
+                seen.insert(r);
+                assert_eq!(matches!(a, Answer::Sat(_)), b > 0, "round {round} route {r:?}: {inst:?}");
+            }
             assert_eq!(count(&inst).0, b, "count, round {round}");
         }
-        for r in [Route::Affine, Route::Bijunctive, Route::Horn, Route::Compensate] {
+        for r in [Route::Affine, Route::Bijunctive, Route::Horn, Route::Search, Route::Compensate] {
             assert!(seen.contains(&r), "route {r:?} never exercised: {seen:?}");
         }
     }
