@@ -48,7 +48,12 @@ pub fn accepts(x1: &Formalized, x2: &Formalized) -> bool {
 
 /// Parse and evaluate one model answer (`;` or newlines separate statements).
 pub fn formalize(text: &str, answer: &str) -> Formalized {
-    let p = Program::parse(&answer.replace(';', "\n"));
+    // German transliteration: the model writes füllmenge and fuellmenge for the same binding (Q10-5 f20i2)
+    let mut a = answer.replace(';', "\n");
+    for (u, t) in [("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("Ä", "Ae"), ("Ö", "Oe"), ("Ü", "Ue"), ("ß", "ss")] {
+        a = a.replace(u, t);
+    }
+    let p = Program::parse(&a);
     let value = p.as_ref().and_then(|p| p.eval()).map(|(v, _)| v);
     let unused = p.as_ref().map(|p| coverage(text, p));
     let covered = unused.as_ref().is_some_and(|u| u.is_empty());
@@ -100,6 +105,12 @@ impl Solver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn umlaut_spellings_name_the_same_binding() {
+        let f = formalize("360 Liter, 110 Liter, 10 pro Minute", "fuellmenge = 360 - 110; answer = füllmenge / 10");
+        assert_eq!(f.value.and_then(|q| q.integer()), Some(25));
+    }
 
     #[test]
     fn second_instance_is_answered_without_model() {
