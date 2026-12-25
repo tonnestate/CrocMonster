@@ -554,6 +554,28 @@ fn main() {
         println!("TOTAL\tstored_MB={:.1}\tread_MB_per_token={:.1}", ts / 1e6, tr / 1e6);
         return;
     }
+    if files.first().map(String::as_str) == Some("rankp") { return rankp(&files[1], &files[2], &files[3], &files[4..]); }
+    if files.first().map(String::as_str) == Some("f32") {
+        // exact narrower representability of every F32 tensor: bf16 (low 16 bits zero) and IEEE f16 round trip
+        let (mut r, infos, base) = infos(&files[1]);
+        let (mut tb, mut tf, mut tn) = (0u64, 0u64, 0u64);
+        for (name, dims, ty, off) in infos.iter().filter(|i| i.2 == 0) {
+            let n: u64 = dims.iter().product();
+            let mut buf = vec![0u8; n as usize * 4];
+            r.0.seek(SeekFrom::Start(base + off)).unwrap(); r.0.read_exact(&mut buf).unwrap();
+            let (mut nb, mut nf) = (0u64, 0u64);
+            for c in buf.chunks_exact(4) {
+                let x = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                if x & 0xffff != 0 { nb += 1; }
+                let v = f32::from_bits(x);
+                if f16(f32_to_f16_any(v)) != v && !v.is_nan() { nf += 1; }
+            }
+            tb += if nb == 0 { n } else { 0 }; tf += if nf == 0 { n } else { 0 }; tn += n;
+            if !name.contains("blk.") || name.starts_with("blk.0.") || name.starts_with("blk.3.") { println!("{name}\ttype={ty}\tn={n}\tnot_bf16={nb}\tnot_f16={nf}"); }
+        }
+        println!("F32TOTAL\tn={tn}\tbf16_exact_tensors_elems={tb}\tf16_exact_tensors_elems={tf}");
+        return;
+    }
     if files.first().map(String::as_str) == Some("tied") {
         // byte comparison of token_embd.weight and output.weight in 64 MiB pieces
         let (mut r, infos, base) = infos(&files[1]);
@@ -602,6 +624,81 @@ fn main() {
     }
 }
 
+/// round-to-nearest f32 -> f16 bits (only used for an exact round-trip test, so rounding details do not matter for exact values)
+fn f32_to_f16_any(v: f32) -> u16 {
+    let x = v.to_bits(); let s = ((x >> 16) & 0x8000) as u16; let e = ((x >> 23) & 0xff) as i32 - 127 + 15; let m = x & 0x7f_ffff;
+    if e >= 31 { return s | 0x7c00; }
+    if e <= 0 { if e < -10 { return s; } let m = m | 0x80_0000; let sh = (14 - e) as u32; return s | ((m + (1 << (sh - 1))) >> sh) as u16; }
+    let h = ((e as u32) << 10) | (m >> 13); let h = h + ((m >> 12) & 1); s | h as u16
+}
+
+const P: u64 = 2_147_483_647; // 2^31 - 1
+fn pw(mut a: u64, mut e: u64) -> u64 { let mut r = 1; a %= P; while e > 0 { if e & 1 == 1 { r = r * a % P; } a = a * a % P; e >>= 1; } r }
+/// exact image of a finite f32 in F_p (every finite f32 is m * 2^k with integer m; p odd, so 2 is invertible)
+fn modp(x: f32) -> u64 {
+    if x == 0.0 { return 0; }
+    let b = x.to_bits(); let e = ((b >> 23) & 255) as i64; let mut m = (b & 0x7f_ffff) as u64; let k;
+    if e == 0 { k = -149i64; } else { m |= 0x80_0000; k = e - 150; }
+    let mut v = m % P;
+    v = if k >= 0 { v * pw(2, k as u64) % P } else { v * pw(pw(2, P - 2), (-k) as u64) % P };
+    if b >> 31 == 1 { (P - v) % P } else { v }
+}
+
+/// Dequantize all rows of a 2-D tensor or of one expert slice (e) of a 3-D tensor: rows x cols, row-major f32.
+fn load_rows(r: &mut R<std::io::BufReader<std::fs::File>>, base: u64, info: &Info, e: Option<u64>, t: &BTreeMap<String, Vec<i64>>) -> (usize, usize, Vec<f32>) {
+    let (cols, rows) = (info.1[0] as usize, info.1[1] as usize);
+    let bs = match info.2 { 0 => 4 * 256, 14 => 210, 18 => 98, 22 => 82, 23 => 136, ty => panic!("type {ty}") };
+    let bytes = rows * cols / 256 * bs;
+    let off = base + info.3 + e.unwrap_or(0) * bytes as u64;
+    let mut buf = vec![0u8; bytes];
+    r.0.seek(SeekFrom::Start(off)).unwrap(); r.0.read_exact(&mut buf).unwrap();
+    let mut y = vec![0f32; rows * cols];
+    for (i, blk) in buf.chunks_exact(bs).enumerate() {
+        let o = &mut y[256 * i..256 * i + 256];
+        match info.2 { 0 => for j in 0..256 { o[j] = f32::from_le_bytes(blk[4 * j..4 * j + 4].try_into().unwrap()) }, 14 => deq_q6k(blk, o), ty => deq(ty, blk, t, o) }
+    }
+    (rows, cols, y)
+}
+
+/// Exact rank over F_p (a lower bound for the rank over Q, equal for all but finitely many p) of stacked vectors of length n.
+struct Ech { n: usize, piv: Vec<(usize, Vec<u64>)> }
+impl Ech {
+    fn add(&mut self, v: &[f32]) -> bool {
+        if self.piv.len() == self.n { return false; }
+        let mut w: Vec<u64> = v.iter().map(|&x| modp(x)).collect();
+        for (c, p) in &self.piv { let f = w[*c]; if f != 0 { for j in 0..self.n { w[j] = (w[j] + (P - f) * p[j]) % P; } } }
+        if let Some(c) = w.iter().position(|&x| x != 0) {
+            let inv = pw(w[c], P - 2); for x in w.iter_mut() { *x = *x * inv % P; }
+            self.piv.push((c, w)); true
+        } else { false }
+    }
+}
+
+/// rankp model hdr mode spec...: mode "rows" stacks rows (read maps, vectors in R^cols), "cols" stacks columns (write maps, vectors in R^rows).
+/// spec = tensor name or name@expert. Prints rank after each spec; stops a spec early once the target dimension is reached.
+fn rankp(path: &str, hdr: &str, mode: &str, specs: &[String]) {
+    let t = tables(hdr);
+    let (mut r, infos, base) = infos(path);
+    let mut ech: Option<Ech> = None;
+    for sp in specs {
+        let (name, e) = match sp.split_once('@') { Some((n, e)) => (n, Some(e.parse::<u64>().unwrap())), None => (sp.as_str(), None) };
+        let info = infos.iter().find(|i| i.0 == name).unwrap_or_else(|| panic!("no tensor {name}"));
+        let (rows, cols, y) = load_rows(&mut r, base, info, e, &t);
+        let n = if mode == "rows" { cols } else { rows };
+        let ec = ech.get_or_insert(Ech { n, piv: vec![] });
+        assert_eq!(ec.n, n, "dimension mismatch at {sp}");
+        let before = ec.piv.len();
+        let cnt = if mode == "rows" { rows } else { cols };
+        let mut v = vec![0f32; n];
+        for i in 0..cnt {
+            if ec.piv.len() == n { break; }
+            if mode == "rows" { v.copy_from_slice(&y[i * cols..(i + 1) * cols]); } else { for j in 0..rows { v[j] = y[j * cols + i]; } }
+            ec.add(&v);
+        }
+        println!("RANKP\t{sp}\t{rows}x{cols}\tmode={mode}\tadded={}\tcumulative_rank={}\tof={n}", ec.piv.len() - before, ec.piv.len());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -617,6 +714,16 @@ mod tests {
         let mut b = vec![4.0, 1.0, 2.0, 1.0, 3.0, 0.0, 2.0, 0.0, 5.0];
         let e = super::eig(&mut b, 3);
         assert!((e.iter().sum::<f64>() - 12.0).abs() < 1e-12 && (e.iter().product::<f64>() - 43.0).abs() < 1e-9);
+    }
+    #[test]
+    fn f16_roundtrip() { for v in [1.0f32, -2.0, 0.5, 65504.0, 2f32.powi(-24)] { assert_eq!(super::f16(super::f32_to_f16_any(v)), v); } assert_ne!(super::f16(super::f32_to_f16_any(1.0 + 2f32.powi(-12))), 1.0 + 2f32.powi(-12)); }
+    #[test]
+    fn rankp_small() {
+        // rows (1,2,3), (2,4,6), (0,1,0.5): rank 2; (1,0,0) completes rank 3
+        let mut e = super::Ech { n: 3, piv: vec![] };
+        assert!(e.add(&[1.0, 2.0, 3.0])); assert!(!e.add(&[2.0, 4.0, 6.0])); assert!(e.add(&[0.0, 1.0, 0.5]));
+        assert!(!e.add(&[1.0, 3.0, 3.5])); assert!(e.add(&[1.0, 0.0, 0.0])); assert_eq!(e.piv.len(), 3);
+        assert_eq!(super::modp(0.5) * 2 % super::P, 1); assert_eq!(super::modp(-3.0), super::P - 3);
     }
     #[test]
     fn f16_values() { assert_eq!(super::f16(0x3c00), 1.0); assert_eq!(super::f16(0xc000), -2.0); assert_eq!(super::f16(0x0001), 2f32.powi(-24)); }
