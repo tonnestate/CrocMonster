@@ -285,7 +285,7 @@ The answer path is a library function (`src/pipeline.rs`, CLI `examples/croc.rs`
 
 `src/select.rs` chooses the exact procedure from the structure of a Boolean constraint instance before execution:
 - closure classes: constant, affine (Gaussian elimination), bijunctive (2-SAT), Horn and dual-Horn;
-- then matching routes for one-in-three structure;
+- then matching routes for one-in-three structure; pairwise at-most-one constraints written as one-in-three with a private slack variable are first merged into one exact-one constraint per clique (same solutions on all other variables), so that the matching route applies;
 - then a short budgeted search (DPLL with unit propagation, 2000 nodes) for instances without an XOR part;
 - then parity compensation;
 - if compensation gives up on an instance with an XOR part, the same budgeted search;
@@ -312,6 +312,7 @@ Measured effect (medians, one host, one run per instance):
 - **Pure clause instances:** compensation is slower than the kernel, so it is used only when a parity part exists.
 - **Exact-one encodings of random 3-SAT (density 6):** all 12 instances decided, 7 of them UNSAT. Bounded-degree reasoning provably needs linear degree on this family, so small branching remains necessary.
 - **The same family plus XOR constraints (n = 12–20):** compensation gives up, and the kernel took up to 17.6 s (median 12.8 s at n = 20). The search fallback decides every instance in at most 15 ms. Routes on the other parity families are unchanged.
+- **Pigeonhole PHP(n+1, n), pair encoding:** each pigeon pair and hole is one one-in-three constraint with a private slack variable, so every variable occurs n+1 times and no matching route applies. Without the clique merge, the search exceeded its budget from n = 7 on and compensation took 3.5 s (n = 7) and 49.7 s (n = 8). With the merge the matching route answers UNSAT in under 1 ms up to n = 8 and in 8 ms at n = 12; plain DPLL times out after 60 s from n = 10.
 - **Search before compensation without an XOR part:** select is about 15× faster on the 3-SAT family and about 3× faster on random one-in-three. On the 3-SAT family compensation gives up from 10 variables on, while the search decides every instance up to 60 variables in under 1 s. With an XOR part, compensation stays first.
 - **Hybrid fallback with its cost guard:** the count tail on random one-in-three instances is 7–10× smaller than with the unguarded fallback. Counts on the 3-SAT family keep a 3.5× gain over branching alone. Counts are identical in all arms.
 

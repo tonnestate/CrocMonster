@@ -180,7 +180,7 @@ fn run(family: &str, size: u32, seed: u64, inst: &Instance, timeout: f64) {
     let t = Instant::now();
     eprintln!("{family} {size} {seed} kernel-solve");
     // the RustedDuck kernel exhausts memory on horn3 n >= 60 (16 GB observed 2026-12-24): skip it there
-    let skip = (family == "horn3" && size > 40) || family.starts_with("x1-3sat");
+    let skip = (family == "horn3" && size > 40) || family.starts_with("x1-3sat") || (family.starts_with("php") && size > 6);
     let kernel = (!skip).then(|| inst.solve().expect("kernel"));
     let tk = t.elapsed().as_secs_f64();
     let calls = kernel.as_ref().map_or(0, |k| k.1.kernel_calls);
@@ -290,6 +290,28 @@ fn main() {
             }
             run("1in3-occ3", n, seed, &Instance { vars: n, constraints: cs }, timeout);
         }
+    }
+    // run18 (C55): pigeonhole PHP(n+1, n). php-eo: hole constraints exact-one with one slack (occurrence 2,
+    // matching route); php-pair: the positive 1-in-3 pair encoding of P(K_{n+1}) (x_ih, x_jh, z) per pigeon pair and hole
+    let phpn: Vec<u32> = std::env::var("PHPN").map_or(vec![4, 5, 6, 7, 8], |v| v.split(',').filter_map(|x| x.parse().ok()).collect());
+    for &n in &phpn {
+        let x = |i: u32, h: u32| i * n + h;
+        let base = (n + 1) * n;
+        let mut cs: Vec<Constraint> = (0..=n).map(|i| Constraint::ExactOne((0..n).map(|h| x(i, h)).collect())).collect();
+        let eo: Vec<Constraint> = (0..n).map(|h| Constraint::ExactOne((0..=n).map(|i| x(i, h)).chain([base + h]).collect())).collect();
+        let mut both = cs.clone();
+        both.extend(eo);
+        run("php-eo", n, 1, &Instance { vars: base + n, constraints: both }, timeout);
+        let mut next = base;
+        for h in 0..n {
+            for i in 0..=n {
+                for j in i + 1..=n {
+                    cs.push(Constraint::ExactOne(vec![x(i, h), x(j, h), next]));
+                    next += 1;
+                }
+            }
+        }
+        run("php-pair", n, 1, &Instance { vars: next, constraints: cs }, timeout);
     }
     // T138 family (Delta = 6, unsatisfiable w.h.p.): bounded-degree closure provably fails asymptotically
     // X1N=8,10 overrides the sizes (scaling runs)

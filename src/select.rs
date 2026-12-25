@@ -480,6 +480,43 @@ fn exact_one_quotient(inst: &Instance) -> Option<Option<Vec<bool>>> {
     Some(None)
 }
 
+/// run18: pairwise at-most-one written as 1-in-3 with a private slack, x_a + x_b + z = 1 (z in no other constraint).
+/// A clique C of such pairs is replaced by one ExactOne(C ∪ {fresh slack}): both say Σ_C x ≤ 1, the private z are then free and
+/// are recomputed as z = 1 − x_a − x_b. Same solutions on all other variables, so UNSAT is preserved and witnesses map back.
+/// Returns the rewritten instance and the removed (a, b, z) triples, or None if no clique of size ≥ 3 exists.
+fn amo_cliques(inst: &Instance) -> Option<(Instance, Vec<(Var, Var, Var)>)> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut occ: BTreeMap<Var, usize> = BTreeMap::new();
+    for c in &inst.constraints { for v in scope(c) { *occ.entry(v).or_default() += 1; } }
+    let mut pair: BTreeMap<(Var, Var), (usize, Var)> = BTreeMap::new();
+    for (j, c) in inst.constraints.iter().enumerate() {
+        let Constraint::ExactOne(v) = c else { continue };
+        if v.len() != 3 { continue }
+        for k in 0..3 {
+            let (z, a, b) = (v[k], v[(k + 1) % 3], v[(k + 2) % 3]);
+            if occ[&z] == 1 && a != b && occ[&a] > 1 && occ[&b] > 1 { pair.entry((a.min(b), a.max(b))).or_insert((j, z)); break }
+        }
+    }
+    let mut adj: BTreeMap<Var, BTreeSet<Var>> = BTreeMap::new();
+    for &(a, b) in pair.keys() { adj.entry(a).or_default().insert(b); adj.entry(b).or_default().insert(a); }
+    let (mut covered, mut cliques) = (BTreeSet::new(), Vec::new());
+    for &(a, b) in pair.keys() {
+        if covered.contains(&(a, b)) { continue }
+        let mut c = vec![a, b];
+        for &v in &adj[&a] { if !c.contains(&v) && c.iter().all(|u| adj[u].contains(&v)) { c.push(v); } }
+        if c.len() < 3 { continue }
+        for i in 0..c.len() { for j in i + 1..c.len() { covered.insert((c[i].min(c[j]), c[i].max(c[j]))); } }
+        cliques.push(c);
+    }
+    if cliques.is_empty() { return None }
+    let drop: BTreeSet<usize> = covered.iter().map(|k| pair[k].0).collect();
+    let removed = covered.iter().map(|k| (k.0, k.1, pair[k].1)).collect();
+    let mut vars = inst.vars;
+    let mut constraints: Vec<Constraint> = inst.constraints.iter().enumerate().filter(|(j, _)| !drop.contains(j)).map(|(_, c)| c.clone()).collect();
+    for mut c in cliques { c.push(vars); vars += 1; constraints.push(Constraint::ExactOne(c)); }
+    Some((Instance { vars, constraints }, removed))
+}
+
 pub fn solve(inst: &Instance) -> (Answer, Route) {
     solve_with(inst, std::env::var_os("NO_SEARCH").is_none())
 }
@@ -524,6 +561,18 @@ pub fn solve_with(inst: &Instance, search: bool) -> (Answer, Route) {
             Some(x) => checked(x, Route::Matching),
             None => (Answer::Unsat, Route::Matching),
         };
+    }
+    if let Some((rw, removed)) = amo_cliques(inst) {
+        if let Some(r) = exact_one_matching(&rw).or_else(|| exact_one_quotient(&rw)) {
+            return match r {
+                Some(mut x) => {
+                    x.truncate(n);
+                    for (a, b, z) in removed { x[z as usize] = !(x[a as usize] || x[b as usize]); }
+                    checked(x, Route::Matching)
+                }
+                None => (Answer::Unsat, Route::Matching),
+            };
+        }
     }
     // run14b: with an XOR part compensation is the faster exact route, search is tried without one
     if search && !inst.constraints.iter().any(|c| matches!(c, Constraint::Xor(..))) {
@@ -673,6 +722,22 @@ mod tests {
     }
 
     /// run17b: T138 (x1, n=12) plus XORs; compensation gives up, search decides it before the kernel
+    #[test]
+    fn amo_clique_rewrite_preserves_answers() {
+        // pigeons i in 0..=k, holes h in 0..k: x(i,h) = i*k+h; exact-one per pigeon; per hole every pigeon pair x+y+z = 1 with a private z
+        for (k, extra) in [(3u32, 0u32), (3, 1), (2, 0), (2, 1)] {
+            let p = k + extra; // extra > 0: fewer pigeons than holes+1 → SAT for p ≤ k
+            let pig = if extra > 0 { k } else { k + 1 };
+            let x = |i: u32, h: u32| i * p + h;
+            let mut cs: Vec<Constraint> = (0..pig).map(|i| Constraint::ExactOne((0..p).map(|h| x(i, h)).collect())).collect();
+            let mut next = pig * p;
+            for h in 0..p { for i in 0..pig { for j in i + 1..pig { cs.push(Constraint::ExactOne(vec![x(i, h), x(j, h), next])); next += 1; } } }
+            let inst = Instance { vars: next, constraints: cs };
+            let (ans, route) = solve_with(&inst, false);
+            assert_eq!(route, Route::Matching);
+            assert_eq!(matches!(ans, Answer::Sat(_)), matches!(inst.solve().expect("kernel").0, Answer::Sat(_)), "k={k} extra={extra}");
+        }
+    }
     #[test]
     fn xor_instance_falls_back_to_search() {
         let (n, mut seed) = (12u32, 99u64);
