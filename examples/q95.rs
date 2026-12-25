@@ -560,6 +560,7 @@ fn main() {
         println!("TOTAL\tstored_MB={:.1}\tread_MB_per_token={:.1}", ts / 1e6, tr / 1e6);
         return;
     }
+    if files.first().map(String::as_str) == Some("vdot") { return vdot(&files[1], &files[2], &files[3], &files[4], files[5].parse().unwrap(), files[6].parse().unwrap()); }
     if files.first().map(String::as_str) == Some("rankp") { return rankp(&files[1], &files[2], &files[3], &files[4..]); }
     if files.first().map(String::as_str) == Some("f32") {
         // exact narrower representability of every F32 tensor: bf16 (low 16 bits zero) and IEEE f16 round trip
@@ -733,4 +734,59 @@ mod tests {
     }
     #[test]
     fn f16_values() { assert_eq!(super::f16(0x3c00), 1.0); assert_eq!(super::f16(0xc000), -2.0); assert_eq!(super::f16(0x0001), 2f32.powi(-24)); }
+}
+
+// ---- Q9-32c: register-blocked IQ3_XXS x Q8_K vec_dot, bit-identical to mainline ggml_vec_dot_iq3_xxs_q8_K (AVX2 path) ----
+// Mechanism under test (ik's mul_mat_qX_K_q8_K_T, B-DW): decode a weight block (grid gathers, sign masks, scales) once and use it for
+// NC activation columns. Per column the float sequence of mainline is kept exactly: d = f16(x.d)*y.d; acc = fma(set1(d), cvt(isum), acc)
+// per block; result 0.25*hsum_float_8(acc). Integer block sums are exact, so only their grouping differs (sumi1+sumi2 merged).
+extern "C" { fn dlopen(f: *const std::ffi::c_char, m: i32) -> *mut u8; fn dlsym(h: *mut u8, s: *const std::ffi::c_char) -> *mut u8; }
+type VecDot = unsafe extern "C" fn(i32, *mut f32, usize, *const u8, usize, *const u8, usize, i32);
+type QRow = unsafe extern "C" fn(*const f32, *mut u8, i64);
+
+#[path = "../tools/vdot.rs"]
+mod vdk;
+use vdk::*;
+
+/// vdot model hdr libggml-cpu.so tensor@expert ncols reps: bit-identity and speed of iq3_multi<4> against mainline vec_dot.
+fn vdot(path: &str, hdr: &str, lib: &str, spec: &str, ncols: usize, reps: usize) {
+    let t = tables(hdr);
+    let grid: [u32; 256] = std::array::from_fn(|k| t["iq3xxs_grid"][k] as u32);
+    let ks = &t["ksigns_iq2xs"];
+    let signs: [u64; 128] = std::array::from_fn(|k| (0..8).fold(0u64, |a, j| a | (if (ks[k] >> j) & 1 == 1 { 0xFFu64 } else { 0x01 }) << (8 * j)));
+    let (mut r, infos, base) = infos(path);
+    let (name, e) = spec.split_once('@').map(|(n, e)| (n, e.parse::<u64>().unwrap())).unwrap();
+    let info = infos.iter().find(|i| i.0 == name).expect("tensor");
+    let q6 = info.2 == 14; let i2 = info.2 == 22; assert!(info.2 == 18 || q6 || i2, "IQ3_XXS, IQ2_S or Q6_K only");
+    let bsz = if q6 { 210 } else if i2 { 82 } else { IQ3B };
+    let g2: Vec<u64> = t["iq2s_grid"].iter().map(|&v| v as u64).collect(); let g2: &[u64; 1024] = g2.as_slice().try_into().unwrap();
+    let (cols, rows) = (info.1[0] as usize, info.1[1] as usize);
+    let nb = cols / 256; let bytes = rows * nb * bsz;
+    let mut w = vec![0u8; bytes];
+    r.0.seek(SeekFrom::Start(base + info.3 + e * bytes as u64)).unwrap(); r.0.read_exact(&mut w).unwrap();
+    let (vd, qr): (VecDot, QRow) = unsafe {
+        let h = dlopen(std::ffi::CString::new(lib).unwrap().as_ptr(), 2); assert!(!h.is_null(), "dlopen");
+        let init = dlsym(h, c"ggml_cpu_init".as_ptr()); let init: unsafe extern "C" fn() = std::mem::transmute(init); init();
+        (std::mem::transmute(dlsym(h, if q6 { c"ggml_vec_dot_q6_K_q8_K".as_ptr() } else if i2 { c"ggml_vec_dot_iq2_s_q8_K".as_ptr() } else { c"ggml_vec_dot_iq3_xxs_q8_K".as_ptr() })), std::mem::transmute(dlsym(h, c"quantize_row_q8_K".as_ptr())))
+    };
+    let mut seed = 0x9E3779B97F4A7C15u64;
+    let mut y = vec![0u8; ncols * nb * Q8KB];
+    for c in 0..ncols {
+        let x: Vec<f32> = (0..cols).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0 }).collect();
+        unsafe { qr(x.as_ptr(), y.as_mut_ptr().add(c * nb * Q8KB), cols as i64) };
+    }
+    let mut refo = vec![0f32; rows * ncols]; let mut mo = vec![0f32; rows * ncols];
+    let run_ref = |o: &mut [f32]| for rr in 0..rows { for c in 0..ncols { unsafe { vd(cols as i32, &mut o[rr * ncols + c], 0, w.as_ptr().add(rr * nb * bsz), 0, y.as_ptr().add(c * nb * Q8KB), 0, 1) } } };
+    let run_m = |o: &mut [f32]| for rr in 0..rows { let mut c = 0; while c < ncols {
+        let n = (ncols - c).min(4);
+        let ys: [*const u8; 4] = std::array::from_fn(|k| unsafe { y.as_ptr().add((c + k.min(n - 1)) * nb * Q8KB) });
+        let mut out = [0f32; 4];
+        unsafe { if q6 { q6k_multi::<4>(nb, w.as_ptr().add(rr * nb * bsz), &ys, &mut out) } else if i2 { iq2s_multi::<4>(nb, w.as_ptr().add(rr * nb * bsz), &ys, &mut out, g2) } else { iq3_multi::<4>(nb, w.as_ptr().add(rr * nb * bsz), &ys, &mut out, &grid, &signs) } };
+        o[rr * ncols + c..rr * ncols + c + n].copy_from_slice(&out[..n]); c += 4 } };
+    run_ref(&mut refo); run_m(&mut mo);
+    let diff = refo.iter().zip(&mo).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    let t0 = std::time::Instant::now(); for _ in 0..reps { run_ref(&mut refo); } let tr = t0.elapsed().as_secs_f64();
+    let t1 = std::time::Instant::now(); for _ in 0..reps { run_m(&mut mo); } let tm = t1.elapsed().as_secs_f64();
+    println!("vdot {spec} rows={rows} cols={cols} ncols={ncols} bit_diff={diff}/{} ref_ns_per_pair={:.1} multi_ns_per_pair={:.1} speedup={:.2}x",
+        rows * ncols, tr * 1e9 / (reps * rows * ncols) as f64, tm * 1e9 / (reps * rows * ncols) as f64, tr / tm);
 }

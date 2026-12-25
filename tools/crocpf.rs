@@ -5,7 +5,7 @@
 //! Q9-22: CROC_COLD=0 keeps MAP_POPULATE (default: dropped for the >4 GiB model mapping, replaced by prefetch::cold_plan);
 //! CROC_PROMPT=1 enables streaming of the next layers' experts during prompt batches (default off: no gain in Q9-22).  Without CROC_PREFETCH it is a pure pass-through.
 //! Decode (single-token) batches drive the prefetch; prompt batches only with CROC_PROMPT=1. kick=1 is refuted on this host (Q9-21, warm 1.18x).
-//! Context-params layout: llama.cpp b9918 (cb_eval at 88, user at 96); ik_llama.cpp would need 80/88.
+//! Context-params layout: llama.cpp b9918 (cb_eval at 88, user at 96); ik_llama.cpp: CROC_CB_OFF=80 (cb_eval at 80, user at 88).
 //! Build: rustc -O -C target-cpu=native --edition 2021 --crate-type cdylib crocpf.rs
 //! No link-time dependency on ggml: its functions are resolved with dlsym(RTLD_DEFAULT) at first use, so the library can be preloaded
 //! into launcher processes (bash, systemd-run, timeout) that do not have the llama libraries.
@@ -15,7 +15,7 @@ use std::ffi::{c_char, c_void, CStr};
 use std::sync::Mutex;
 
 #[repr(C, align(8))]
-pub struct CtxParams([u8; 160]);
+pub struct CtxParams([u8; 288]); // 288 = ik_llama.cpp size; mainline passes 160 (SysV memory class: the extra bytes are only read and forwarded)
 extern "C" { fn dlsym(h: *mut c_void, name: *const c_char) -> *mut c_void; fn syscall(n: i64, ...) -> i64; fn __errno_location() -> *mut i32; }
 
 fn cold_enabled() -> bool {
@@ -104,17 +104,55 @@ pub unsafe extern "C" fn llama_init_from_model(m: *mut c_void, mut p: CtxParams)
     assert!(!real.is_null(), "crocpf: real llama_init_from_model not found");
     let real: F = std::mem::transmute(real);
     if let (Ok(v), Ok(model)) = (std::env::var("CROC_PREFETCH"), std::env::var("CROC_PREFETCH_MODEL")) {
-        let cur = u64::from_ne_bytes(p.0[88..96].try_into().unwrap());
+        let o: usize = std::env::var("CROC_CB_OFF").ok().and_then(|v| v.parse().ok()).unwrap_or(88);
+        let cur = u64::from_ne_bytes(p.0[o..o + 8].try_into().unwrap());
         if cur == 0 {
             let k: Vec<usize> = v.split(',').map(|x| x.parse().unwrap()).collect();
             S.store(k[1], std::sync::atomic::Ordering::Relaxed);
             KICK.store(k.get(2) == Some(&1), std::sync::atomic::Ordering::Relaxed);
             *PF.lock().unwrap() = Some(prefetch::Pf::load(&model, k[0], k[1]));
-            p.0[88..96].copy_from_slice(&(cb as extern "C" fn(*mut c_void, bool, *mut c_void) -> bool as usize).to_ne_bytes());
+            p.0[o..o + 8].copy_from_slice(&(cb as extern "C" fn(*mut c_void, bool, *mut c_void) -> bool as usize).to_ne_bytes());
             eprintln!("crocpf: pre-gate prefetch active k={} stride={} kick={}", k[0], k[1], k.get(2) == Some(&1));
         } else {
             eprintln!("crocpf: an eval callback is already set; prefetch not installed");
         }
     }
     real(m, p)
+}
+
+#[path = "vdot.rs"]
+mod vdot;
+#[path = "iqtables.rs"]
+mod iqtables;
+
+/// Q9-33: called by the patched ggml-cpu (weak symbol, CROC_VDOT=1) for one weight row and 2..16 Q8_K columns.
+/// Handles Q6_K (14), IQ3_XXS (18), IQ2_S (22); returns false otherwise so ggml runs its stock 1x1 vec_dot. Bit-identical (q95 vdot).
+#[no_mangle]
+pub unsafe extern "C" fn croc_vec_dot_cols(ty: i32, n: i32, row: *const u8, cols: *const *const u8, ncols: i32, out: *mut f32) -> bool {
+    use std::sync::OnceLock;
+    static T: OnceLock<([u32; 256], [u64; 128], bool)> = OnceLock::new();
+    let (g3, sg, ok) = T.get_or_init(|| {
+        let ks = &iqtables::KSIGNS_IQ2XS;
+        let signs: [u64; 128] = std::array::from_fn(|k| (0..8).fold(0u64, |a, j| a | (if (ks[k] >> j) & 1 == 1 { 0xFFu64 } else { 0x01 }) << (8 * j)));
+        (iqtables::IQ3XXS_GRID, signs, is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
+    });
+    if !ok || !(ty == 14 || ty == 18 || ty == 22) || n % 256 != 0 || !(2..=16).contains(&ncols) { return false; }
+    let nb = n as usize / 256;
+    let cols = std::slice::from_raw_parts(cols, ncols as usize);
+    let out = std::slice::from_raw_parts_mut(out, ncols as usize);
+    let mut c = 0;
+    while c < cols.len() {
+        let left = cols.len() - c;
+        let take = if left == 5 { 3 } else { left.min(4) };
+        macro_rules! go { ($nc:literal) => {{
+            let ys: [*const u8; $nc] = std::array::from_fn(|k| cols[c + k]);
+            let mut o = [0f32; $nc];
+            match ty { 14 => vdot::q6k_multi::<$nc>(nb, row, &ys, &mut o), 18 => vdot::iq3_multi::<$nc>(nb, row, &ys, &mut o, g3, sg),
+                       _ => vdot::iq2s_multi::<$nc>(nb, row, &ys, &mut o, &iqtables::IQ2S_GRID) }
+            out[c..c + $nc].copy_from_slice(&o);
+        }}}
+        match take { 4 => go!(4), 3 => go!(3), 2 => go!(2), _ => go!(1) }
+        c += take;
+    }
+    true
 }
