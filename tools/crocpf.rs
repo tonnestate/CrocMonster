@@ -7,7 +7,7 @@
 //! Decode (single-token) batches drive the prefetch; prompt batches only with CROC_PROMPT=1. kick=1 is refuted on this host (Q9-21, warm 1.18x).
 //! Context-params layout: llama.cpp b9918 (cb_eval at 88, user at 96); ik_llama.cpp: CROC_CB_OFF=80 (cb_eval at 80, user at 88).
 //! Q9-38: CROC_TRACE=<file> (instead of prefetch) writes, for every F32/I32 graph tensor, one FNV-1a hash per token row
-//! ("eval name op type ne pos hash"), the 8 expert ids of ffn_moe_topk-* rows and the raw rows of l_out-* to <file>.f32.
+//! ("eval name op type ne pos hash"), only while <file>.on exists, the 8 expert ids of ffn_moe_topk-* rows and the raw rows of l_out-* to <file>.f32.
 //! Build: rustc -O --edition 2021 --crate-type cdylib crocpf.rs  (no target-cpu=native: the VDOT kernels enable AVX2/FMA
 //! themselves and croc_vec_dot_cols checks the CPU at run time, so the library also loads on SSE2-only x86-64)
 //! No link-time dependency on ggml: its functions are resolved with dlsym(RTLD_DEFAULT) at first use, so the library can be preloaded
@@ -170,11 +170,11 @@ pub unsafe extern "C" fn croc_vec_dot_cols(ty: i32, n: i32, row: *const u8, cols
 }
 
 // ---- Q9-38 numerical trace -------------------------------------------------------------------------------------------
-struct Trace { out: std::io::BufWriter<std::fs::File>, vals: std::io::BufWriter<std::fs::File>, voff: u64, off: i64, n: i64, eval: u64 }
+struct Trace { out: std::io::BufWriter<std::fs::File>, vals: std::io::BufWriter<std::fs::File>, on: String, active: bool, voff: u64, off: i64, n: i64, eval: u64 }
 impl Trace {
     fn open(path: &str) -> Trace {
         let f = |p: String| std::io::BufWriter::new(std::fs::File::create(p).expect("crocpf: trace file"));
-        Trace { out: f(path.to_string()), vals: f(format!("{path}.f32")), voff: 0, off: 0, n: 0, eval: 0 }
+        Trace { out: f(path.to_string()), vals: f(format!("{path}.f32")), on: format!("{path}.on"), active: false, voff: 0, off: 0, n: 0, eval: 0 }
     }
 }
 static TR: Mutex<Option<Trace>> = Mutex::new(None);
@@ -192,19 +192,33 @@ extern "C" fn cb_trace(t: *mut c_void, ask: bool, _ud: *mut c_void) -> bool {
     });
     // ggml_tensor layout (ggml.h, b9918): type @0 (i32), ne[4] @16 (i64), op @80 (i32)
     let (ty, ne, op) = unsafe { (*(t as *const i32), *((t as *const u8).add(16) as *const [i64; 4]), *((t as *const u8).add(80) as *const i32)) };
-    if !(ty == 0 || ty == 26) || !unsafe { (gt.contig)(t) } { return true; }
-    let name = unsafe { CStr::from_ptr((g.name)(t)) }.to_string_lossy().into_owned();
+    // ffn_moe_topk-* is a strided I32 view (first 8 of each argsort row): read it row by row via nb[1] @56
+    let topk_view = ty == 26 && ne[0] == 8 && !unsafe { (gt.contig)(t) };
+    if !(ty == 0 || ty == 26) || !(topk_view || unsafe { (gt.contig)(t) }) { return true; }
+    let name = unsafe { CStr::from_ptr((g.name)(t)) }.to_string_lossy().replace(' ', "_");
     let opn = unsafe { CStr::from_ptr((gt.opname)(op)) }.to_string_lossy().into_owned();
-    let nb = unsafe { (gt.nbytes)(t) };
+    let mut nb = unsafe { (gt.nbytes)(t) };
     let mut buf = vec![0u8; nb];
     unsafe { (g.get)(t, buf.as_mut_ptr() as *mut c_void, 0, nb) };
+    if topk_view {
+        let s1 = unsafe { *((t as *const u8).add(56) as *const usize) };
+        buf = (0..(ne[1] * ne[2] * ne[3]) as usize).flat_map(|r| buf[r * s1..r * s1 + 32].to_vec()).collect();
+        nb = buf.len();
+    }
     let Ok(mut guard) = TR.lock() else { return true };
     let Some(tr) = guard.as_mut() else { return true };
-    if name == "inp_embd" { tr.off += tr.n; tr.n = ne[1]; }
+    if name == "model.input_embed" || name == "inp_embd" {   // first node of every ubatch graph
+        let on = std::path::Path::new(&tr.on).exists();
+        if on && !tr.active { tr.off = 0; tr.n = 0; }       // positions count from the first traced ubatch
+        tr.active = on;
+        tr.off += tr.n; tr.n = ne[1];
+    }
+    if !tr.active { return true; }
     tr.eval += 1;
     // token dimension: the last dimension of size n with only 1s after it
-    let d = (1..4).rev().find(|&d| ne[d] == tr.n && ne[d + 1..].iter().all(|&x| x == 1) && tr.n > 1).or(if tr.n == 1 { Some(1) } else { None });
-    let (rows, base) = match d { Some(d) if ne[d] > 0 => (ne[d] as usize, tr.off), _ => (1, -1) };
+    // (a single-token ubatch is one row: the whole tensor belongs to that token)
+    let d = (1..4).rev().find(|&d| ne[d] == tr.n && ne[d + 1..].iter().all(|&x| x == 1) && tr.n > 1);
+    let (rows, base) = match d { Some(d) if ne[d] > 0 => (ne[d] as usize, tr.off), _ if tr.n == 1 => (1, tr.off), _ => (1, -1) };
     let rl = nb / rows.max(1);
     for r in 0..rows {
         let row = &buf[r * rl..(r + 1) * rl];
