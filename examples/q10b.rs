@@ -164,13 +164,13 @@ fn first_int(s: &str) -> Option<i64> {
 /// Integer value of a formalization (the task golds are integers).
 fn formalize(text: &str, answer: &str) -> Formalized {
     let f = pipeline::formalize(text, answer);
-    Formalized { value: f.value.and_then(|q| q.integer()), covered: f.covered, tpl: f.tpl }
+    Formalized { value: f.value.and_then(|q| q.integer()), covered: f.covered, raw: f }
 }
 
 struct Formalized {
     value: Option<i128>,
     covered: bool,
-    tpl: Option<String>,
+    raw: pipeline::Formalized,
 }
 
 fn score(tasks: &str, answers: &str, capdir: &str) {
@@ -196,7 +196,7 @@ fn score(tasks: &str, answers: &str, capdir: &str) {
     let (mut wf_wrong, mut wf_flagged, mut acc_wrong) = (0u32, 0u32, 0u32);
     let mut t_a1 = Vec::new();
     let mut t_f = Vec::new();
-    println!("id\tgold\tA1\tF1\tF2\tcov1\tcov2\tsame_tpl");
+    println!("id\tgold\tA1\tF1\tF2\tcov1\tcov2\tsame_tpl\taccept");
     for id in &order {
         let (_, text, gold) = &task_of[id];
         let get = |arm: &str| ans.get(&(id.clone(), arm.to_string())).cloned().unwrap_or((f64::NAN, String::new()));
@@ -210,8 +210,8 @@ fn score(tasks: &str, answers: &str, capdir: &str) {
         c_a1 += (first_int(&a1) == Some(*gold)) as u32;
         c_f1 += ok1 as u32;
         c_f2 += (x2.value == Some(g)) as u32;
-        // Dual policy: answer only when both formalizations agree and F1 covers the text.
-        let accept = x1.value.is_some() && x1.value == x2.value && x1.covered;
+        // Dual policy (pipeline::accepts): values agree, and F1 covers the text or both leave the same numbers unused.
+        let accept = pipeline::accepts(&x1.raw, &x2.raw);
         c_dual += (accept && ok1) as u32;
         let flagged = !accept;
         if ok1 { right += 1; right_flagged += flagged as u32 } else { wrong += 1; wrong_flagged += flagged as u32 }
@@ -220,8 +220,8 @@ fn score(tasks: &str, answers: &str, capdir: &str) {
         acc_wrong += (accept && !ok1) as u32;
         t_a1.push(s1);
         t_f.push(sf1 + sf2);
-        println!("{id}\t{gold}\t{:?}\t{:?}\t{:?}\t{}\t{}\t{}", first_int(&a1), x1.value, x2.value, x1.covered, x2.covered,
-                 matches!((&x1.tpl, &x2.tpl), (Some(a), Some(b)) if equivalent(a, b, numbers(text).len(), 8)));
+        println!("{id}\t{gold}\t{:?}\t{:?}\t{:?}\t{}\t{}\t{}\t{accept}", first_int(&a1), x1.value, x2.value, x1.covered, x2.covered,
+                 matches!((&x1.raw.tpl, &x2.raw.tpl), (Some(a), Some(b)) if equivalent(a, b, numbers(text).len(), 8)));
     }
     let med = |v: &mut Vec<f64>| { v.sort_by(|a, b| a.total_cmp(b)); v[v.len() / 2] };
     println!("# A1 {c_a1}/{n} (median {:.0} s) | F1 {c_f1}/{n} | F2 {c_f2}/{n} | dual-accepted and correct {c_dual}/{n} (median F1+F2 {:.0} s)", med(&mut t_a1), med(&mut t_f));

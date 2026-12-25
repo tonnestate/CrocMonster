@@ -419,7 +419,7 @@ pub fn numbers(text: &str) -> Vec<Q> {
     let b = text.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        if b[i].is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+        if b[i].is_ascii_digit() && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
             let s = i;
             while i < b.len() && (b[i].is_ascii_digit() || ((b[i] == b',' || b[i] == b'.') && i + 1 < b.len() && b[i + 1].is_ascii_digit())) {
                 i += 1;
@@ -472,7 +472,13 @@ fn aliases(q: Q, percent: bool, j: usize) -> Vec<(Q, String)> {
 }
 
 fn literals(p: &Program) -> Vec<Q> {
-    p.stmts.iter().filter(|(_, e)| !e.trim().starts_with("count")).flat_map(|(_, e)| numbers(e)).collect()
+    let live = p.live();
+    p.stmts
+        .iter()
+        .enumerate()
+        .filter(|(k, (_, e))| live.contains(k) && !e.trim().starts_with("count"))
+        .flat_map(|(_, (_, e))| numbers(e))
+        .collect()
 }
 
 /// Numbers of the text that no live arithmetic statement uses (count
@@ -652,6 +658,16 @@ mod tests {
         assert_eq!((v.integer(), w.counts), (Some(13), 1));
     }
 
+
+    #[test]
+    fn coverage_counts_only_live_literals() {
+        // Q10-4: dead bindings and digits inside names used to count as "used"
+        let text = "24 Kisten, 5 Mitarbeiter, je 9 Euro, 2 Jahre";
+        let p = Program::parse("k = 24\nm = 5\nj = 2\nx_2_y = 9\nanswer = k * x_2_y").unwrap();
+        let mut u: Vec<i128> = coverage(text, &p).into_iter().filter_map(|q| q.integer()).collect();
+        u.sort();
+        assert_eq!(u, vec![2, 5]);
+    }
 
     #[test]
     fn percent_written_as_rate_or_factor_is_covered_and_parameterised() {

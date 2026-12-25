@@ -35,16 +35,25 @@ pub enum Source {
 pub struct Formalized {
     pub value: Option<Q>,
     pub covered: bool,
+    /// text numbers no live statement uses; None if the answer does not parse
+    pub unused: Option<Vec<Q>>,
     pub tpl: Option<String>,
+}
+
+/// Dual acceptance: equal values, and F1 either uses every text number or both
+/// formalizations independently leave exactly the same numbers unused (distractors).
+pub fn accepts(x1: &Formalized, x2: &Formalized) -> bool {
+    x1.value.is_some() && x1.value == x2.value && (x1.covered || (x1.unused.is_some() && x1.unused == x2.unused))
 }
 
 /// Parse and evaluate one model answer (`;` or newlines separate statements).
 pub fn formalize(text: &str, answer: &str) -> Formalized {
     let p = Program::parse(&answer.replace(';', "\n"));
     let value = p.as_ref().and_then(|p| p.eval()).map(|(v, _)| v);
-    let covered = p.as_ref().is_some_and(|p| coverage(text, p).is_empty());
+    let unused = p.as_ref().map(|p| coverage(text, p));
+    let covered = unused.as_ref().is_some_and(|u| u.is_empty());
     let tpl = p.as_ref().and_then(|p| template(text, p));
-    Formalized { value, covered, tpl }
+    Formalized { value, covered, unused, tpl }
 }
 
 pub struct Solver {
@@ -67,9 +76,10 @@ impl Solver {
         }
         let (x1, x2) = (formalize(text, &model(&prompt_f1(text))), formalize(text, &model(&prompt_f2(text))));
         let slots = numbers(text).len();
+        let ok = accepts(&x1, &x2);
         let pool = self.pool.entry(sk.clone()).or_default();
         'acc: for x in [&x1, &x2] {
-            if let (Some(t), true) = (&x.tpl, x.covered && x.value.is_some()) {
+            if let (Some(t), true) = (&x.tpl, (x.covered || ok) && x.value.is_some()) {
                 for old in pool.iter() {
                     if equivalent(old, t, slots, 8) {
                         let _ = self.cap.put_text(&sk, t, "crocformal", "two checked formalizations agree on 8 random points");
@@ -79,7 +89,7 @@ impl Solver {
                 pool.push(t.clone());
             }
         }
-        if x1.value.is_some() && x1.value == x2.value && x1.covered {
+        if ok {
             (x1.value, Source::Model { calls: 2 })
         } else {
             (None, Source::Abstain { calls: 2 })
