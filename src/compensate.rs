@@ -17,6 +17,10 @@ type Row = (Vec<u64>, bool);
 
 /// Branching-node budget; beyond it the caller falls back to another exact route.
 pub const MAX_BRANCHES: usize = 1 << 16;
+/// Cost guard for the hybrid fallback: after this many failed attempts without a success inside
+/// one count call, branch directly (run8: failed attempts made 1in3 tails 10x, successes gave x1 3.5x).
+// ponytail: fail-streak heuristic, replace with a per-route cost estimate if it misjudges a family
+pub const HYBRID_FAIL_CAP: usize = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -29,6 +33,7 @@ pub struct Stats {
     pub core: usize,      // blocks set aside by core reduction and lifted afterwards (V28 Thm 5.23)
     pub dual: usize,      // decisions by reachable syndrome sets on the dual space (V28 Thm 6.3 + 6.8)
     pub hybrid: usize,    // counts finished by RustedDuck contract_hybrid (phase sums, Moebius, recursive separators ~ V28 Prop 5.20)
+    pub hybrid_fail: usize, // contract_hybrid attempts that exceeded their budget
 }
 
 fn rref(mut rows: Vec<Row>, n: usize) -> Option<(Vec<Row>, Vec<usize>)> {
@@ -335,6 +340,11 @@ fn start(inst: &Instance) -> (Vec<Row>, Vec<Constraint>) {
     (eqs, inst.constraints.iter().flat_map(locals).collect())
 }
 
+fn hybrid_cap() -> usize {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("HYB_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(HYBRID_FAIL_CAP))
+}
+
 fn count_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, max_states: usize, stats: &mut Stats) -> Option<u128> {
     if stats.branches > MAX_BRANCHES {
         return None;
@@ -352,7 +362,9 @@ fn count_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, max_states: 
             let res = if k > 128 { Err(Gf2Error::StateBudget) } else { contract_adaptive(d, &w, max_states) };
             // adaptive contraction over budget: the hybrid routes with the same per-route allowance before branching
             let res = match res {
-                Err(Gf2Error::StateBudget) if k <= 128 && !off("hybrid") => {
+                Err(Gf2Error::StateBudget)
+                    if k <= 128 && !off("hybrid") && (stats.hybrid > 0 || stats.hybrid_fail < hybrid_cap()) =>
+                {
                     let m = max_states;
                     let b = HybridBudget {
                         states: m,
@@ -361,14 +373,23 @@ fn count_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, max_states: 
                         mobius: MobiusBudget { intersections: m, terms: m },
                         recursive: RecursiveBudget { nodes: m, interfaces: m },
                     };
-                    match contract_hybrid(d, &w, b) {
+                    let t0 = std::time::Instant::now();
+                    let hr = contract_hybrid(d, &w, b);
+                    if std::env::var_os("COMP_DEBUG").is_some() {
+                        let sizes: Vec<usize> = blocks.iter().map(|b| b.forms.len()).collect();
+                        eprintln!("hybrid ok={} d={d} blocks={} k={k} maxform={} t={:.6}", hr.is_ok(), blocks.len(), sizes.iter().max().unwrap_or(&0), t0.elapsed().as_secs_f64());
+                    }
+                    match hr {
                         Ok(h) => {
                             stats.hybrid += 1;
                             stats.dim = stats.dim.max(d);
                             stats.blocks += blocks.len();
                             return Some(h.value());
                         }
-                        Err(e) => Err(e),
+                        Err(e) => {
+                            stats.hybrid_fail += 1;
+                            Err(e)
+                        }
                     }
                 }
                 r => r,
