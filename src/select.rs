@@ -360,7 +360,10 @@ fn exact_one_quotient(inst: &Instance) -> Option<Option<Vec<bool>>> {
         }
     }
     let t: Vec<usize> = (0..n).filter(|&x| occ[x].len() == 3).collect();
-    if t.is_empty() || t.len() > 64 || occ.iter().any(|o| o.len() > 3) {
+    if t.is_empty() || t.len() > 128 || occ.iter().any(|o| o.len() > 3) {
+        if std::env::var_os("SEL_DEBUG").is_some() {
+            eprintln!("quotient skip: t={} maxocc={}", t.len(), occ.iter().map(|o| o.len()).max().unwrap_or(0));
+        }
         return None;
     }
     // components of the occurrence-two graph on clauses
@@ -380,7 +383,7 @@ fn exact_one_quotient(inst: &Instance) -> Option<Option<Vec<bool>>> {
         }
     }
     let mut free = vec![false; m];
-    let mut row = vec![0u64; m];
+    let mut row = vec![0u128; m];
     let mut size = vec![0u8; m];
     for j in 0..m {
         let r = find(&mut up, j);
@@ -395,11 +398,11 @@ fn exact_one_quotient(inst: &Instance) -> Option<Option<Vec<bool>>> {
     for (k, &x) in t.iter().enumerate() {
         for &j in &occ[x] {
             let r = find(&mut up, j);
-            row[r] ^= 1 << k;
+            row[r] ^= 1u128 << k;
         }
     }
     // Gauss over GF(2): rows (mask, rhs) for non-free components
-    let mut rows: Vec<(u64, u8)> = (0..m)
+    let mut rows: Vec<(u128, u8)> = (0..m)
         .filter(|&j| up[j] == j && !free[j])
         .map(|j| (row[j], size[j]))
         .collect();
@@ -421,16 +424,19 @@ fn exact_one_quotient(inst: &Instance) -> Option<Option<Vec<bool>>> {
     }
     let freebits: Vec<usize> = (0..t.len()).filter(|b| !pivots.contains(b)).collect();
     if freebits.len() as u32 > MAX_QUOTIENT_DIM {
+        if std::env::var_os("SEL_DEBUG").is_some() {
+            eprintln!("quotient skip: free={} t={}", freebits.len(), t.len());
+        }
         return None;
     }
     for combo in 0u64..1 << freebits.len() {
-        let mut sel = 0u64;
+        let mut sel = 0u128;
         for (i, &b) in freebits.iter().enumerate() {
-            sel |= (combo >> i & 1) << b;
+            sel |= ((combo >> i & 1) as u128) << b;
         }
         for (i, &b) in pivots.iter().enumerate() {
             let r = rows[i];
-            let v = r.1 as u64 ^ ((r.0 & sel & !(1 << b)).count_ones() as u64 & 1);
+            let v = r.1 as u128 ^ ((r.0 & sel & !(1u128 << b)).count_ones() as u128 & 1);
             sel |= v << b;
         }
         let mut covered = vec![false; m];
