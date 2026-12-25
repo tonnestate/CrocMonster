@@ -1,6 +1,7 @@
 //! crocpf: LD_PRELOAD library that adds the lossless pre-gate expert prefetch (prefetch.rs) to an unmodified llama.cpp program,
 //! e.g. llama-server. It wraps llama_init_from_model, installs an eval callback (only if none is set) and forwards to the real symbol.
-//! Env: CROC_PREFETCH=k,s (e.g. 16,2)  CROC_PREFETCH_MODEL=<same gguf>.  Without CROC_PREFETCH it is a pure pass-through.
+//! Env: CROC_PREFETCH=k,s[,kick] (e.g. 8,2,1)  CROC_PREFETCH_MODEL=<same gguf>. kick=1 also requests the true top-8 of each layer
+//! at ffn_moe_topk-<l> (Q9-20). k=0 with kick=1 gives kick only.  Without CROC_PREFETCH it is a pure pass-through.
 //! Single-token batches only (decode); prompt batches are not observed. Context-params layout: llama.cpp b9918 (cb_eval at 88, user at 96).
 //! Build: rustc -O -C target-cpu=native --edition 2021 --crate-type cdylib crocpf.rs
 //! No link-time dependency on ggml: its functions are resolved with dlsym(RTLD_DEFAULT) at first use, so the library can be preloaded
@@ -24,6 +25,14 @@ fn g() -> &'static G {
 }
 static PF: Mutex<Option<prefetch::Pf>> = Mutex::new(None);
 static S: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static KICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn topk_layer(name: &str) -> Option<usize> {
+    if !KICK.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+    let d = name.strip_prefix("ffn_moe_topk-")?;
+    if d.is_empty() || !d.bytes().all(|c| c.is_ascii_digit()) { return None; }
+    d.parse().ok()
+}
 
 fn layer(name: &str) -> Option<usize> {
     let d = name.strip_prefix("l_out-")?;
@@ -36,6 +45,14 @@ fn layer(name: &str) -> Option<usize> {
 extern "C" fn cb(t: *mut c_void, ask: bool, _ud: *mut c_void) -> bool {
     let g = g();
     let name = unsafe { CStr::from_ptr((g.name)(t)) }.to_string_lossy();
+    if let Some(l) = topk_layer(&name) {
+        if ask { return true; }
+        if unsafe { (g.nel)(t) } != 8 { return true; } // prompt batch: not observed
+        let mut ids = [0i32; 8];
+        unsafe { (g.get)(t, ids.as_mut_ptr() as *mut c_void, 0, 32) };
+        if let Ok(mut g) = PF.lock() { if let Some(p) = g.as_mut() { p.on_topk(l, &ids); } }
+        return true;
+    }
     let Some(l) = layer(&name) else { return !ask };
     if ask { return true; }
     if unsafe { (g.nel)(t) } != 2048 { return true; } // prompt batch: not observed
@@ -61,9 +78,10 @@ pub unsafe extern "C" fn llama_init_from_model(m: *mut c_void, mut p: CtxParams)
         if cur == 0 {
             let k: Vec<usize> = v.split(',').map(|x| x.parse().unwrap()).collect();
             S.store(k[1], std::sync::atomic::Ordering::Relaxed);
+            KICK.store(k.get(2) == Some(&1), std::sync::atomic::Ordering::Relaxed);
             *PF.lock().unwrap() = Some(prefetch::Pf::load(&model, k[0], k[1]));
             p.0[88..96].copy_from_slice(&(cb as extern "C" fn(*mut c_void, bool, *mut c_void) -> bool as usize).to_ne_bytes());
-            eprintln!("crocpf: pre-gate prefetch active k={} stride={}", k[0], k[1]);
+            eprintln!("crocpf: pre-gate prefetch active k={} stride={} kick={}", k[0], k[1], k.get(2) == Some(&1));
         } else {
             eprintln!("crocpf: an eval callback is already set; prefetch not installed");
         }

@@ -503,12 +503,18 @@ fn pregate(path: &str, dump: &str, trace: &str) {
             n0 += 1; if a == b { c0 += 1; }
         }
     }
+    // optional: write causal predictions (observed at layer l, for layer l+ahead) for the cache simulator: c pos l_obs l_target top32
+    let mut out = std::env::var("PREGATE_OUT").ok().map(|f| std::io::BufWriter::new(std::fs::File::create(f).unwrap()));
     for (&(c, pos, l), x) in &lout {
         for (row, ahead) in [(0usize, 1u32), (2, 2)] {
             let l2 = l + ahead;
             if l2 as usize >= nl { continue; }
-            let Some(t) = truth.get(&(c, pos, l2)) else { continue };
             let p = rank(l2 as usize, x, Some(&g[l2 as usize]));
+            if let Some(o) = out.as_mut() {
+                use std::io::Write;
+                writeln!(o, "{c}\t{pos}\t{l}\t{l2}\t{}", p[..32].iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\t")).unwrap();
+            }
+            let Some(t) = truth.get(&(c, pos, l2)) else { continue };
             for (j, kk) in [8usize, 16, 32].iter().enumerate() { acc[row][j] += rec_k(&p, t, *kk); }
             n1[row] += 1.0;
             if ahead == 1 {

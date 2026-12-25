@@ -6,7 +6,7 @@ mod gguf;
 use std::os::unix::io::AsRawFd;
 extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; }
 
-pub struct Pf { k: usize, w: Vec<Vec<f32>>, slices: Vec<Vec<(u64, u64, u64)>>, tx: std::sync::mpsc::Sender<(u64, u64)>, last: Vec<Vec<usize>>, pub tok: usize, pub issued: usize, pub s: usize }
+pub struct Pf { k: usize, w: Vec<Vec<f32>>, slices: Vec<Vec<(u64, u64, u64)>>, tx: std::sync::mpsc::Sender<(u64, u64)>, last: Vec<Vec<usize>>, pub tok: usize, pub issued: usize, pub s: usize, pub kicked: usize }
 impl Pf {
     pub fn load(path: &str, k: usize, s: usize) -> Pf {
         use std::io::{Read, Seek, SeekFrom};
@@ -32,7 +32,7 @@ impl Pf {
         let (tx, rx) = std::sync::mpsc::channel::<(u64, u64)>();
         let fd = std::fs::File::open(path).unwrap();
         std::thread::spawn(move || { for (o, n) in rx { unsafe { posix_fadvise(fd.as_raw_fd(), o as i64, n as i64, 3) }; } });
-        Pf { k, s, w, slices, tx, last: vec![vec![usize::MAX; 256]; nl], tok: 0, issued: 0 }
+        Pf { k, s, w, slices, tx, last: vec![vec![usize::MAX; 256]; nl], tok: 0, issued: 0, kicked: 0 }
     }
     pub fn on_lout(&mut self, l: usize, x: &[f32]) {
         let k = self.k;
@@ -50,6 +50,16 @@ impl Pf {
                 self.last[l2][e] = self.tok;
                 for &(o, per, _) in &self.slices[l2] { self.tx.send((o + e as u64 * per, per)).unwrap(); self.issued += 1; }
             }
+        }
+    }
+    /// KICK (Q9-20): the true top-8 of layer l is known once ffn_moe_topk-l is computed; request the slices of experts that
+    /// were not already requested for this token, so missing experts arrive as large asynchronous reads instead of page faults.
+    pub fn on_topk(&mut self, l: usize, ids: &[i32]) {
+        if l >= 40 { return; }
+        for &e in ids {
+            let e = e as usize; if e >= 256 || self.last[l][e] == self.tok { continue; }
+            self.last[l][e] = self.tok; self.kicked += 1;
+            for &(o, per, _) in &self.slices[l] { self.tx.send((o + e as u64 * per, per)).unwrap(); self.issued += 1; }
         }
     }
 }
