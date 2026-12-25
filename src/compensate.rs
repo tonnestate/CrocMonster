@@ -21,6 +21,8 @@ pub const MAX_BRANCHES: usize = 1 << 16;
 /// one count call, branch directly (run8: failed attempts made 1in3 tails 10x, successes gave x1 3.5x).
 // ponytail: fail-streak heuristic, replace with a per-route cost estimate if it misjudges a family
 pub const HYBRID_FAIL_CAP: usize = 2;
+/// Each hybrid route gets max_states / HYBRID_DIV (run12: div 4 keeps the x1 gain, 1in3 tail as with hybrid off).
+pub const HYBRID_DIV: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -345,6 +347,11 @@ fn hybrid_cap() -> usize {
     *C.get_or_init(|| std::env::var("HYB_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(HYBRID_FAIL_CAP))
 }
 
+fn hybrid_div() -> usize {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("HYB_DIV").ok().and_then(|v| v.parse().ok()).unwrap_or(HYBRID_DIV).max(1))
+}
+
 fn count_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, max_states: usize, stats: &mut Stats) -> Option<u128> {
     if stats.branches > MAX_BRANCHES {
         return None;
@@ -365,7 +372,7 @@ fn count_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, max_states: 
                 Err(Gf2Error::StateBudget)
                     if k <= 128 && !off("hybrid") && (stats.hybrid > 0 || stats.hybrid_fail < hybrid_cap()) =>
                 {
-                    let m = max_states;
+                    let m = (max_states / hybrid_div()).max(1);
                     let b = HybridBudget {
                         states: m,
                         spectral_products: m,
