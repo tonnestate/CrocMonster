@@ -12,3 +12,7 @@ rustedduck = { git = "https://github.com/tonnestate/RustedDuck", rev = "169d4599
 blake3 = { version = "=1.8.9", features = ["pure"] }
 # general-graph maximum matching (Gabow) for occurrence-two exact-one instances (V28 Prop 5.6)
 petgraph = { version = "=0.7.1", default-features = false }
+
+[dev-dependencies]
+# HTTP body of the llama-server client in examples/croc.rs
+serde_json = "=1.0.157"

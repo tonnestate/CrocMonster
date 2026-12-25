@@ -2,7 +2,9 @@
 //! A known task structure is answered from the capability store without the model; otherwise the
 //! local model (llama-cli) writes two formalizations, which are checked and, once confirmed,
 //! stored for later tasks. Environment: CROC_LLAMA (llama-cli binary), CROC_MODEL (gguf file),
-//! optional CROC_THREADS (default 4).
+//! optional CROC_THREADS (default 4). With CROC_SERVER=host:port a persistent llama-server is
+//! used instead: the shared instruction block goes into the system message, so its KV cache is
+//! reused across calls (Q10-6), and the model is not reloaded per call.
 use crocmonster::pipeline::{Solver, Source};
 use std::process::Command;
 use std::time::Instant;
@@ -30,6 +32,24 @@ fn model(prompt: &str) -> String {
     s
 }
 
+/// One chat call to a llama-server (HTTP/1.1, Connection: close); system = instruction block.
+fn server(addr: &str, system: &str, user: &str) -> String {
+    use std::io::{Read, Write};
+    let body = serde_json::json!({
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "temperature": 0, "seed": 1, "max_tokens": 256, "cache_prompt": true
+    })
+    .to_string();
+    let Ok(mut s) = std::net::TcpStream::connect(addr) else { return String::new() };
+    let req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    let mut resp = String::new();
+    if s.write_all(req.as_bytes()).is_err() || s.read_to_string(&mut resp).is_err() {
+        return String::new();
+    }
+    let json = resp.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    serde_json::from_str::<serde_json::Value>(json).ok().and_then(|v| v["choices"][0]["message"]["content"].as_str().map(String::from)).unwrap_or_default()
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let (Some(dir), Some(text)) = (a.get(1), a.get(2)) else {
@@ -38,7 +58,12 @@ fn main() {
     };
     let mut solver = Solver::open(dir).expect("capability store");
     let t = Instant::now();
-    let (v, src) = solver.answer(text, &mut |p| model(p));
+    let srv = std::env::var("CROC_SERVER").ok();
+    let (v, src) = solver.answer(text, &mut |p| match &srv {
+        // the pipeline prompts are "text instruction-block"; the block becomes the system message
+        Some(addr) => server(addr, p.strip_prefix(text.as_str()).unwrap_or(p).trim_start(), text),
+        None => model(p),
+    });
     let secs = t.elapsed().as_secs_f64();
     match (v, src) {
         (Some(q), Source::Capability) => println!("{q}\tcapability\t{secs:.3}s"),
