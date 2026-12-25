@@ -27,6 +27,7 @@ pub struct Stats {
     pub branches: usize,  // branching nodes (V28 Thm 5.13)
     pub phase: usize,     // rounds that found phase-cancellation equations (V28 Thm 5.15)
     pub core: usize,      // blocks set aside by core reduction and lifted afterwards (V28 Thm 5.23)
+    pub dual: usize,      // decisions by reachable syndrome sets on the dual space (V28 Thm 6.3 + 6.8)
     pub hybrid: usize,    // counts finished by RustedDuck contract_hybrid (phase sums, Moebius, recursive separators ~ V28 Prop 5.20)
 }
 
@@ -454,6 +455,80 @@ fn lin(b: &Block, m: usize) -> u128 {
     (0..b.forms.len()).filter(|i| m >> i & 1 == 1).fold(0, |a, i| a ^ b.forms[i])
 }
 
+/// Largest syndrome dimension k = d_D for the dual decision (bitmaps of 2^k bits per block).
+pub const MAX_DUAL_DIM: usize = 16;
+
+/// V28 Thm 6.3 + Thm 6.8: stack the block forms into K (R x d), take H with ker H = im K (rows =
+/// left null space of K, k = R - rank K). A choice u_j in sup_j per block is consistent iff
+/// sum_j H_j u_j = 0. Reachable sets R_j = R_{j-1} + H_j sup_j decide; backward lifting picks the
+/// u_j. Returns None when k > MAX_DUAL_DIM, Some(None) for UNSAT, Some(Some(u)) with the local
+/// values per block.
+fn dual_choices(blocks: &[Block]) -> Option<Option<Vec<usize>>> {
+    let rows: Vec<u128> = blocks.iter().flat_map(|b| b.forms.iter().copied()).collect();
+    let big = rows.len();
+    if big > 128 {
+        return None;
+    }
+    // eliminate [K | I]; zero K-parts give left null vectors
+    let mut m: Vec<(u128, u128)> = rows.iter().enumerate().map(|(i, &r)| (r, 1u128 << i)).collect();
+    let mut rank = 0;
+    for bit in 0..128 {
+        let Some(i) = (rank..m.len()).find(|&i| m[i].0 >> bit & 1 == 1) else { continue };
+        m.swap(rank, i);
+        let p = m[rank];
+        for (k, r) in m.iter_mut().enumerate() {
+            if k != rank && r.0 >> bit & 1 == 1 {
+                r.0 ^= p.0;
+                r.1 ^= p.1;
+            }
+        }
+        rank += 1;
+    }
+    let null: Vec<u128> = m[rank..].iter().map(|r| r.1).collect();
+    let k = null.len();
+    if k > MAX_DUAL_DIM {
+        return None;
+    }
+    let col = |rho: usize| null.iter().enumerate().fold(0usize, |a, (i, y)| a | ((y >> rho & 1) as usize) << i);
+    let mut off = 0;
+    let syn: Vec<Vec<(usize, usize)>> = blocks
+        .iter()
+        .map(|b| {
+            let r = b.forms.len();
+            let cols: Vec<usize> = (0..r).map(|q| col(off + q)).collect();
+            off += r;
+            (0..b.sup.len())
+                .filter(|&u| b.sup[u])
+                .map(|u| (u, (0..r).filter(|q| u >> q & 1 == 1).fold(0, |a, q| a ^ cols[q])))
+                .collect()
+        })
+        .collect();
+    let size = 1usize << k;
+    let mut layers: Vec<Vec<bool>> = Vec::with_capacity(blocks.len() + 1);
+    let mut cur = vec![false; size];
+    cur[0] = true;
+    for opts in &syn {
+        let mut next = vec![false; size];
+        for i in (0..size).filter(|&i| cur[i]) {
+            for &(_, sv) in opts {
+                next[i ^ sv] = true;
+            }
+        }
+        layers.push(std::mem::replace(&mut cur, next));
+    }
+    if !cur[0] {
+        return Some(None);
+    }
+    let mut t = 0usize;
+    let mut u = vec![0usize; blocks.len()];
+    for j in (0..blocks.len()).rev() {
+        let &(uj, sv) = syn[j].iter().find(|&&(_, sv)| layers[j][t ^ sv]).expect("reachable");
+        u[j] = uj;
+        t ^= sv;
+    }
+    Some(Some(u))
+}
+
 fn solve_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, stats: &mut Stats) -> Option<Option<Vec<bool>>> {
     if stats.branches > MAX_BRANCHES {
         return None;
@@ -482,6 +557,21 @@ fn solve_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, stats: &mut 
                 return match reduce(n, &mut lift, Vec::new(), stats)? {
                     Reduced::Open { x0, .. } => Some(Some(x0)),
                     Reduced::Unsat => unreachable!("V28 Lemma 5.22: independent options are consistent"),
+                };
+            }
+            if let Some(r) = dual_choices(&blocks) {
+                stats.dual += 1;
+                let Some(u) = r else { return Some(None) };
+                // local values t_b = u_j bit b, i.e. x_{vars[b]} = x0 + bit
+                let mut lift = eqs;
+                for (b, &uj) in blocks.iter().zip(&u) {
+                    for (q, &v) in b.vars.iter().enumerate() {
+                        lift.push(row(n, &[v], x0[v as usize] ^ (uj >> q & 1 == 1)));
+                    }
+                }
+                return match reduce(n, &mut lift, Vec::new(), stats)? {
+                    Reduced::Open { x0, .. } => Some(Some(x0)),
+                    Reduced::Unsat => unreachable!("V28 Thm 6.3: zero syndrome sum lies in im K"),
                 };
             }
             stats.branches += 1;
@@ -519,6 +609,56 @@ mod tests {
         assert_eq!((c, st.phase, st.blocks), (4, 1, 0));
     }
 
+
+    #[test]
+    fn dual_decision_agrees_with_brute_force() {
+        let mut s = 0x2545f4914f6cdd1du64;
+        let mut rnd = |m: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % m
+        };
+        let (mut decided, mut unsat) = (0, 0);
+        for _ in 0..3000 {
+            let n = 4 + rnd(9) as u32;
+            let cs: Vec<Constraint> = (0..2 + rnd(6 * n as u64))
+                .map(|_| {
+                    let mut v: Vec<u32> = (0..3).map(|_| rnd(n as u64) as u32).collect();
+                    v.sort_unstable();
+                    v.dedup();
+                    if rnd(3) == 0 { Constraint::ExactOne(v) } else { Constraint::Clause(v.iter().map(|&x| (x, rnd(2) == 1)).collect()) }
+                })
+                .collect();
+            let inst = Instance { vars: n, constraints: cs };
+            let brute = (0u64..1 << n).any(|b| inst.check(&(0..n).map(|i| b >> i & 1 == 1).collect::<Vec<_>>()));
+            let (mut eqs, pending) = start(&inst);
+            let Some(Reduced::Open { x0, blocks, .. }) = reduce(n as usize, &mut eqs, pending, &mut Stats::default()) else { continue };
+            if blocks.is_empty() {
+                continue;
+            }
+            let Some(r) = dual_choices(&blocks) else { continue };
+            decided += 1;
+            assert_eq!(r.is_some(), brute, "{inst:?}");
+            match r {
+                None => unsat += 1,
+                Some(u) => {
+                    for (b, &uj) in blocks.iter().zip(&u) {
+                        assert!(b.sup[uj]);
+                        for (q, &v) in b.vars.iter().enumerate() {
+                            eqs.push(row(n as usize, &[v], x0[v as usize] ^ (uj >> q & 1 == 1)));
+                        }
+                    }
+                    let Some(Reduced::Open { x0, .. }) = reduce(n as usize, &mut eqs, Vec::new(), &mut Stats::default()) else { panic!("lift inconsistent {inst:?}") };
+                    assert!(inst.check(&x0), "{inst:?}");
+                }
+            }
+        }
+        eprintln!("dual decided {decided} unsat {unsat}");
+        // anomaly 2026-12-25: in this family no UNSAT instance survives reduce with blocks left (unsat = 0)
+        assert!(decided > 500, "decided {decided} unsat {unsat}");
+    }
+
     #[test]
     fn agrees_with_brute_force() {
         let mut s = 0x9e3779b97f4a7c15u64;
@@ -528,7 +668,7 @@ mod tests {
             s ^= s << 17;
             s % m
         };
-        let (mut done, mut absorbed, mut branched, mut phase, mut core, mut hybrid) = (0, 0, 0, 0, 0, 0);
+        let (mut done, mut absorbed, mut branched, mut phase, mut core, mut hybrid, mut dual) = (0, 0, 0, 0, 0, 0, 0);
         for _ in 0..2000 {
             let n = 3 + rnd(10) as u32;
             let mut cs = Vec::new();
@@ -561,10 +701,12 @@ mod tests {
             if let Some((x, st)) = solve(&inst) {
                 assert_eq!(x.is_some(), brute > 0, "{inst:?}");
                 core += st.core;
+                dual += st.dual;
             }
         }
         assert!(done > 3800 && absorbed > 0 && branched > 0 && phase > 0, "done {done} absorbed {absorbed} branched {branched} phase {phase}");
         assert!(core > 0, "core reduction (V28 Thm 5.23) never applied");
-        eprintln!("hybrid finished {hybrid} counts");
+        assert!(dual > 0, "dual decision (V28 Thm 6.8) never applied");
+        eprintln!("hybrid finished {hybrid} counts, dual decisions {dual}, core {core}");
     }
 }
