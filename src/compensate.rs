@@ -84,6 +84,12 @@ fn affine_support(s: &[bool]) -> bool {
     pts.iter().all(|&a| pts.iter().all(|&b| pts.iter().all(|&c| s[a ^ b ^ c])))
 }
 
+/// Measurement switches: COMP_OFF=hybrid,dual,core disables those steps (read once).
+fn off(step: &str) -> bool {
+    static OFF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OFF.get_or_init(|| std::env::var("COMP_OFF").unwrap_or_default()).split(',').any(|s| s == step)
+}
+
 struct Block {
     c: Constraint,
     vars: Vec<u32>, // basis variables (at most 3), t_b = x_{vars[b]} + c_{vars[b]}
@@ -342,7 +348,7 @@ fn count_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, max_states: 
             let res = if k > 128 { Err(Gf2Error::StateBudget) } else { contract_adaptive(d, &w, max_states) };
             // adaptive contraction over budget: the hybrid routes with the same per-route allowance before branching
             let res = match res {
-                Err(Gf2Error::StateBudget) if k <= 128 => {
+                Err(Gf2Error::StateBudget) if k <= 128 && !off("hybrid") => {
                     let m = max_states;
                     let b = HybridBudget {
                         states: m,
@@ -537,7 +543,7 @@ fn solve_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, stats: &mut 
         Reduced::Unsat => Some(None),
         Reduced::Open { x0, blocks, .. } if blocks.is_empty() => Some(Some(x0)),
         Reduced::Open { x0, blocks, .. } => {
-            let (k, r) = core_split(&blocks);
+            let (k, r) = if off("core") { ((0..blocks.len()).collect(), Vec::new()) } else { core_split(&blocks) };
             if !r.is_empty() {
                 // V28 Thm 5.23: SAT(F) iff SAT(core); a core witness lifts by one elimination
                 stats.core += r.len();
@@ -559,7 +565,7 @@ fn solve_rec(n: usize, mut eqs: Vec<Row>, pending: Vec<Constraint>, stats: &mut 
                     Reduced::Unsat => unreachable!("V28 Lemma 5.22: independent options are consistent"),
                 };
             }
-            if let Some(r) = dual_choices(&blocks) {
+            if let Some(r) = (!off("dual")).then(|| dual_choices(&blocks)).flatten() {
                 stats.dual += 1;
                 let Some(u) = r else { return Some(None) };
                 // local values t_b = u_j bit b, i.e. x_{vars[b]} = x0 + bit

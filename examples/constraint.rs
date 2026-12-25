@@ -173,6 +173,10 @@ fn t138(n: u32, m: u32, rng: &mut Rng) -> Instance {
 }
 
 fn run(family: &str, size: u32, seed: u64, inst: &Instance, timeout: f64) {
+    // ONLY=fam1,fam2 restricts a measurement to those families
+    if std::env::var("ONLY").is_ok_and(|o| !o.split(',').any(|f| f == family)) {
+        return;
+    }
     let t = Instant::now();
     eprintln!("{family} {size} {seed} kernel-solve");
     // the RustedDuck kernel exhausts memory on horn3 n >= 60 (16 GB observed 2026-12-24): skip it there

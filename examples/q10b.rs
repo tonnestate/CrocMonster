@@ -1,6 +1,7 @@
 //! Q10-2: multistage tasks in families (same wording, new numbers).
 //!   q10b gen > tasks.tsv                      id family arm prompt gold
 //!   q10b gen3 > tasks.tsv                     Q10-3: confusable wording (families 6-11)
+//!   q10b gen4 > tasks.tsv                     Q10-4: harder traps (families 12-17)
 //!   q10b score tasks.tsv answers.tsv capdir   (answers: id arm seconds text)
 //! Arms: A1 direct; F1/F2 two independent CrocFormal formalizations (different
 //! instructions and examples). `score` also replays the reuse policy:
@@ -94,6 +95,41 @@ fn task(f: usize, r: &mut Rng) -> Option<(String, i64)> {
             let (b, t, s) = (r.r(8, 30), r.r(2, 9), r.r(3, 12));
             let a = 2 * b - t;
             (a > b && distinct(&[b, t, s, a])).then(|| (format!("Bernd ist heute {b} Jahre alt. In {t} Jahren wird Anna doppelt so alt sein, wie Bernd heute ist. Wie alt ist Anna in {s} Jahren?"), a + s))
+        }
+        // Q10-4: harder traps (prereg in ledger/q10_system_intelligence.md)
+        12 => {
+            // trap for the CHECK: two numbers are irrelevant, so "every number used" is wrong here
+            let (n, k, s, c) = (r.r(12, 60), r.r(20, 40), r.r(3, 9), r.r(7, 19));
+            distinct(&[n, k, s, c]).then(|| (format!("Ein Händler kauft {n} Kisten mit je {k} Äpfeln. Er beschäftigt {s} Mitarbeiter. Jede Kiste kostet {c} Euro. Wie viele Euro kosten alle Kisten zusammen?"), n * c))
+        }
+        13 => {
+            // trap: inverse percentage, original = after / (1 - a/100), not after * (1 + a/100)
+            let (a, o) = (r.r(1, 4) * 10, r.r(3, 30) * 10);
+            let q = o * (100 - a) / 100;
+            (o * (100 - a) % 100 == 0 && distinct(&[a, q])).then(|| (format!("Nach einem Rabatt von {a} Prozent kostet eine Jacke {q} Euro. Wie viele Euro kostete sie vor dem Rabatt?"), o))
+        }
+        14 => {
+            // trap: percentage points add to the rate, they are not a relative increase
+            let (a, b, k) = (r.r(2, 6), r.r(1, 3), r.r(2, 9) * 100);
+            distinct(&[a, b, k]).then(|| (format!("Ein Zinssatz von {a} Prozent steigt um {b} Prozentpunkte. Wie viele Euro Zinsen bringt ein Jahr dann auf {k} Euro?"), k * (a + b) / 100))
+        }
+        15 => {
+            // trap: minutes are 1/60 hour, not 1/100
+            let (h, m, v) = (r.r(1, 5), r.r(1, 9) * 6, r.r(6, 30) * 10);
+            distinct(&[h, m, v]).then(|| (format!("Ein Zug fährt {h} Stunden und {m} Minuten lang mit {v} Kilometern pro Stunde. Wie viele Meter legt er zurück?"), v * (60 * h + m) * 1000 / 60))
+        }
+        16 => {
+            // trap: compound, not simple interest
+            let (n, a) = (r.r(2, 3), [10, 20, 50][r.r(0, 2) as usize]);
+            let k = r.r(2, 9) * 100i64.pow(n as u32 - 1);
+            let gold = k * 100 * (100 + a).pow(n as u32) / 100i64.pow(n as u32);
+            distinct(&[n, a, k]).then(|| (format!("Ein Betrag von {k} Euro wird {n} Jahre lang mit {a} Prozent pro Jahr verzinst; die Zinsen werden jedes Jahr mitverzinst. Wie viele Cent beträgt das Endkapital?"), gold))
+        }
+        17 => {
+            // trap: inclusive range has d2 - d1 + 1 days
+            let (d1, d, s) = (r.r(2, 12), r.r(5, 15), r.r(3, 7));
+            let d2 = d1 + d;
+            distinct(&[d1, d2, s]).then(|| (format!("Ein Kino zeigt vom {d1}. bis einschließlich {d2}. eines Monats an jedem Tag {s} Vorstellungen. Wie viele Vorstellungen sind das insgesamt?"), (d + 1) * s))
         }
         _ => {
             let (l, b, w, f) = (r.r(12, 40), r.r(15, 30), r.r(2, 4), r.r(5, 9));
@@ -228,6 +264,7 @@ fn main() {
     match a.get(1).map(String::as_str) {
         Some("gen") => gen(0..6, 0x2545f4914f6cdd1d),
         Some("gen3") => gen(6..12, 0x9e3779b97f4a7c15),
+        Some("gen4") => gen(12..18, 0xd1b54a32d192ed03),
         Some("score") => score(&a[2], &a[3], &a[4]),
         _ => eprintln!("usage: q10b gen | q10b score tasks.tsv answers.tsv capdir"),
     }
