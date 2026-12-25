@@ -3,6 +3,7 @@
 //!   q10b gen3 > tasks.tsv                     Q10-3: confusable wording (families 6-11)
 //!   q10b gen4 > tasks.tsv                     Q10-4: harder traps (families 12-17)
 //!   q10b gen5 > tasks.tsv                     Q10-5: longer multistage, late quantities (18-23)
+//!   q10b extract tasks.tsv answers.tsv        Q12-X: exact expression reproducing most A1 answers per family
 //!   q10b score tasks.tsv answers.tsv capdir   (answers: id arm seconds text)
 //! Arms: A1 direct; F1/F2 two independent CrocFormal formalizations (different
 //! instructions and examples). `score` also replays the reuse policy:
@@ -172,7 +173,8 @@ fn gen(families: std::ops::Range<usize>, seed: u64) {
     let mut r = Rng(seed);
     for f in families {
         let mut k = 0;
-        while k < 4 {
+        let per: usize = std::env::var("Q10_K").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        while k < per {
             let Some((p, g)) = task(f, &mut r) else { continue };
             let id = format!("f{f}i{k}");
             println!("{id}\t{f}\tA1\t{p} Antworte nur mit der Zahl.\t{g}");
@@ -295,7 +297,124 @@ fn main() {
         Some("gen3") => gen(6..12, 0x9e3779b97f4a7c15),
         Some("gen4") => gen(12..18, 0xd1b54a32d192ed03),
         Some("gen5") => gen(18..24, 0x8cb92ba72f3d8dd7),
+        Some("extract") => extract(&a[2], &a[3]),
         Some("score") => score(&a[2], &a[3], &a[4]),
         _ => eprintln!("usage: q10b gen | q10b score tasks.tsv answers.tsv capdir"),
+    }
+}
+
+/// Exact rational (num, den), den > 0, reduced; None on overflow or division by zero.
+type R = (i128, i128);
+fn rq(n: i128, d: i128) -> Option<R> {
+    if d == 0 {
+        return None;
+    }
+    let (mut a, mut b) = (n.abs(), d.abs());
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let g = a.max(1) * d.signum();
+    Some((n / g, d / g))
+}
+fn rop(x: R, y: R, op: u8) -> Option<R> {
+    match op {
+        b'+' => rq(x.0.checked_mul(y.1)?.checked_add(y.0.checked_mul(x.1)?)?, x.1.checked_mul(y.1)?),
+        b'-' => rq(x.0.checked_mul(y.1)?.checked_sub(y.0.checked_mul(x.1)?)?, x.1.checked_mul(y.1)?),
+        b'*' => rq(x.0.checked_mul(y.0)?, x.1.checked_mul(y.1)?),
+        _ => rq(x.0.checked_mul(y.1)?, x.1.checked_mul(y.0)?),
+    }
+}
+
+/// Q12-X: per family, the expression over the text numbers ($k, each at most once) and the
+/// constants 1 and 100 (+ - * /, up to 5 leaves) that reproduces the most A1 answers, and the
+/// same for the gold answers as a positive control. Exhaustive subset DP, deduplicated by the
+/// vector of values over all instances of the family.
+fn extract(tasks: &str, answers: &str) {
+    let mut ans: HashMap<String, i64> = HashMap::new();
+    for l in std::fs::read_to_string(answers).unwrap().lines() {
+        let f: Vec<&str> = l.splitn(4, '\t').collect();
+        if f.len() == 4 && f[1] == "A1" {
+            if let Some(v) = first_int(f[3]) {
+                ans.insert(f[0].into(), v);
+            }
+        }
+    }
+    let mut fam: std::collections::BTreeMap<usize, Vec<(Vec<R>, i64, Option<i64>)>> = Default::default();
+    for l in std::fs::read_to_string(tasks).unwrap().lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() < 5 || f[2] != "A1" {
+            continue;
+        }
+        let text = f[3].trim_end_matches(" Antworte nur mit der Zahl.");
+        let nums: Option<Vec<R>> = numbers(text).iter().map(|q| rq(q.num, q.den)).collect();
+        fam.entry(f[1].parse().unwrap()).or_default().push((nums.unwrap(), f[4].parse().unwrap(), ans.get(f[0]).copied()));
+    }
+    for (family, rows) in fam {
+        let k = rows[0].0.len();
+        if rows.iter().any(|r| r.0.len() != k) {
+            println!("family {family}: varying number count, skipped");
+            continue;
+        }
+        // leaves: text numbers $0..$k-1, then the constants
+        const C: [i128; 3] = [1, 4, 100];
+        let leaves = k + C.len();
+        let leaf = |j: usize, r: &(Vec<R>, i64, Option<i64>)| if j < k { r.0[j] } else { (C[j - k], 1) };
+        let name = |j: usize| if j < k { format!("${j}") } else { C[j - k].to_string() };
+        let mut by_mask: HashMap<u32, Vec<(Vec<Option<R>>, String)>> = HashMap::new();
+        let mut seen: std::collections::HashSet<Vec<Option<R>>> = Default::default();
+        for j in 0..leaves {
+            let v: Vec<Option<R>> = rows.iter().map(|r| Some(leaf(j, r))).collect();
+            seen.insert(v.clone());
+            by_mask.entry(1 << j).or_default().push((v, name(j)));
+        }
+        // constants may repeat (100 twice is useless; keep each leaf once)
+        let maxl: u32 = std::env::var("MAXLEAVES").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        let mut masks: Vec<u32> = (1..1u32 << leaves).filter(|m| m.count_ones() <= maxl).collect();
+        masks.sort_by_key(|m| m.count_ones());
+        for &m in &masks {
+            if m.count_ones() < 2 {
+                continue;
+            }
+            let mut out = Vec::new();
+            let mut a = (m - 1) & m;
+            while a > 0 {
+                let b = m & !a;
+                if a < b {
+                    if let (Some(ea), Some(eb)) = (by_mask.get(&a), by_mask.get(&b)) {
+                        for (va, sa) in ea {
+                            for (vb, sb) in eb {
+                                for (op, x, y, sx, sy) in [(b'+', va, vb, sa, sb), (b'*', va, vb, sa, sb), (b'-', va, vb, sa, sb), (b'-', vb, va, sb, sa), (b'/', va, vb, sa, sb), (b'/', vb, va, sb, sa)] {
+                                    let v: Vec<Option<R>> = x.iter().zip(y).map(|(p, q)| rop((*p)?, (*q)?, op)).collect();
+                                    if v.iter().all(|z| z.is_none()) || !seen.insert(v.clone()) {
+                                        continue;
+                                    }
+                                    out.push((v, format!("({sx} {} {sy})", op as char)));
+                                }
+                            }
+                        }
+                    }
+                }
+                a = (a - 1) & m;
+            }
+            by_mask.insert(m, out);
+        }
+        let score = |target: &dyn Fn(&(Vec<R>, i64, Option<i64>)) -> Option<i64>| {
+            let mut best = (0usize, String::new());
+            for list in by_mask.values() {
+                for (v, s) in list {
+                    let hit = v.iter().zip(&rows).filter(|(z, r)| matches!((z, target(r)), (Some(z), Some(t)) if z.1 == 1 && z.0 == t as i128)).count();
+                    if hit > best.0 || (hit == best.0 && hit > 0 && s.len() < best.1.len()) {
+                        best = (hit, s.clone());
+                    }
+                }
+            }
+            best
+        };
+        let n = rows.len();
+        let answered = rows.iter().filter(|r| r.2.is_some()).count();
+        let correct = rows.iter().filter(|r| r.2 == Some(r.1)).count();
+        let (gh, gs) = score(&|r| Some(r.1));
+        let (ah, as_) = score(&|r| r.2);
+        println!("family {family}: n {n}, A1 answered {answered}, correct {correct} | gold best {gh}/{n} {gs} | A1 best {ah}/{n} {as_} | expressions {}", seen.len());
     }
 }
