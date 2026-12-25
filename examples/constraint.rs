@@ -151,11 +151,32 @@ fn dpll(n: usize, cls: &[Vec<i32>], deadline: Instant, nodes: &mut u64) -> Resul
     Ok(go(&mut a, cls, deadline, nodes)?.then(|| a.iter().map(|&v| v == 1).collect()))
 }
 
+/// PNP T138 gadget: Exact-One encoding of random 3-SAT with n variables and m clauses.
+/// Clause l1|l2|l3 -> E(s1,s2,s3), E(s_i, not l_i, w_i); E(x, xbar, f); E(t,f,g), E(t,f,h), E(t,g,h).
+fn t138(n: u32, m: u32, rng: &mut Rng) -> Instance {
+    let (t, f, g, h) = (2 * n, 2 * n + 1, 2 * n + 2, 2 * n + 3);
+    let mut cs = vec![Constraint::ExactOne(vec![t, f, g]), Constraint::ExactOne(vec![t, f, h]), Constraint::ExactOne(vec![t, g, h])];
+    cs.extend((0..n).map(|i| Constraint::ExactOne(vec![i, n + i, f])));
+    let mut next = 2 * n + 4;
+    for _ in 0..m {
+        let s: Vec<u32> = (0..3).map(|k| next + k).collect();
+        next += 3;
+        cs.push(Constraint::ExactOne(s.clone()));
+        for &si in &s {
+            let x = rng.below(n);
+            let neg = if rng.below(2) == 1 { n + x } else { x }; // literal x (neg = xbar) or xbar (neg = x)
+            cs.push(Constraint::ExactOne(vec![si, neg, next]));
+            next += 1;
+        }
+    }
+    Instance { vars: next, constraints: cs }
+}
+
 fn run(family: &str, size: u32, seed: u64, inst: &Instance, timeout: f64) {
     let t = Instant::now();
     eprintln!("{family} {size} {seed} kernel-solve");
     // the RustedDuck kernel exhausts memory on horn3 n >= 60 (16 GB observed 2026-12-24): skip it there
-    let skip = family == "horn3" && size > 40;
+    let skip = (family == "horn3" && size > 40) || family.starts_with("x1-3sat");
     let kernel = (!skip).then(|| inst.solve().expect("kernel"));
     let tk = t.elapsed().as_secs_f64();
     let calls = kernel.as_ref().map_or(0, |k| k.1.kernel_calls);
@@ -206,9 +227,9 @@ fn run(family: &str, size: u32, seed: u64, inst: &Instance, timeout: f64) {
     if let Some((x, _)) = &ps {
         assert_eq!(x.is_some(), sname == "SAT", "{family} {size} {seed}: compensate solve differs");
     }
-    let pss = ps.map_or("NONE".to_string(), |(x, st)| format!("{} br={}", if x.is_some() { "SAT" } else { "UNSAT" }, st.branches));
+    let pss = ps.map_or("NONE".to_string(), |(x, st)| format!("{} br={} core={} dual={}", if x.is_some() { "SAT" } else { "UNSAT" }, st.branches, st.core, st.dual));
     let kcs = kc.map_or("ERR".to_string(), |c| c.to_string());
-    let pcs = pc.map_or("NONE".to_string(), |(c, st)| format!("{c} dim={} abs={} blk={} st={}", st.dim, st.absorbed, st.blocks, st.states));
+    let pcs = pc.map_or("NONE".to_string(), |(c, st)| format!("{c} dim={} abs={} blk={} st={} hyb={}", st.dim, st.absorbed, st.blocks, st.states, st.hybrid));
     println!(
         "{family}\t{size}\t{seed}\tvars={}\tcons={}\tkernel={kname}\t{tk:.4}s\tcalls={}\tselect={route:?}\t{ts:.6}s\tdpll={bname}\t{tb:.4}s\tnodes={nodes}\tkcount={kcs}\t{tkc:.4}s\tcomp={pcs}\t{tpc:.6}s\tcsolve={pss}\t{tps:.6}s",
         inst.vars, inst.constraints.len(), calls
@@ -250,6 +271,27 @@ fn main() {
             let mut r = Rng(seed * 31337 + n as u64);
             let inst = Instance { vars: n, constraints: one_in_three(n, n * 6 / 10, &mut r) };
             run("1in3-0.6", n, seed, &inst, timeout);
+            // positive exact-one where every variable occurs exactly three times (V28 Prop 5.7 class)
+            let mut r = Rng(seed * 92821 + n as u64);
+            let mut pool: Vec<u32> = (0..n).flat_map(|v| [v, v, v]).collect();
+            let mut cs = Vec::new();
+            while pool.len() >= 3 {
+                let mut v = Vec::new();
+                for _ in 0..3 {
+                    let i = r.below(pool.len() as u32) as usize;
+                    let x = pool.swap_remove(i);
+                    if !v.contains(&x) { v.push(x) }
+                }
+                cs.push(Constraint::ExactOne(v));
+            }
+            run("1in3-occ3", n, seed, &Instance { vars: n, constraints: cs }, timeout);
+        }
+    }
+    // T138 family (Delta = 6, unsatisfiable w.h.p.): bounded-degree closure provably fails asymptotically
+    for &n in &[3u32, 4, 5, 6] {
+        for seed in 1..=3u64 {
+            let mut r = Rng(seed * 15485863 + n as u64);
+            run("x1-3sat-d6", n, seed, &t138(n, 6 * n, &mut r), timeout);
         }
     }
 }
