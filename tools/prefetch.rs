@@ -9,6 +9,25 @@ extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; 
 /// Q8-START transferred to an 8 GB budget (Q9-22): instead of MAP_POPULATE of the whole 13 GB file (which reads every byte once and keeps
 /// only the tail), request in the background, in execution order, the tensors every token reads (all non-expert tensors except the
 /// token embedding, whose rows are read one per token) and the experts of layers 0 and 1. Returns the bytes requested.
+/// Request pool (Q9-25): CROC_PF_THREADS workers (default 1) share one queue; requests are cut into chunks of at most 8 MiB, so large
+/// requests reach the device with queue depth (measured: 1 stream 0.75 GB/s, 8 streams 3.7 GB/s on this host).
+pub fn pool(path: &str) -> std::sync::mpsc::Sender<(u64, u64)> {
+    let n: usize = std::env::var("CROC_PF_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    let (tx, rx) = std::sync::mpsc::channel::<(u64, u64)>();
+    let (ctx, crx) = std::sync::mpsc::channel::<(u64, u64)>();
+    std::thread::spawn(move || { for (o, len) in rx { let mut p = 0; while p < len { let k = (len - p).min(8 << 20); if ctx.send((o + p, k)).is_err() { return; } p += k; } } });
+    let crx = std::sync::Arc::new(std::sync::Mutex::new(crx));
+    for _ in 0..n {
+        let (crx, fd) = (crx.clone(), std::fs::File::open(path).unwrap());
+        std::thread::spawn(move || loop {
+            let job = { let r = crx.lock().unwrap(); r.recv() };
+            let Ok((o, k)) = job else { return };
+            unsafe { posix_fadvise(fd.as_raw_fd(), o as i64, k as i64, 3) };
+        });
+    }
+    tx
+}
+
 pub fn cold_plan(path: &str) -> u64 {
     let (_, mut infos, base) = gguf::infos(path);
     infos.sort_by_key(|i| i.3);
@@ -25,8 +44,9 @@ pub fn cold_plan(path: &str) -> u64 {
     }
     ranges.sort();
     let total = ranges.iter().map(|r| r.2).sum();
-    let fd = std::fs::File::open(path).unwrap();
-    std::thread::spawn(move || { for (_, o, n) in ranges { unsafe { posix_fadvise(fd.as_raw_fd(), o as i64, n as i64, 3) }; } });
+    let tx = pool(path);
+    for (_, o, n) in ranges { tx.send((o, n)).unwrap(); }
+    std::mem::forget(tx); // keep the workers alive for the process lifetime
     total
 }
 
@@ -53,9 +73,7 @@ impl Pf {
             let bs = match ty { 18 => 98, 22 => 82, 23 => 136, t => panic!("type {t}") };
             let per = dims[0] * dims[1] / 256 * bs;
             (base + off, per, dims[2]) }).collect()).collect();
-        let (tx, rx) = std::sync::mpsc::channel::<(u64, u64)>();
-        let fd = std::fs::File::open(path).unwrap();
-        std::thread::spawn(move || { for (o, n) in rx { unsafe { posix_fadvise(fd.as_raw_fd(), o as i64, n as i64, 3) }; } });
+        let tx = pool(path);
         Pf { k, s, w, slices, tx, last: vec![vec![usize::MAX; 256]; nl], tok: 0, issued: 0, kicked: 0 }
     }
     pub fn on_lout(&mut self, l: usize, x: &[f32]) {
