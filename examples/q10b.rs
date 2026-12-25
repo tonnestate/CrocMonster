@@ -2,6 +2,7 @@
 //!   q10b gen > tasks.tsv                      id family arm prompt gold
 //!   q10b gen3 > tasks.tsv                     Q10-3: confusable wording (families 6-11)
 //!   q10b gen4 > tasks.tsv                     Q10-4: harder traps (families 12-17)
+//!   q10b gen5 > tasks.tsv                     Q10-5: longer multistage, late quantities (18-23)
 //!   q10b score tasks.tsv answers.tsv capdir   (answers: id arm seconds text)
 //! Arms: A1 direct; F1/F2 two independent CrocFormal formalizations (different
 //! instructions and examples). `score` also replays the reuse policy:
@@ -130,6 +131,34 @@ fn task(f: usize, r: &mut Rng) -> Option<(String, i64)> {
             let (d1, d, s) = (r.r(2, 12), r.r(5, 15), r.r(3, 7));
             let d2 = d1 + d;
             distinct(&[d1, d2, s]).then(|| (format!("Ein Kino zeigt vom {d1}. bis einschließlich {d2}. eines Monats an jedem Tag {s} Vorstellungen. Wie viele Vorstellungen sind das insgesamt?"), (d + 1) * s))
+        }
+        // Q10-5: longer multistage tasks with a late, easily forgotten quantity
+        18 => {
+            let (n, p, a, v) = (r.r(3, 12), r.r(2, 9) * 10, r.r(1, 4) * 5, r.r(3, 9));
+            (n * p * (100 - a) % 100 == 0 && distinct(&[n, p, a, v])).then(|| (format!("Eine Firma bestellt {n} Stühle zu je {p} Euro. Auf den Warenwert gibt es {a} Prozent Rabatt. Für den Versand kommen am Ende noch {v} Euro hinzu. Wie viele Euro zahlt die Firma insgesamt?"), n * p * (100 - a) / 100 + v))
+        }
+        19 => {
+            let (h, d, e, b) = (r.r(3, 8), r.r(4, 6), r.r(12, 25), r.r(2, 9) * 10);
+            distinct(&[h, d, e, b]).then(|| (format!("Eine Aushilfe arbeitet {h} Stunden pro Tag an {d} Tagen für {e} Euro pro Stunde. Am Ende der Woche bekommt sie zusätzlich eine Prämie von {b} Euro. Wie viele Euro verdient sie in dieser Woche?"), h * d * e + b))
+        }
+        20 => {
+            let (c, f, i, l) = (r.r(20, 60) * 10, r.r(2, 15) * 10, r.r(6, 15), r.r(1, 5));
+            let t = c - f;
+            (f < c && t % (i - l) == 0 && distinct(&[c, f, i, l])).then(|| (format!("Ein Becken fasst {c} Liter und enthält bereits {f} Liter. Pro Minute fließen {i} Liter zu, gleichzeitig laufen durch ein Leck {l} Liter pro Minute ab. Nach wie vielen Minuten ist das Becken voll?"), t / (i - l)))
+        }
+        21 => {
+            let (s, k, b, x) = (r.r(30, 55), r.r(2, 6), r.r(20, 80), r.r(41, 63));
+            (b < s * k && distinct(&[s, k, b, x])).then(|| (format!("Für einen Ausflug stehen {k} Busse mit je {s} Sitzplätzen bereit. Der Fahrer des ersten Busses ist {x} Jahre alt. Bisher haben sich {b} Personen angemeldet. Wie viele Sitzplätze sind noch frei?"), s * k - b))
+        }
+        22 => {
+            let (u, v, m, c) = (r.r(1, 4), r.r(2, 5), r.r(10, 40), r.r(3, 9));
+            let a = m * (u + v);
+            (u != v && m * u > c && distinct(&[u, v, a, c])).then(|| (format!("{a} Euro werden im Verhältnis {u} zu {v} auf Anna und Ben aufgeteilt. Von ihrem Anteil gibt Anna anschließend {c} Euro für ein Buch aus. Wie viele Euro hat Anna danach noch von ihrem Anteil?"), m * u - c))
+        }
+        23 => {
+            let (a, b, c, m) = (r.r(50, 90), r.r(50, 90), r.r(50, 90), r.r(70, 85));
+            let need = 4 * m - a - b - c;
+            ((0..=100).contains(&need) && distinct(&[a, b, c, m])).then(|| (format!("Lena hat in drei Tests {a}, {b} und {c} Punkte erreicht. Nach dem vierten Test soll ihr Durchschnitt über alle vier Tests genau {m} Punkte betragen. Wie viele Punkte braucht sie im vierten Test?"), need))
         }
         _ => {
             let (l, b, w, f) = (r.r(12, 40), r.r(15, 30), r.r(2, 4), r.r(5, 9));
@@ -265,6 +294,7 @@ fn main() {
         Some("gen") => gen(0..6, 0x2545f4914f6cdd1d),
         Some("gen3") => gen(6..12, 0x9e3779b97f4a7c15),
         Some("gen4") => gen(12..18, 0xd1b54a32d192ed03),
+        Some("gen5") => gen(18..24, 0x8cb92ba72f3d8dd7),
         Some("score") => score(&a[2], &a[3], &a[4]),
         _ => eprintln!("usage: q10b gen | q10b score tasks.tsv answers.tsv capdir"),
     }
