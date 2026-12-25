@@ -293,8 +293,11 @@ fn score(tasks: &str, answers: &str, capdir: &str) {
 
     // Reuse replay through the library answer path (pipeline::Solver); the model is replaced
     // by the recorded answers, keyed by prompt.
-    let _ = std::fs::remove_dir_all(capdir);
-    let _ = std::fs::remove_file(capdir);
+    if std::env::var_os("Q10_KEEP").is_none() {
+        // Q10_KEEP=1 accumulates into an existing store (Q13 persistent pool)
+        let _ = std::fs::remove_dir_all(capdir);
+        let _ = std::fs::remove_file(capdir);
+    }
     let mut by_prompt: HashMap<String, String> = HashMap::new();
     for l in std::fs::read_to_string(tasks).unwrap().lines() {
         let f: Vec<&str> = l.split('\t').collect();
@@ -332,8 +335,37 @@ fn main() {
         Some("gen6") => gen(24..30, 0x5851f42d4c957f2d),
         Some("extract") => extract(&a[2], &a[3]),
         Some("score") => score(&a[2], &a[3], &a[4]),
+        Some("holdout") => holdout(u64::from_str_radix(a[2].trim_start_matches("0x"), 16).unwrap(), &a[3]),
         _ => eprintln!("usage: q10b gen | q10b score tasks.tsv answers.tsv capdir"),
     }
+}
+
+/// Q13: fresh instances (new seed) of all 30 families answered from the capability store alone; the model
+/// closure returns nothing, so a class without a stored template abstains.
+fn holdout(seed: u64, capdir: &str) {
+    let mut r = Rng(seed);
+    let per: usize = std::env::var("Q10_K").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let mut solver = Solver::open(capdir).unwrap();
+    let (mut n, mut cap, mut ok, mut wrong, mut fams) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    let t = std::time::Instant::now();
+    for f in 0..30 {
+        let (mut k, mut fcap) = (0usize, 0usize);
+        while k < per {
+            let Some((p, g)) = task(f, &mut r) else { continue };
+            let (v, src) = solver.answer(&p, &mut |_| String::new());
+            let v = v.and_then(|q| q.integer());
+            let is_cap = matches!(src, Source::Capability);
+            n += 1;
+            cap += is_cap as u32;
+            fcap += is_cap as usize;
+            if is_cap { if v == Some(g as i128) { ok += 1 } else { wrong += 1 } }
+            println!("holdout\tf{f}i{k}\t{}\t{v:?}\t{g}", if is_cap { "capability" } else { "abstain" });
+            k += 1;
+        }
+        fams += (fcap == per) as u32;
+    }
+    println!("# holdout seed {seed:#x}: {cap}/{n} from capability ({fams}/30 families fully covered), correct {ok}, wrong {wrong}, {:.3} ms total",
+             t.elapsed().as_secs_f64() * 1e3);
 }
 
 /// Exact rational (num, den), den > 0, reduced; None on overflow or division by zero.

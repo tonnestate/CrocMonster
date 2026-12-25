@@ -63,8 +63,31 @@ pub fn formalize(text: &str, answer: &str) -> Formalized {
 
 pub struct Solver {
     pub cap: Capabilities,
-    // checked candidate templates per skeleton, not yet confirmed by a second one
-    pool: HashMap<String, Vec<String>>,
+    // checked candidate templates per skeleton with the text numbers they came from, not yet confirmed by a second one
+    pool: HashMap<String, Vec<(String, Vec<Q>)>>,
+}
+
+/// Slots (text numbers) a template never reads. A template generalizes over a slot only if it reads it or two
+/// confirming instances showed different values there (then the slot is a distractor); otherwise the slot is
+/// structural for this template (Q13-1: a loop unrolled for n = 2 years ignores n) and is stored as a guard.
+fn unread(tpl: &str, slots: usize) -> Vec<usize> {
+    (0..slots).filter(|j| {
+        let key = format!("${j}");
+        !tpl.match_indices(&key).any(|(i, _)| !tpl[i + key.len()..].starts_with(|c: char| c.is_ascii_digit()))
+    }).collect()
+}
+
+/// Guard lines `#guard j num den` (prefix of the stored payload) and the template after them.
+fn split_guards(payload: &str) -> (Vec<(usize, Q)>, &str) {
+    let mut g = Vec::new();
+    let mut rest = payload;
+    while let Some(line) = rest.strip_prefix("#guard ") {
+        let (l, r) = line.split_once('\n').unwrap_or((line, ""));
+        let v: Vec<i128> = l.split(' ').filter_map(|x| x.parse().ok()).collect();
+        if let [j, num, den] = v[..] { g.push((j as usize, Q { num, den })); }
+        rest = r;
+    }
+    (g, rest)
 }
 
 impl Solver {
@@ -74,24 +97,30 @@ impl Solver {
 
     pub fn answer(&mut self, text: &str, model: &mut dyn FnMut(&str) -> String) -> (Option<Q>, Source) {
         let sk = skeleton(text);
-        if let Some((tpl, _)) = self.cap.get_text(&sk) {
-            if let Some((v, _)) = instantiate(&tpl, text).and_then(|p| p.eval()) {
-                return (Some(v), Source::Capability);
+        let nums = numbers(text);
+        if let Some((payload, _)) = self.cap.get_text(&sk) {
+            let (guards, tpl) = split_guards(&payload);
+            if guards.iter().all(|(j, q)| nums.get(*j) == Some(q)) {
+                if let Some((v, _)) = instantiate(tpl, text).and_then(|p| p.eval()) {
+                    return (Some(v), Source::Capability);
+                }
             }
         }
         let (x1, x2) = (formalize(text, &model(&prompt_f1(text))), formalize(text, &model(&prompt_f2(text))));
-        let slots = numbers(text).len();
+        let slots = nums.len();
         let ok = accepts(&x1, &x2);
         let pool = self.pool.entry(sk.clone()).or_default();
         'acc: for x in [&x1, &x2] {
             if let (Some(t), true) = (&x.tpl, (x.covered || ok) && x.value.is_some()) {
-                for old in pool.iter() {
-                    if equivalent(old, t, slots, 8) {
-                        let _ = self.cap.put_text(&sk, t, "crocformal", "two checked formalizations agree on 8 random points");
-                        break 'acc;
-                    }
+                let agree: Vec<&Vec<Q>> = pool.iter().filter(|(old, _)| equivalent(old, t, slots, 8)).map(|(_, n)| n).collect();
+                if !agree.is_empty() {
+                    let guards: String = unread(t, slots).into_iter()
+                        .filter(|&j| agree.iter().all(|n| n.get(j) == nums.get(j)))
+                        .map(|j| format!("#guard {j} {} {}\n", nums[j].num, nums[j].den)).collect();
+                    let _ = self.cap.put_text(&sk, &format!("{guards}{t}"), "crocformal", "two checked formalizations agree on 8 random points");
+                    break 'acc;
                 }
-                pool.push(t.clone());
+                pool.push((t.clone(), nums.clone()));
             }
         }
         if ok {
@@ -130,6 +159,28 @@ mod tests {
         let mut never = |_: &str| -> String { panic!("model called for a known structure") };
         let (v, src) = s.answer(t2, &mut never);
         assert_eq!((v.and_then(|q| q.integer()), src), (Some(144), Source::Capability));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unread_structural_number_guards_the_template() {
+        let dir = std::env::temp_dir().join(format!("croc-pipeline-g-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Solver::open(dir.to_str().unwrap()).unwrap();
+        // the model unrolls "n Jahre" instead of reading n (Q13-1 family 16)
+        let mut model = |p: &str| -> String {
+            let n = numbers(p);
+            let (k, a) = (n[0].integer().unwrap(), n[2].integer().unwrap());
+            if p.contains("Lege zuerst") { format!("k = {k}; f = 1 + {a}/100; answer = k*f*f") } else { format!("answer = {k}*(1+{a}/100)*(1+{a}/100)") }
+        };
+        let (v, _) = s.answer("Betrag 200 Euro, 2 Jahre, 10 Prozent.", &mut model);
+        assert_eq!(v.and_then(|q| q.integer()), Some(242));
+        let mut never = |_: &str| -> String { panic!("model called for a known structure") };
+        let (v, src) = s.answer("Betrag 300 Euro, 2 Jahre, 10 Prozent.", &mut never);
+        assert_eq!((v.and_then(|q| q.integer()), src), (Some(363), Source::Capability));
+        // n = 3 differs from the guarded value: no capability answer, the model is asked (here: abstains)
+        let (v, src) = s.answer("Betrag 200 Euro, 3 Jahre, 10 Prozent.", &mut |_| String::new());
+        assert_eq!((v, src), (None, Source::Abstain { calls: 2 }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
