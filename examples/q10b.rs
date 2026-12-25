@@ -120,7 +120,7 @@ fn task(f: usize, r: &mut Rng) -> Option<(String, i64)> {
         }
         16 => {
             // trap: compound, not simple interest
-            let (n, a) = (r.r(2, 3), [10, 20, 50][r.r(0, 2) as usize]);
+            let (n, a): (i64, i64) = (r.r(2, 3), [10, 20, 50][r.r(0, 2) as usize]);
             let k = r.r(2, 9) * 100i64.pow(n as u32 - 1);
             let gold = k * 100 * (100 + a).pow(n as u32) / 100i64.pow(n as u32);
             distinct(&[n, a, k]).then(|| (format!("Ein Betrag von {k} Euro wird {n} Jahre lang mit {a} Prozent pro Jahr verzinst; die Zinsen werden jedes Jahr mitverzinst. Wie viele Cent beträgt das Endkapital?"), gold))
