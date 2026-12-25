@@ -659,6 +659,47 @@ mod tests {
         assert!(decided > 500, "decided {decided} unsat {unsat}");
     }
 
+
+    /// Probe for the C39 anomaly: do UNSAT instances survive reduce with blocks left?
+    /// cargo test --release --lib hull_probe -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn hull_probe() {
+        let mut s = 0x51ed2701a3b4c5d7u64;
+        let mut rnd = |m: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % m
+        };
+        for n in [12u32, 14, 16, 18] {
+            let (mut unsat, mut survive, mut total) = (0, 0, 0);
+            for _ in 0..300 {
+                let m = (n as u64 * 6 + rnd(n as u64 * 4)) / 10; // around the positive 1-in-3 threshold
+                let cs: Vec<Constraint> = (0..m)
+                    .map(|_| {
+                        let mut v: Vec<u32> = Vec::new();
+                        while v.len() < 3 {
+                            let x = rnd(n as u64) as u32;
+                            if !v.contains(&x) { v.push(x) }
+                        }
+                        Constraint::ExactOne(v)
+                    })
+                    .collect();
+                let inst = Instance { vars: n, constraints: cs };
+                total += 1;
+                let sat = (0u64..1 << n).any(|b| inst.check(&(0..n).map(|i| b >> i & 1 == 1).collect::<Vec<_>>()));
+                if sat { continue }
+                unsat += 1;
+                let (mut eqs, pending) = start(&inst);
+                if let Some(Reduced::Open { blocks, .. }) = reduce(n as usize, &mut eqs, pending, &mut Stats::default()) {
+                    if !blocks.is_empty() { survive += 1 }
+                }
+            }
+            eprintln!("n {n}: total {total} unsat {unsat} unsat-surviving-reduce {survive}");
+        }
+    }
+
     #[test]
     fn agrees_with_brute_force() {
         let mut s = 0x9e3779b97f4a7c15u64;
