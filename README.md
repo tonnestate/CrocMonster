@@ -261,7 +261,18 @@ One run per prompt; evidence, not a general claim:
 
 - **Dual check on Q10-2:** 16 answers accepted, 0 of them wrong.
 - **Capability reuse:** 20/24 correct with 20 model calls instead of 48, 0 errors.
-- **Limitation:** all four failures were grammar failures in one family; the parser now accepts the model's Boolean syntax. Detection of a wrong but well-formed formalisation has not been measured yet.
+- **Limitation:** all four failures were grammar failures in one family; the parser now accepts the model's Boolean syntax.
+
+Q10-3 (confusable wording) and Q10-4 (distractor numbers, inverse percentages, percentage points, minutes, compound interest, inclusive ranges), 24 tasks each, one run per prompt:
+
+| Set | Direct model answer | Formal program (F1) | Accepted by the dual check and correct | Accepted but wrong | Model calls with reuse |
+|---|---|---|---|---|---|
+| Q10-3 | 1/24 | 23/24 | 19/24 | 0 | 16 instead of 48 |
+| Q10-4 | 12/24 | 24/24 | 23/24 | 0 | 14 instead of 48 |
+
+- Q10-3 and Q10-4 acceptance figures are rescorings with the current acceptance rule. Percentages written as rates or factors (0.3, 1.1) count as uses of the text number. Coverage counts only statements the answer depends on.
+- A task with irrelevant numbers is accepted when both formalisations independently leave exactly the same numbers unused.
+- The traps did not produce a well-formed but wrong formalisation at this model, so the protective value of the dual check is still unmeasured.
 
 The answer path is a library function (`src/pipeline.rs`, CLI `examples/croc.rs`): stored capability first, otherwise two checked formalisations, then the confirmed template is stored. Example: after the Q10-2 run, a new coat-price task with unseen numbers was answered from the stored capability in about 1 ms without a model call. Through the model it takes about 100 s. A Q10-3 set with deliberately confusable wording measures whether the second formalisation catches misreadings.
 
@@ -280,6 +291,10 @@ Every witness is checked.
 - **Primal/dual contraction:** the remainder is counted on the smaller of image and kernel.
 - **Affine branching:** used where the contraction would be too large. It decides with a witness in polynomial space.
 - **Phase cancellation:** combinations of two-variable defects whose quadratic parts cancel yield affine equations valid on every solution. This passes the barrier of purely affine local rules.
+- **Matching routes for one-in-three instances:** occurrence at most two is decided by a maximum matching; occurrence three is decided through a small parity quotient over the variables that occur three times, then a matching.
+- **Dual syndrome decision:** a small residual dual space is decided by reachable syndrome sets, with a witness lift.
+- **Hybrid contraction fallback:** where the adaptive contraction exceeds its budget, phase sums, Möbius inversion and recursive separators are tried before branching. Each attempt gets a quarter of the budget, and the fallback is abandoned after two failures in one count.
+- **Core reduction:** available, but opt-in. Measured, it was slower overall on the parity families.
 
 The implementation agrees with brute force on 4000 random counts and 2000 random decisions. On 90 generated instances (n ≤ 120) it agrees with the kernel, the selector and a DPLL baseline on every instance.
 
@@ -287,6 +302,8 @@ Measured effect (medians, one host, one run per instance):
 - **Parity-structured families:** select time fell about 95× (Tseitin plus one-in-three constraints) and about 8× (random one-in-three) against the previous kernel route.
 - **Tseitin UNSAT:** decided in about 40 µs, where the DPLL baseline times out after 30 s.
 - **Pure clause instances:** compensation is slower than the kernel, so it is used only when a parity part exists.
+- **Exact-one encodings of random 3-SAT (density 6):** all 12 instances decided, 7 of them UNSAT. Bounded-degree reasoning provably needs linear degree on this family, so small branching remains necessary.
+- **Hybrid fallback with its cost guard:** the count tail on random one-in-three instances is 7–10× smaller than with the unguarded fallback. Counts on the 3-SAT family keep a 3.5× gain over branching alone. Counts are identical in all arms.
 
 ## Documentation
 
