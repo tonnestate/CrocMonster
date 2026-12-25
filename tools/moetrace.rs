@@ -10,58 +10,9 @@
 //! Struct offsets below were measured with sizeof/offsetof against the same llama.h (llama.cpp b9918).
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::io::Write;
-#[path = "gguf.rs"]
-mod gguf;
-use std::os::unix::io::AsRawFd;
-extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; }
-
-struct Pf { k: usize, s: usize, w: Vec<Vec<f32>>, slices: Vec<Vec<(u64, u64, u64)>>, tx: std::sync::mpsc::Sender<(u64, u64)>, last: Vec<Vec<usize>>, tok: usize, issued: usize }
-impl Pf {
-    fn load(path: &str, k: usize, s: usize) -> Pf {
-        use std::io::{Read, Seek, SeekFrom};
-        let (mut r, infos, base) = gguf::infos(path);
-        let mut f32t = |name: &str| -> Vec<f32> {
-            let (_, dims, ty, off) = infos.iter().find(|i| i.0 == name).unwrap_or_else(|| panic!("{name}"));
-            assert_eq!(*ty, 0);
-            let n: u64 = dims.iter().product();
-            let mut b = vec![0u8; n as usize * 4];
-            r.0.seek(SeekFrom::Start(base + off)).unwrap(); r.0.read_exact(&mut b).unwrap();
-            b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
-        };
-        let (nl, d) = (40usize, 2048usize);
-        let w: Vec<Vec<f32>> = (0..nl).map(|l| {
-            let (mut wl, g) = (f32t(&format!("blk.{l}.ffn_gate_inp.weight")), f32t(&format!("blk.{l}.post_attention_norm.weight")));
-            for row in wl.chunks_exact_mut(d) { for i in 0..d { row[i] *= g[i]; } } // fold the RMSNorm weight (ranking is RMS-invariant)
-            wl }).collect();
-        let slices = (0..nl).map(|l| ["gate", "up", "down"].iter().map(|p| {
-            let (_, dims, ty, off) = infos.iter().find(|i| i.0 == format!("blk.{l}.ffn_{p}_exps.weight")).unwrap();
-            let bs = match ty { 18 => 98, 22 => 82, 23 => 136, t => panic!("type {t}") };
-            let per = dims[0] * dims[1] / 256 * bs;
-            (base + off, per, dims[2]) }).collect()).collect();
-        let (tx, rx) = std::sync::mpsc::channel::<(u64, u64)>();
-        let fd = std::fs::File::open(path).unwrap();
-        std::thread::spawn(move || { for (o, n) in rx { unsafe { posix_fadvise(fd.as_raw_fd(), o as i64, n as i64, 3) }; } });
-        Pf { k, s, w, slices, tx, last: vec![vec![usize::MAX; 256]; nl], tok: 0, issued: 0 }
-    }
-    fn on_lout(&mut self, l: usize, x: &[f32]) {
-        let k = self.k;
-        for ahead in 1..=self.s {
-            let l2 = l + ahead;
-            if l2 >= 40 { continue; }
-            let mut sc: Vec<(f32, usize)> = self.w[l2].chunks_exact(2048).enumerate().map(|(e, row)| {
-                let mut a = [0f32; 8];
-                for (r8, x8) in row.chunks_exact(8).zip(x.chunks_exact(8)) { for j in 0..8 { a[j] += r8[j] * x8[j]; } }
-                (a.iter().sum(), e) }).collect();
-            if k == 0 { continue; }
-            sc.select_nth_unstable_by(k - 1, |a, b| b.0.partial_cmp(&a.0).unwrap());
-            for &(_, e) in &sc[..k] {
-                if self.last[l2][e] == self.tok || self.last[l2][e].wrapping_add(1) == self.tok { continue; }
-                self.last[l2][e] = self.tok;
-                for &(o, per, _) in &self.slices[l2] { self.tx.send((o + e as u64 * per, per)).unwrap(); self.issued += 1; }
-            }
-        }
-    }
-}
+#[path = "prefetch.rs"]
+mod prefetch;
+use prefetch::Pf;
 
 #[repr(C)]
 struct Batch { n_tokens: i32, token: *mut i32, embd: *mut f32, pos: *mut i32, n_seq_id: *mut i32, seq_id: *mut *mut i32, logits: *mut i8 }

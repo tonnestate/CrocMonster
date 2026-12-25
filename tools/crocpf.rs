@@ -1,0 +1,72 @@
+//! crocpf: LD_PRELOAD library that adds the lossless pre-gate expert prefetch (prefetch.rs) to an unmodified llama.cpp program,
+//! e.g. llama-server. It wraps llama_init_from_model, installs an eval callback (only if none is set) and forwards to the real symbol.
+//! Env: CROC_PREFETCH=k,s (e.g. 16,2)  CROC_PREFETCH_MODEL=<same gguf>.  Without CROC_PREFETCH it is a pure pass-through.
+//! Single-token batches only (decode); prompt batches are not observed. Context-params layout: llama.cpp b9918 (cb_eval at 88, user at 96).
+//! Build: rustc -O -C target-cpu=native --edition 2021 --crate-type cdylib crocpf.rs
+//! No link-time dependency on ggml: its functions are resolved with dlsym(RTLD_DEFAULT) at first use, so the library can be preloaded
+//! into launcher processes (bash, systemd-run, timeout) that do not have the llama libraries.
+#[path = "prefetch.rs"]
+mod prefetch;
+use std::ffi::{c_char, c_void, CStr};
+use std::sync::Mutex;
+
+#[repr(C, align(8))]
+pub struct CtxParams([u8; 160]);
+extern "C" { fn dlsym(h: *mut c_void, name: *const c_char) -> *mut c_void; }
+struct G { name: unsafe extern "C" fn(*const c_void) -> *const c_char, nel: unsafe extern "C" fn(*const c_void) -> i64,
+    get: unsafe extern "C" fn(*const c_void, *mut c_void, usize, usize) }
+static GG: std::sync::OnceLock<G> = std::sync::OnceLock::new();
+fn g() -> &'static G {
+    GG.get_or_init(|| unsafe {
+        let f = |n: &CStr| { let p = dlsym(std::ptr::null_mut() /* RTLD_DEFAULT */, n.as_ptr()); assert!(!p.is_null(), "crocpf: {n:?} not found"); p };
+        G { name: std::mem::transmute(f(c"ggml_get_name")), nel: std::mem::transmute(f(c"ggml_nelements")), get: std::mem::transmute(f(c"ggml_backend_tensor_get")) }
+    })
+}
+static PF: Mutex<Option<prefetch::Pf>> = Mutex::new(None);
+static S: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn layer(name: &str) -> Option<usize> {
+    let d = name.strip_prefix("l_out-")?;
+    if d.is_empty() || !d.bytes().all(|c| c.is_ascii_digit()) { return None; }
+    let l: usize = d.parse().ok()?;
+    let s = S.load(std::sync::atomic::Ordering::Relaxed);
+    ((l + 1) % s == 0).then_some(l)
+}
+
+extern "C" fn cb(t: *mut c_void, ask: bool, _ud: *mut c_void) -> bool {
+    let g = g();
+    let name = unsafe { CStr::from_ptr((g.name)(t)) }.to_string_lossy();
+    let Some(l) = layer(&name) else { return !ask };
+    if ask { return true; }
+    if unsafe { (g.nel)(t) } != 2048 { return true; } // prompt batch: not observed
+    let mut v = vec![0f32; 2048];
+    unsafe { (g.get)(t, v.as_mut_ptr() as *mut c_void, 0, 2048 * 4) };
+    if let Ok(mut g) = PF.lock() {
+        if let Some(p) = g.as_mut() {
+            if l + 1 == p.s { p.tok += 1; }
+            p.on_lout(l, &v);
+        }
+    }
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn llama_init_from_model(m: *mut c_void, mut p: CtxParams) -> *mut c_void {
+    type F = unsafe extern "C" fn(*mut c_void, CtxParams) -> *mut c_void;
+    let real = dlsym(-1isize as *mut c_void /* RTLD_NEXT */, c"llama_init_from_model".as_ptr());
+    assert!(!real.is_null(), "crocpf: real llama_init_from_model not found");
+    let real: F = std::mem::transmute(real);
+    if let (Ok(v), Ok(model)) = (std::env::var("CROC_PREFETCH"), std::env::var("CROC_PREFETCH_MODEL")) {
+        let cur = u64::from_ne_bytes(p.0[88..96].try_into().unwrap());
+        if cur == 0 {
+            let k: Vec<usize> = v.split(',').map(|x| x.parse().unwrap()).collect();
+            S.store(k[1], std::sync::atomic::Ordering::Relaxed);
+            *PF.lock().unwrap() = Some(prefetch::Pf::load(&model, k[0], k[1]));
+            p.0[88..96].copy_from_slice(&(cb as extern "C" fn(*mut c_void, bool, *mut c_void) -> bool as usize).to_ne_bytes());
+            eprintln!("crocpf: pre-gate prefetch active k={} stride={}", k[0], k[1]);
+        } else {
+            eprintln!("crocpf: an eval callback is already set; prefetch not installed");
+        }
+    }
+    real(m, p)
+}
