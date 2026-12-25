@@ -434,6 +434,43 @@ pub fn numbers(text: &str) -> Vec<Q> {
     out
 }
 
+/// For each number of `numbers(text)`: is it a percentage ("Prozent", "percent", "%" follows)?
+pub fn percent_flags(text: &str) -> Vec<bool> {
+    let mut out = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            let s = i;
+            while i < b.len() && (b[i].is_ascii_digit() || ((b[i] == b',' || b[i] == b'.') && i + 1 < b.len() && b[i + 1].is_ascii_digit())) {
+                i += 1;
+            }
+            if crate::calc::evaluate(&text[s..i]).is_some() {
+                let rest = text[i..].trim_start().to_lowercase();
+                out.push(rest.starts_with("prozent") || rest.starts_with("percent") || rest.starts_with('%'));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Ways a program may write text number q: q itself and, for a percentage, q/100, 1+q/100,
+/// 1-q/100 (rate, growth factor, discount factor). Pairs (value, template with `$j`).
+fn aliases(q: Q, percent: bool, j: usize) -> Vec<(Q, String)> {
+    let mut v = vec![(q, format!("${j}"))];
+    if percent {
+        let (a, b) = (q.num, q.den);
+        for (e, tpl) in [(format!("{a}/{b}/100"), format!("(${j}/100)")), (format!("1+{a}/{b}/100"), format!("(1+${j}/100)")), (format!("1-{a}/{b}/100"), format!("(1-${j}/100)"))] {
+            if let Some(r) = crate::calc::evaluate(&e) {
+                v.push((r, tpl));
+            }
+        }
+    }
+    v
+}
+
 fn literals(p: &Program) -> Vec<Q> {
     p.stmts.iter().filter(|(_, e)| !e.trim().starts_with("count")).flat_map(|(_, e)| numbers(e)).collect()
 }
@@ -442,7 +479,13 @@ fn literals(p: &Program) -> Vec<Q> {
 /// bodies carry no numbers). Empty = covered.
 pub fn coverage(text: &str, p: &Program) -> Vec<Q> {
     let used = literals(p);
-    numbers(text).into_iter().filter(|q| !used.contains(q)).collect()
+    let pct = percent_flags(text);
+    numbers(text)
+        .into_iter()
+        .enumerate()
+        .filter(|&(j, q)| !aliases(q, pct[j], j).iter().any(|(a, _)| used.contains(a)))
+        .map(|(_, q)| q)
+        .collect()
 }
 
 /// The text with every number replaced by `#`.
@@ -470,6 +513,7 @@ pub fn skeleton(text: &str) -> String {
 /// None if a used text number occurs twice in the text (ambiguous slot).
 pub fn template(text: &str, p: &Program) -> Option<String> {
     let nums = numbers(text);
+    let pct = percent_flags(text);
     let live = p.live();
     let mut rename: HashMap<String, String> = HashMap::new();
     let mut out = Vec::new();
@@ -488,9 +532,15 @@ pub fn template(text: &str, p: &Program) -> Option<String> {
                     i += 1;
                 }
                 let q = crate::calc::evaluate(&e[s..i])?;
-                let hits: Vec<usize> = nums.iter().enumerate().filter(|(_, x)| **x == q).map(|(j, _)| j).collect();
+                let hits: Vec<String> = nums
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(j, &x)| aliases(x, pct[j], j))
+                    .filter(|(a, _)| *a == q)
+                    .map(|(_, tpl)| tpl)
+                    .collect();
                 match hits.as_slice() {
-                    [j] => t.push_str(&format!("${j}")),
+                    [h] => t.push_str(h),
                     [] => t.push_str(&e[s..i]),
                     _ => return None,
                 }
@@ -600,6 +650,25 @@ mod tests {
         assert_eq!(r.eval().unwrap().0, Q { num: 5, den: 1 });
         let (v, w) = p.eval().unwrap();
         assert_eq!((v.integer(), w.counts), (Some(13), 1));
+    }
+
+
+    #[test]
+    fn percent_written_as_rate_or_factor_is_covered_and_parameterised() {
+        let a = "Ein Fahrrad kostet 2000 Euro. Der Preis steigt um 10 Prozent, dann sinkt er um 20 Prozent. Wie viele Cent kosten 6 Fahrräder?";
+        let b = "Ein Fahrrad kostet 1500 Euro. Der Preis steigt um 30 Prozent, dann sinkt er um 10 Prozent. Wie viele Cent kosten 4 Fahrräder?";
+        let p = Program::parse("x = 2000 * 1.1; y = x * 0.8; answer = y * 6 * 100").unwrap();
+        assert!(coverage(a, &p).is_empty());
+        let tpl = template(a, &p).unwrap();
+        assert_eq!(tpl, "v0=$0*(1+$1/100);v1=v0*(1-$2/100);answer=v1*$3*100");
+        assert_eq!(instantiate(&tpl, b).unwrap().eval().unwrap().0.integer(), Some(1500 * 13 * 9 * 4 * 100 / 100));
+        // a rate form: 30 Prozent as 0.30
+        let c = "Ein Mantel kostet 160 Euro. Es gibt 30 Prozent Rabatt. Wie viel kostet er?";
+        let q = Program::parse("r = 160 * 0.30; answer = 160 - r").unwrap();
+        assert!(coverage(c, &q).is_empty());
+        assert_eq!(template(c, &q).unwrap(), "v0=$0*($1/100);answer=$0-v0");
+        // without a percent sign no alias: 0.3 does not cover 30
+        assert_eq!(coverage("Es sind 30 Stück.", &Program::parse("answer = 0.3").unwrap()).len(), 1);
     }
 
     #[test]
