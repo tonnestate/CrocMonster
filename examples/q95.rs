@@ -411,6 +411,97 @@ fn dead(path: &str) {
     println!("TOTAL\tzero_rows={}\texperts_all_zero={}\texperts_with_zero_rows={}", tot.0, tot.1, tot.2);
 }
 
+fn deq_q6k(b: &[u8], y: &mut [f32]) {
+    let (ql, qh, sc) = (&b[0..128], &b[128..192], &b[192..208]);
+    let d = f16(u16::from_le_bytes([b[208], b[209]]));
+    for half in 0..2 {
+        let (ql, qh, sc, y) = (&ql[64 * half..], &qh[32 * half..], &sc[8 * half..], &mut y[128 * half..]);
+        for l in 0..32 {
+            let is = l / 16;
+            let q = [(ql[l] & 15) | ((qh[l] & 3) << 4), (ql[l + 32] & 15) | (((qh[l] >> 2) & 3) << 4), (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4), (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)];
+            for k in 0..4 { y[l + 32 * k] = d * (sc[is + 2 * k] as i8) as f32 * (q[k] as i32 - 32) as f32; }
+        }
+    }
+}
+
+/// Q9-6: certified argmax screening of the Q6_K output head (q4 §6 bound) on real final hidden states (llama-embedding array output).
+fn head(path: &str, hfile: &str) {
+    let txt = std::fs::read_to_string(hfile).unwrap();
+    let hs: Vec<Vec<f32>> = txt.split(']').filter_map(|r| { let r = r.trim_start_matches(|c: char| c == '[' || c == ',' || c.is_whitespace()); if r.is_empty() { None } else { Some(r.split(',').map(|x| x.trim().parse::<f32>().unwrap()).collect()) } }).collect();
+    let tn = hs.len();
+    let din = hs[0].len();
+    assert!(hs.iter().all(|h| h.len() == din));
+    let hn: Vec<f32> = hs.iter().map(|h| h.iter().map(|x| x * x).sum::<f32>().sqrt()).collect();
+    let (mut r, infos, base) = infos(path);
+    let (_, dims, ty, off) = infos.iter().find(|i| i.0 == "output.weight").unwrap();
+    assert_eq!(*ty, 14);
+    let nv = dims[1] as usize;
+    let rb = din / 256 * 210;
+    let mut buf = vec![0u8; nv * rb];
+    r.0.seek(SeekFrom::Start(base + off)).unwrap();
+    r.0.read_exact(&mut buf).unwrap();
+    println!("HEAD\tvocab={nv}\tdin={din}\ttokens={tn}");
+    // per (row, token): exact logit, int8-row screen, int4/32 screen; per row: error norms
+    let nt = 4;
+    let chunk = nv.div_ceil(nt);
+    let parts: Vec<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> = std::thread::scope(|sc| {
+        let hs = &hs; let buf = &buf;
+        let hds: Vec<_> = (0..nt).map(|k| sc.spawn(move || {
+            let (lo, hi) = (k * chunk, ((k + 1) * chunk).min(nv));
+            let m = hi - lo;
+            let (mut ex, mut a8, mut a4) = (vec![0f32; m * tn], vec![0f32; m * tn], vec![0f32; m * tn]);
+            let (mut r8, mut r4) = (vec![0f32; m], vec![0f32; m]);
+            let (mut w, mut w8, mut w4) = (vec![0f32; din], vec![0f32; din], vec![0f32; din]);
+            for v in lo..hi {
+                for (bi, b) in buf[v * rb..(v + 1) * rb].chunks_exact(210).enumerate() { deq_q6k(b, &mut w[bi * 256..bi * 256 + 256]); }
+                let mx = w.iter().fold(0f32, |a, x| a.max(x.abs()));
+                let s8 = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+                for (o, x) in w8.iter_mut().zip(&w) { *o = s8 * (x / s8).round(); }
+                for (g, o) in w.chunks(32).zip(w4.chunks_mut(32)) {
+                    let mx = g.iter().fold(0f32, |a, x| a.max(x.abs()));
+                    let s = f16(f32_to_f16(if mx > 0.0 { mx / 7.0 } else { 1.0 }));
+                    for (o, x) in o.iter_mut().zip(g) { *o = s * (x / s).round().clamp(-7.0, 7.0); }
+                }
+                let i = v - lo;
+                r8[i] = w.iter().zip(&w8).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+                r4[i] = w.iter().zip(&w4).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+                for (t, h) in hs.iter().enumerate() {
+                    let dot = |a: &[f32]| a.chunks_exact(8).zip(h.chunks_exact(8)).map(|(x, y)| { let mut s = 0f32; for j in 0..8 { s += x[j] * y[j]; } s }).sum::<f32>();
+                    ex[i * tn + t] = dot(&w); a8[i * tn + t] = dot(&w8); a4[i * tn + t] = dot(&w4);
+                }
+            }
+            (ex, a8, a4, r8, r4)
+        })).collect();
+        hds.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let at = |sel: usize, v: usize, t: usize| { let (k, i) = (v / chunk, v % chunk); let p = &parts[k]; [&p.0, &p.1, &p.2][sel][i * tn + t] };
+    let err = |sel: usize, v: usize| { let (k, i) = (v / chunk, v % chunk); if sel == 1 { parts[k].3[i] } else { parts[k].4[i] } };
+    for (sel, label) in [(1usize, "int8_row"), (2, "int4_g32")] {
+        let mut cands = Vec::with_capacity(tn);
+        let mut kept = 0;
+        for t in 0..tn {
+            let am = (0..nv).max_by(|&a, &b| at(0, a, t).partial_cmp(&at(0, b, t)).unwrap()).unwrap();
+            let maxl = (0..nv).map(|v| at(sel, v, t) - err(sel, v) * hn[t]).fold(f32::MIN, f32::max);
+            let c: Vec<usize> = (0..nv).filter(|&v| at(sel, v, t) + err(sel, v) * hn[t] >= maxl).collect();
+            if c.contains(&am) { kept += 1; }
+            cands.push(c.len());
+        }
+        cands.sort_unstable();
+        println!("{label}\tcandidates median={} p90={} max={}\targmax_kept={kept}/{tn}", cands[tn / 2], cands[tn * 9 / 10], cands[tn - 1]);
+    }
+}
+
+fn f32_to_f16(x: f32) -> u16 {
+    // round-to-nearest for normal positive values (scales only)
+    let b = x.to_bits();
+    let e = ((b >> 23) & 255) as i32 - 127 + 15;
+    if e <= 0 { return 0 }
+    if e >= 31 { return 0x7c00 }
+    let m = (b & 0x7fffff) + 0x1000;
+    let (e, m) = if m & 0x800000 != 0 { (e + 1, 0) } else { (e, m >> 13) };
+    ((e as u32) << 10 | m) as u16
+}
+
 fn js(p: &[f64], q: &[f64]) -> f64 {
     let (sp, sq): (f64, f64) = (p.iter().sum(), q.iter().sum());
     let kl = |a: &[f64], sa: f64, m: &[f64]| a.iter().zip(m).map(|(x, y)| { let x = x / sa; if x > 0.0 { x * (x / y).log2() } else { 0.0 } }).sum::<f64>();
@@ -422,6 +513,28 @@ fn main() {
     let files: Vec<String> = std::env::args().skip(1).collect();
     if files.first().map(String::as_str) == Some("scan") { return scan(&files[1]); }
     if files.first().map(String::as_str) == Some("dead") { return dead(&files[1]); }
+    if files.first().map(String::as_str) == Some("head") { return head(&files[1], &files[2]); }
+    if files.first().map(String::as_str) == Some("bytes") {
+        // per-token read bytes: tensor size = distance to the next tensor offset (includes alignment padding ≤ 32 B)
+        let (_, mut infos, base) = infos(&files[1]);
+        let flen = std::fs::metadata(&files[1]).unwrap().len() - base;
+        let k: f64 = files.get(2).map_or(8.0, |x| x.parse().unwrap());
+        infos.sort_by_key(|i| i.3);
+        let mut cat: BTreeMap<String, (f64, f64)> = BTreeMap::new(); // name class -> (stored, read per token)
+        for (j, (name, dims, ty, off)) in infos.iter().enumerate() {
+            let size = infos.get(j + 1).map_or(flen, |n| n.3) - off;
+            let class = name.split('.').filter(|p| p.parse::<u32>().is_err() && *p != "blk" && *p != "weight").collect::<Vec<_>>().join(".");
+            let read = if name.contains("_exps") { size as f64 * k / dims[2] as f64 } else if name == "token_embd.weight" { size as f64 / dims[1] as f64 } else { size as f64 };
+            let e = cat.entry(format!("{class}\ttype={ty}")).or_default();
+            e.0 += size as f64; e.1 += read;
+        }
+        let (ts, tr): (f64, f64) = cat.values().fold((0.0, 0.0), |a, v| (a.0 + v.0, a.1 + v.1));
+        let mut v: Vec<_> = cat.into_iter().collect();
+        v.sort_by(|a, b| b.1 .1.partial_cmp(&a.1 .1).unwrap());
+        for (c, (st, rd)) in v.iter().take(25) { println!("{c}\tstored_MB={:.1}\tread_MB_per_token={:.2}\tshare={:.1}%", st / 1e6, rd / 1e6, 100.0 * rd / tr); }
+        println!("TOTAL\tstored_MB={:.1}\tread_MB_per_token={:.1}", ts / 1e6, tr / 1e6);
+        return;
+    }
     if files.first().map(String::as_str) == Some("tied") {
         // byte comparison of token_embd.weight and output.weight in 64 MiB pieces
         let (mut r, infos, base) = infos(&files[1]);
