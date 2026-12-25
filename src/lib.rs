@@ -20,6 +20,7 @@ pub mod profile;
 pub mod search;
 pub mod select;
 pub mod startup;
+pub mod statecache;
 mod runs;
 pub mod store;
 pub mod symbolic;
