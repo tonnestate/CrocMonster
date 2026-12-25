@@ -298,6 +298,15 @@ fn main() {
         for seed in 1..=3u64 {
             let mut r = Rng(seed * 15485863 + n as u64);
             run("x1-3sat-d6", n, seed, &t138(n, 6 * n, &mut r), timeout);
+            // run17: the same plus arity-3 XORs over the x variables (search route is gated off by XOR)
+            let mut r = Rng(seed * 15485863 + n as u64);
+            let mut inst = t138(n, 6 * n, &mut r);
+            for _ in 0..(n / 2).max(1) {
+                let mut v = Vec::new();
+                while v.len() < 3 { let x = r.below(n); if !v.contains(&x) { v.push(x) } }
+                inst.constraints.push(Constraint::Xor(v, r.below(2) == 1));
+            }
+            run("x1-3sat-xor", n, seed, &inst, timeout);
         }
     }
 }

@@ -544,6 +544,15 @@ pub fn solve_with(inst: &Instance, search: bool) -> (Answer, Route) {
             };
         }
     }
+    // run17b: compensation gave up with an XOR part present (x1+XOR, kernel 4-18 s at n=20): search before the kernel
+    if search && inst.constraints.iter().any(|c| matches!(c, Constraint::Xor(..))) {
+        if let Some(r) = crate::search::cnf(inst, 8).and_then(|c| crate::search::dpll(n, &c, SEARCH_BUDGET)) {
+            return match r {
+                Some(x) => checked(x, Route::Search),
+                None => (Answer::Unsat, Route::Search),
+            };
+        }
+    }
     (inst.solve().expect("kernel").0, Route::Kernel)
 }
 
@@ -661,5 +670,35 @@ mod tests {
         for r in [Route::Affine, Route::Bijunctive, Route::Horn, Route::Search, Route::Compensate] {
             assert!(seen.contains(&r), "route {r:?} never exercised: {seen:?}");
         }
+    }
+
+    /// run17b: T138 (x1, n=12) plus XORs; compensation gives up, search decides it before the kernel
+    #[test]
+    fn xor_instance_falls_back_to_search() {
+        let (n, mut seed) = (12u32, 99u64);
+        let mut below = |m: u32| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((seed >> 33) % m as u64) as u32 };
+        let (t, f, g, h) = (2 * n, 2 * n + 1, 2 * n + 2, 2 * n + 3);
+        let mut cs = vec![ExactOne(vec![t, f, g]), ExactOne(vec![t, f, h]), ExactOne(vec![t, g, h])];
+        cs.extend((0..n).map(|i| ExactOne(vec![i, n + i, f])));
+        let mut next = 2 * n + 4;
+        for _ in 0..6 * n {
+            let s: Vec<u32> = (next..next + 3).collect();
+            next += 3;
+            cs.push(ExactOne(s.clone()));
+            for &si in &s {
+                let x = below(n);
+                cs.push(ExactOne(vec![si, if below(2) == 1 { n + x } else { x }, next]));
+                next += 1;
+            }
+        }
+        for _ in 0..n / 2 {
+            let mut v = Vec::new();
+            while v.len() < 3 { let x = below(n); if !v.contains(&x) { v.push(x) } }
+            cs.push(Xor(v, below(2) == 1));
+        }
+        let inst = Instance { vars: next, constraints: cs };
+        let (a, r) = solve_with(&inst, true);
+        assert_eq!(r, Route::Search);
+        assert!(matches!(a, Answer::Unsat)); // T138 at density 6: unsatisfiable, as the independent DPLL of examples/constraint.rs reports for this family
     }
 }
