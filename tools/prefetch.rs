@@ -6,6 +6,30 @@ mod gguf;
 use std::os::unix::io::AsRawFd;
 extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; }
 
+/// Q8-START transferred to an 8 GB budget (Q9-22): instead of MAP_POPULATE of the whole 13 GB file (which reads every byte once and keeps
+/// only the tail), request in the background, in execution order, the tensors every token reads (all non-expert tensors except the
+/// token embedding, whose rows are read one per token) and the experts of layers 0 and 1. Returns the bytes requested.
+pub fn cold_plan(path: &str) -> u64 {
+    let (_, mut infos, base) = gguf::infos(path);
+    infos.sort_by_key(|i| i.3);
+    let flen = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut ranges: Vec<(u64, u64, u64)> = Vec::new(); // (order key, offset, len)
+    for (j, (name, _, _, off)) in infos.iter().enumerate() {
+        let end = infos.get(j + 1).map_or(flen, |n| base + n.3);
+        let (o, len) = (base + off, end - (base + off));
+        if name == "token_embd.weight" { continue; }
+        let layer: u64 = name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|x| x.parse().ok()).unwrap_or(1000);
+        let exps = name.contains("_exps");
+        if exps && layer > 1 { continue; }
+        ranges.push((layer * 2 + exps as u64, o, len));
+    }
+    ranges.sort();
+    let total = ranges.iter().map(|r| r.2).sum();
+    let fd = std::fs::File::open(path).unwrap();
+    std::thread::spawn(move || { for (_, o, n) in ranges { unsafe { posix_fadvise(fd.as_raw_fd(), o as i64, n as i64, 3) }; } });
+    total
+}
+
 pub struct Pf { k: usize, w: Vec<Vec<f32>>, slices: Vec<Vec<(u64, u64, u64)>>, tx: std::sync::mpsc::Sender<(u64, u64)>, last: Vec<Vec<usize>>, pub tok: usize, pub issued: usize, pub s: usize, pub kicked: usize }
 impl Pf {
     pub fn load(path: &str, k: usize, s: usize) -> Pf {
@@ -50,6 +74,14 @@ impl Pf {
                 self.last[l2][e] = self.tok;
                 for &(o, per, _) in &self.slices[l2] { self.tx.send((o + e as u64 * per, per)).unwrap(); self.issued += 1; }
             }
+        }
+    }
+    /// Prompt batches (Q9-22): a batch of many tokens touches almost every expert of a layer, so the whole expert tensors of the next
+    /// s layers are requested while layer l computes (streaming pass instead of page faults).
+    pub fn on_prompt(&mut self, l: usize) {
+        for ahead in 1..=self.s {
+            let l2 = l + ahead; if l2 >= 40 { continue; }
+            for &(o, per, n) in &self.slices[l2] { self.tx.send((o, per * n)).unwrap(); self.issued += 1; }
         }
     }
     /// KICK (Q9-20): the true top-8 of layer l is known once ffn_moe_topk-l is computed; request the slices of experts that

@@ -1,8 +1,11 @@
 //! crocpf: LD_PRELOAD library that adds the lossless pre-gate expert prefetch (prefetch.rs) to an unmodified llama.cpp program,
 //! e.g. llama-server. It wraps llama_init_from_model, installs an eval callback (only if none is set) and forwards to the real symbol.
 //! Env: CROC_PREFETCH=k,s[,kick] (e.g. 8,2,1)  CROC_PREFETCH_MODEL=<same gguf>. kick=1 also requests the true top-8 of each layer
-//! at ffn_moe_topk-<l> (Q9-20). k=0 with kick=1 gives kick only.  Without CROC_PREFETCH it is a pure pass-through.
-//! Single-token batches only (decode); prompt batches are not observed. Context-params layout: llama.cpp b9918 (cb_eval at 88, user at 96).
+//! at ffn_moe_topk-<l> (Q9-20). k=0 with kick=1 gives kick only.
+//! Q9-22: CROC_COLD=0 keeps MAP_POPULATE (default: dropped for the >4 GiB model mapping, replaced by prefetch::cold_plan);
+//! CROC_PROMPT=1 enables streaming of the next layers' experts during prompt batches (default off: no gain in Q9-22).  Without CROC_PREFETCH it is a pure pass-through.
+//! Decode (single-token) batches drive the prefetch; prompt batches only with CROC_PROMPT=1. kick=1 is refuted on this host (Q9-21, warm 1.18x).
+//! Context-params layout: llama.cpp b9918 (cb_eval at 88, user at 96); ik_llama.cpp would need 80/88.
 //! Build: rustc -O -C target-cpu=native --edition 2021 --crate-type cdylib crocpf.rs
 //! No link-time dependency on ggml: its functions are resolved with dlsym(RTLD_DEFAULT) at first use, so the library can be preloaded
 //! into launcher processes (bash, systemd-run, timeout) that do not have the llama libraries.
@@ -13,7 +16,30 @@ use std::sync::Mutex;
 
 #[repr(C, align(8))]
 pub struct CtxParams([u8; 160]);
-extern "C" { fn dlsym(h: *mut c_void, name: *const c_char) -> *mut c_void; }
+extern "C" { fn dlsym(h: *mut c_void, name: *const c_char) -> *mut c_void; fn syscall(n: i64, ...) -> i64; fn __errno_location() -> *mut i32; }
+
+fn cold_enabled() -> bool {
+    std::env::var("CROC_PREFETCH").map_or(false, |v| v != "off") && std::env::var("CROC_COLD").map_or(true, |v| v != "0")
+}
+const BIG: usize = 4 << 30;
+/// mmap wrapper (Q9-22): drops MAP_POPULATE for mappings above 4 GiB (the model file) and starts the cold plan instead.
+/// Everything else goes straight to the system call (no allocation on the common path; malloc may call mmap).
+#[no_mangle]
+pub unsafe extern "C" fn mmap(addr: *mut c_void, len: usize, prot: i32, mut flags: i32, fd: i32, off: i64) -> *mut c_void {
+    const MAP_POPULATE: i32 = 0x8000;
+    if flags & MAP_POPULATE != 0 && len > BIG && cold_enabled() {
+        flags &= !MAP_POPULATE;
+        if let Ok(m) = std::env::var("CROC_PREFETCH_MODEL") { let n = prefetch::cold_plan(&m); eprintln!("crocpf: populate dropped, cold plan requested {:.0} MB", n as f64 / 1e6); }
+    }
+    syscall(9, addr, len, prot as i64, flags as i64, fd as i64, off) as *mut c_void
+}
+/// posix_madvise wrapper: skips WILLNEED over the whole model file when the cold plan replaces it (glibc semantics otherwise).
+#[no_mangle]
+pub unsafe extern "C" fn posix_madvise(addr: *mut c_void, len: usize, advice: i32) -> i32 {
+    if advice == 4 { return 0; } // POSIX_MADV_DONTNEED is a no-op in glibc
+    if advice == 3 && len > BIG && cold_enabled() { return 0; }
+    if syscall(28, addr, len, advice as i64) == -1 { *__errno_location() } else { 0 }
+}
 struct G { name: unsafe extern "C" fn(*const c_void) -> *const c_char, nel: unsafe extern "C" fn(*const c_void) -> i64,
     get: unsafe extern "C" fn(*const c_void, *mut c_void, usize, usize) }
 static GG: std::sync::OnceLock<G> = std::sync::OnceLock::new();
@@ -55,7 +81,11 @@ extern "C" fn cb(t: *mut c_void, ask: bool, _ud: *mut c_void) -> bool {
     }
     let Some(l) = layer(&name) else { return !ask };
     if ask { return true; }
-    if unsafe { (g.nel)(t) } != 2048 { return true; } // prompt batch: not observed
+    let nel = unsafe { (g.nel)(t) };
+    if nel != 2048 { // prompt batch: stream the next layers' experts
+        if nel > 2048 && std::env::var("CROC_PROMPT").map_or(false, |v| v == "1") { if let Ok(mut g) = PF.lock() { if let Some(p) = g.as_mut() { p.on_prompt(l); } } }
+        return true;
+    }
     let mut v = vec![0f32; 2048];
     unsafe { (g.get)(t, v.as_mut_ptr() as *mut c_void, 0, 2048 * 4) };
     if let Ok(mut g) = PF.lock() {
