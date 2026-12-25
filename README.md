@@ -282,6 +282,8 @@ The answer path is a library function (`src/pipeline.rs`, CLI `examples/croc.rs`
 
 `src/select.rs` chooses the exact procedure from the structure of a Boolean constraint instance before execution:
 - closure classes: constant, affine (Gaussian elimination), bijunctive (2-SAT), Horn and dual-Horn;
+- then matching routes for one-in-three structure;
+- then a short budgeted search (DPLL with unit propagation, 2000 nodes) for instances without an XOR part;
 - then parity compensation;
 - then the general factor kernel.
 
@@ -305,6 +307,7 @@ Measured effect (medians, one host, one run per instance):
 - **Tseitin UNSAT:** decided in about 40 µs, where the DPLL baseline times out after 30 s.
 - **Pure clause instances:** compensation is slower than the kernel, so it is used only when a parity part exists.
 - **Exact-one encodings of random 3-SAT (density 6):** all 12 instances decided, 7 of them UNSAT. Bounded-degree reasoning provably needs linear degree on this family, so small branching remains necessary.
+- **Search before compensation without an XOR part:** select is about 15× faster on the 3-SAT family and about 3× faster on random one-in-three. On the 3-SAT family compensation gives up from 10 variables on, while the search decides every instance up to 60 variables in under 1 s. With an XOR part, compensation stays first.
 - **Hybrid fallback with its cost guard:** the count tail on random one-in-three instances is 7–10× smaller than with the unguarded fallback. Counts on the 3-SAT family keep a 3.5× gain over branching alone. Counts are identical in all arms.
 
 ## Documentation
