@@ -16,7 +16,7 @@ pub static MASS: std::sync::Mutex<(f64, f64, f64, u64)> = std::sync::Mutex::new(
 pub static KSUM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0); pub static KCNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const HK: usize = 16; const HV: usize = 32; const SD: usize = 128;          // delta net: k-heads, v-heads, head dim
 const NH: usize = 16; const NKV: usize = 2; const HD: usize = 256; const NROT: usize = 64; // attention
-const EPS: f32 = 1e-6; const NTH: usize = 4;
+const EPS: f32 = 1e-6; fn nthr() -> usize { static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *N.get_or_init(|| std::env::var("ENG_NTH").ok().and_then(|v| v.parse().ok()).unwrap_or(4)) } // threads (ENG_NTH, default 4; E1-16)
 const KV_IQ4: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
 extern "C" { fn mmap(a: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; fn madvise(a: *mut u8, len: usize, adv: i32) -> i32; fn munmap(a: *mut u8, len: usize) -> i32; }
@@ -98,9 +98,9 @@ fn mv(w: &T, x: &[f32], tb: &Tabs) -> Vec<f32> {
     let xq = if w.ty == 0 { Vec::new() } else { q8k(x) };
     let mut out = vec![0f32; w.n1];
     if w.n1 < 1024 { rows(w, x, &xq, &mut out, 0, tb); return out; }
-    let ch = w.n1.div_ceil(NTH);
-    let parts: Vec<std::sync::Mutex<Vec<f32>>> = (0..NTH).map(|_| std::sync::Mutex::new(Vec::new())).collect();
-    par(NTH, &|i| { let (r0, r1) = (i * ch, ((i + 1) * ch).min(w.n1)); let mut o = vec![0f32; r1 - r0]; rows(w, x, &xq, &mut o, r0, tb); *parts[i].lock().unwrap() = o; });
+    let ch = w.n1.div_ceil(nthr());
+    let parts: Vec<std::sync::Mutex<Vec<f32>>> = (0..nthr()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+    par(nthr(), &|i| { let (r0, r1) = (i * ch, ((i + 1) * ch).min(w.n1)); let mut o = vec![0f32; r1 - r0]; rows(w, x, &xq, &mut o, r0, tb); *parts[i].lock().unwrap() = o; });
     for (i, p) in parts.into_iter().enumerate() { let p = p.into_inner().unwrap(); out[i * ch..i * ch + p.len()].copy_from_slice(&p); }
     out
 }
@@ -194,7 +194,7 @@ fn rows_n(w: &T, xf: &[Vec<f32>], xq: &[Vec<u8>], r0: usize, r1: usize, tb: &Tab
 fn mm(w: &T, xs: &[Vec<f32>], tb: &Tabs) -> Cols {
     let nc = xs.len();
     let xq: Vec<Vec<u8>> = if w.ty == 0 { Vec::new() } else { xs.iter().map(|x| q8k(x)).collect() };
-    let nt = if w.n1 * nc < 128 { 1 } else { NTH }; // E1-14: was 1024 (router 256 rows, shexp 512 rows ran serial)
+    let nt = if w.n1 * nc < 128 { 1 } else { nthr() }; // E1-14: was 1024 (router 256 rows, shexp 512 rows ran serial)
     let ch = w.n1.div_ceil(nt);
     let slots: Vec<std::sync::Mutex<Vec<f32>>> = (0..nt).map(|_| std::sync::Mutex::new(Vec::new())).collect();
     par(nt, &|i| *slots[i].lock().unwrap() = rows_n(w, xs, &xq, i * ch, ((i + 1) * ch).min(w.n1), tb));
@@ -232,7 +232,7 @@ fn delta_layer(m: &M, il: usize, xs: &Cols, st: &mut State, tb: &Tabs) -> Cols {
         let scale = 1.0 / (SD as f32).sqrt();
         // E1-14: heads are independent -> split over the pool; per-head arithmetic order unchanged (bitwise identical)
         let (sp0, op0, c) = (st.ssm[il].as_mut_ptr() as usize, out.as_mut_ptr() as usize, &c);
-        par(NTH, &|ti| for h in ti * HV / NTH..(ti + 1) * HV / NTH {
+        par(nthr(), &|ti| for h in ti * HV / nthr()..(ti + 1) * HV / nthr() {
             let out = unsafe { std::slice::from_raw_parts_mut((op0 as *mut f32).add(h * SD), SD) };
             let s = unsafe { std::slice::from_raw_parts_mut((sp0 as *mut f32).add(h * SD * SD), SD * SD) }; // s[j*SD+i] = S[i][j]
             let ab = alpha[h] + dt[h];
@@ -330,9 +330,9 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
     let ecr = ecg.as_deref();
     let xq: Vec<Vec<u8>> = xs.iter().map(|x| q8k(x)).collect();
     // per (token, slot): expert output; summed in slot order afterwards (same order as the single-token path)
-    let rslots: Vec<std::sync::Mutex<Vec<(usize, usize, Vec<f32>)>>> = (0..NTH).map(|_| std::sync::Mutex::new(Vec::new())).collect();
-    par(NTH.min(work.len()), &|ti| {
-            let nth = NTH.min(work.len());
+    let rslots: Vec<std::sync::Mutex<Vec<(usize, usize, Vec<f32>)>>> = (0..nthr()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+    par(nthr().min(work.len()), &|ti| {
+            let nth = nthr().min(work.len());
             let tq = std::time::Instant::now();
             let mut r = Vec::new();
             for &e in work.iter().skip(ti).step_by(nth) {
@@ -491,6 +491,16 @@ impl Engine {
         let t0 = std::time::Instant::now(); for _ in 0..reps { std::hint::black_box(mm(&w, &x, &self.tb)); } let t = t0.elapsed().as_secs_f64() / reps as f64;
         let t1 = std::time::Instant::now(); for _ in 0..reps { std::hint::black_box(rows_n(&w, &x, &[q8k(&x[0])], 0, w.n1, &self.tb)); } let t2 = t1.elapsed().as_secs_f64() / reps as f64;
         let mb = (w.rb * w.n1) as f64 / 1e6; eprintln!("BENCH {name} {mb:.1} MB: mm(4 thr) {:.3} ms = {:.1} GB/s; 1 thr {:.3} ms = {:.1} GB/s", t * 1e3, mb / t / 1e3, t2 * 1e3, mb / t2 / 1e3); }
+    /// ENG_BENCHX: one expert repeated (hot) vs all 256 experts once each (cold, > L3), single thread (E1-16)
+    pub fn bench_x(&self, name: &str) { let w = self.m.g(name); let tot = w.rb * w.n1 * 256; let mut v = ABuf::new(tot);
+        unsafe { std::ptr::copy_nonoverlapping(w.p, v.p, tot); } let wc = T { p: v.p, ..w }; let x = vec![vec![0.01f32; w.n0]]; let q = [q8k(&x[0])];
+        let t0 = std::time::Instant::now(); for _ in 0..256 { std::hint::black_box(rows_n(&wc.sub(0), &x, &q, 0, w.n1, &self.tb)); } let th = t0.elapsed().as_secs_f64() / 256.0;
+        let t1 = std::time::Instant::now(); for e in 0..256 { std::hint::black_box(rows_n(&wc.sub(e), &x, &q, 0, w.n1, &self.tb)); } let tc = t1.elapsed().as_secs_f64() / 256.0;
+        let tp = std::time::Instant::now(); let n = nthr(); let wr = &wc; let (xr, qr) = (&x, &q); par(n, &|ti| for e in ti * 256 / n..(ti + 1) * 256 / n { std::hint::black_box(rows_n(&wr.sub(e), xr, qr, 0, w.n1, &self.tb)); });
+        let th2 = std::time::Instant::now(); par(n, &|ti| for _ in 0..256 / n { std::hint::black_box(rows_n(&wr.sub(ti), xr, qr, 0, w.n1, &self.tb)); }); let tph = th2.elapsed().as_secs_f64() * n as f64 / 256.0 * 1e3;
+        eprintln!("BENCHX {name}: {n} thr parallel hot {tph:.3} ms per expert-thread");
+        eprintln!("BENCHX {name}: {n} thr parallel cold {:.3} ms per expert-thread", tp.elapsed().as_secs_f64() * n as f64 / 256.0 * 1e3);
+        eprintln!("BENCHX {name}: hot {:.3} ms, cold {:.3} ms per expert", th * 1e3, tc * 1e3); v.n += 0; }
     /// logits at every position of the batch (quality gauge: perplexity, examples/ppl.rs)
     pub fn eval_all(&self, toks: &[u32], st: &mut State) -> Vec<Vec<f32>> {
         let mut last: Cols = vec![Vec::new(); toks.len()];
@@ -511,7 +521,7 @@ fn pool() -> &'static Pool {
     static P: std::sync::OnceLock<&'static Pool> = std::sync::OnceLock::new();
     P.get_or_init(|| { let p: &'static Pool = Box::leak(Box::new(Pool { st: std::sync::Mutex::new((0, None, 0, 0)), cv: std::sync::Condvar::new(),
         next: std::sync::atomic::AtomicUsize::new(0), done: std::sync::Mutex::new(0), dcv: std::sync::Condvar::new(), call: std::sync::Mutex::new(()) }));
-        for _ in 1..NTH { std::thread::spawn(move || { IN_POOL.with(|c| c.set(true)); let mut seen = 0; loop {
+        for _ in 1..nthr() { std::thread::spawn(move || { IN_POOL.with(|c| c.set(true)); let mut seen = 0; loop {
             let (f, n) = { let mut g = p.st.lock().unwrap(); while g.0 == seen { g = p.cv.wait(g).unwrap(); } seen = g.0; g.3 += 1; (g.1, g.2) };
             if let Some(f) = f { p.run(f, n); }
             let mut g = p.st.lock().unwrap(); g.3 -= 1; drop(g); let _d = p.done.lock().unwrap(); p.dcv.notify_all(); } }); }
