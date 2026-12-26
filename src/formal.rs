@@ -112,7 +112,8 @@ impl Program {
                         i += 1;
                     }
                     let w = &e[s..i];
-                    if w != "count" {
+                    // `count[` is the primitive; a binding that is merely named count is an ordinary reference
+                    if w != "count" || !e[i..].trim_start().starts_with('[') {
                         out.push(w.to_string());
                     }
                     continue;
@@ -152,7 +153,7 @@ impl Program {
             if !live.contains(&k) {
                 continue;
             }
-            let v = if let Some(rest) = e.trim().strip_prefix("count") {
+            let v = if let Some(rest) = count_body(e) {
                 w.counts += 1;
                 count(&inline_conditions(rest, &self.stmts[..k]))?
             } else if let Some(eq) = e.trim().strip_prefix("solve(").and_then(|r| r.strip_suffix(')')) {
@@ -471,6 +472,63 @@ fn count(s: &str) -> Option<Q> {
 }
 
 /// Numbers of a text, in order (decimal comma or point).
+/// The bracket part of a count primitive `count[..]{..}`; None for any other expression (also for a name `count`).
+fn count_body(e: &str) -> Option<&str> {
+    e.trim().strip_prefix("count").filter(|r| r.trim_start().starts_with('['))
+}
+
+/// Repairs a program whose only defect is misspelt names: every used but undefined name (length >= 4) is renamed to
+/// the unique defined name within edit distance 2. None if nothing to repair or any undefined name stays ambiguous.
+/// A repaired program is still only a proposal; it must pass the dual check like any other (Q13-15).
+pub fn repair_names(src: &str) -> Option<String> {
+    const KEYS: [&str; 10] = ["answer", "count", "solve", "one", "or", "and", "xor", "not", "true", "false"];
+    let ident = |s: &str| -> Vec<(usize, usize)> {
+        let b = s.as_bytes();
+        let mut v = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+                let j = (i..b.len()).find(|&j| !(b[j].is_ascii_alphanumeric() || b[j] == b'_')).unwrap_or(b.len());
+                v.push((i, j));
+                i = j;
+            } else { i += 1 }
+        }
+        v
+    };
+    let defined: Vec<&str> = src.split(|c| c == ';' || c == '\n')
+        .filter_map(|st| st.split_once('=').map(|(l, _)| l.trim()))
+        .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .collect();
+    let dist = |a: &str, b: &str| {
+        let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+        let mut d: Vec<usize> = (0..=b.len()).collect();
+        for i in 1..=a.len() {
+            let mut prev = d[0];
+            d[0] = i;
+            for j in 1..=b.len() {
+                let t = d[j];
+                d[j] = (d[j] + 1).min(d[j - 1] + 1).min(prev + (a[i - 1] != b[j - 1]) as usize);
+                prev = t;
+            }
+        }
+        d[b.len()]
+    };
+    let mut out = String::new();
+    let (mut last, mut changed) = (0, false);
+    for (i, j) in ident(src) {
+        let w = &src[i..j];
+        if w.len() < 4 || KEYS.contains(&w) || defined.contains(&w) { continue; }
+        let near: Vec<&&str> = defined.iter().filter(|d| dist(w, d) <= 2).collect();
+        let [to] = near[..] else { return None };
+        out.push_str(&src[last..i]);
+        out.push_str(to);
+        last = j;
+        changed = true;
+    }
+    out.push_str(&src[last..]);
+    changed.then_some(out)
+}
+
 pub fn numbers(text: &str) -> Vec<Q> {
     let mut out = Vec::new();
     let b = text.as_bytes();
@@ -533,7 +591,7 @@ fn literals(p: &Program) -> Vec<Q> {
     p.stmts
         .iter()
         .enumerate()
-        .filter(|(k, (_, e))| live.contains(k) && !e.trim().starts_with("count"))
+        .filter(|(k, (_, e))| live.contains(k) && count_body(e).is_none())
         .flat_map(|(_, (_, e))| numbers(e))
         .collect()
 }
@@ -803,5 +861,19 @@ mod tests {
         let t = template(text, &p).unwrap();
         let q = instantiate(&t, "Wenn 3 Maurer für 2 Mauern 6 Tage brauchen, wie viele Tage brauchen 9 Maurer für 12 Mauern?").unwrap();
         assert_eq!(q.eval().map(|v| v.0.integer()), Some(Some(12)));
+    }
+
+    #[test]
+    fn a_binding_named_count_is_an_ordinary_name() {
+        let p = Program::parse("a = 0; b = 0; count = count[a,b]{a or b}; tests = count * 9; answer = tests * 2 + 1").unwrap();
+        assert_eq!(p.eval().unwrap().0.integer(), Some(55));
+    }
+
+    #[test]
+    fn misspelt_name_is_repaired_only_when_unambiguous() {
+        let p = "gesamtes_mehl = 350 / 2 * 30; packungen = gesamte_mehl / 250; answer = packungen";
+        assert_eq!(super::repair_names(p).as_deref(), Some("gesamtes_mehl = 350 / 2 * 30; packungen = gesamtes_mehl / 250; answer = packungen"));
+        assert_eq!(super::repair_names("preis1 = 2; preis2 = 3; answer = preis3"), None); // two candidates
+        assert_eq!(super::repair_names("a = 2; answer = a * 3"), None); // nothing to repair
     }
 }

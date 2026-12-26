@@ -372,6 +372,7 @@ fn main() {
         Some("tpl") => tpl_why(&a[2], &a[3], &a[4..]),
         Some("single") => single(&a[2..]),
         Some("units") => units_eval(&a[2..]),
+        Some("typo") => typo_eval(&a[2..]),
         Some("tiebreak") => tiebreak(&a[2], &a[3..]),
         Some("holdout") => holdout(u64::from_str_radix(a[2].trim_start_matches("0x"), 16).unwrap(), &a[3]),
         _ => eprintln!("usage: q10b gen | q10b score tasks.tsv answers.tsv capdir"),
@@ -601,6 +602,36 @@ fn single(files: &[String]) {
         }
     }
     for (arm, e) in &stat { println!("# {arm}: rule right {} wrong {} | not rule right {} wrong {}", e[0], e[1], e[2], e[3]); }
+}
+
+/// Q13-15: how many failed formalizations are repaired by renaming an undefined name to the unique
+/// defined name within edit distance 2 (pairs tasks answers ...).
+fn typo_eval(files: &[String]) {
+    use crocmonster::pipeline::formalize;
+    let (mut failed, mut fixable, mut right, mut wrong) = (0, 0, 0, 0);
+    for pair in files.chunks(2) {
+        let ans: HashMap<(String, String), String> = std::fs::read_to_string(&pair[1]).unwrap().lines()
+            .filter_map(|l| { let c: Vec<&str> = l.split('\t').collect(); (c.len() >= 4).then(|| ((c[0].into(), c[1].into()), c[c.len() - 1].into())) })
+            .collect();
+        for l in std::fs::read_to_string(&pair[0]).unwrap().lines() {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f[2] != "A1" { continue; }
+            let text = f[3].trim_end_matches(" Antworte nur mit der Zahl.");
+            let Ok(gold) = f[4].parse::<i128>() else { continue };
+            for arm in ["F1", "F2"] {
+                let Some(a) = ans.get(&(f[0].to_string(), arm.to_string())) else { continue };
+                if a.trim().is_empty() || formalize(text, a).value.is_some() { continue; }
+                failed += 1;
+                if std::env::var("TYPO_SHOW").is_ok() { println!("fail {} {arm}: {}", f[0], &a.chars().take(160).collect::<String>()); }
+                let Some(b) = crocmonster::formal::repair_names(a) else { continue };
+                fixable += 1;
+                let v = formalize(text, &b).value.and_then(|q| q.integer());
+                if v == Some(gold) { right += 1 } else { wrong += 1 }
+                println!("typo {} {arm} -> {v:?} gold {gold}", f[0]);
+            }
+        }
+    }
+    println!("# failed {failed}, repaired {fixable}: right {right}, wrong/none {wrong}");
 }
 
 /// Q13-11: unit-consistency verdict of every stored formalization against gold (pairs tasks answers ...).

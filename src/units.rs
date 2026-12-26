@@ -381,7 +381,7 @@ pub fn check(text: &str, p: &Program) -> Verdict {
             continue;
         }
         let e = e.trim();
-        let r = if e.starts_with("count") {
+        let r = if e.trim_start().strip_prefix("count").is_some_and(|r| r.trim_start().starts_with('[')) {
             Some((Lin::default(), None))
         } else if let Some(eq) = e.strip_prefix("solve(").and_then(|r| r.strip_suffix(')')) {
             let u = cx.fresh();
