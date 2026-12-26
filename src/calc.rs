@@ -143,7 +143,11 @@ fn factor(b: &[u8], i: &mut usize, depth: u32, env: Env) -> Option<Q> {
             while b.get(*i).is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_') {
                 *i += 1;
             }
-            env(std::str::from_utf8(&b[start..*i]).ok()?)
+            let name = std::str::from_utf8(&b[start..*i]).ok()?;
+            if (name == "max" || name == "min") && b.get(*i) == Some(&b'(') {
+                return minmax(name == "max", b, i, depth, env);
+            }
+            env(name)
         }
         _ => {
             let (mut num, mut den, mut frac, start) = (0i128, 1i128, false, *i);
@@ -164,6 +168,41 @@ fn factor(b: &[u8], i: &mut usize, depth: u32, env: Env) -> Option<Q> {
             Q::new(num, den)
         }
     }
+}
+
+/// `max(a, b, ...)` / `min(a, b, ...)` with at least two arguments. ',' is also the decimal comma, so an argument list in
+/// which a ',' sits between two digits ("max(1,5,2)") is ambiguous and fails rather than guessing.
+fn minmax(is_max: bool, b: &[u8], i: &mut usize, depth: u32, env: Env) -> Option<Q> {
+    let (open, mut d, mut close) = (*i, 0i32, None);
+    for (k, &c) in b.iter().enumerate().skip(open) {
+        match c {
+            b'(' => d += 1,
+            b')' => {
+                d -= 1;
+                if d == 0 {
+                    close = Some(k);
+                    break;
+                }
+            }
+            b',' if d == 1 && k > 0 && b[k - 1].is_ascii_digit() && b.get(k + 1).is_some_and(u8::is_ascii_digit) => return None,
+            _ => {}
+        }
+    }
+    close?;
+    *i += 1;
+    let mut best = expr(b, i, depth + 1, env)?;
+    let mut n = 1;
+    while b.get(*i) == Some(&b',') {
+        *i += 1;
+        let v = expr(b, i, depth + 1, env)?;
+        let gt = v.add(best.neg()?)?.num > 0;
+        if gt == is_max && v != best {
+            best = v;
+        }
+        n += 1;
+    }
+    (b.get(*i) == Some(&b')') && n >= 2).then(|| *i += 1)?;
+    Some(best)
 }
 
 #[cfg(test)]
@@ -188,5 +227,16 @@ mod tests {
         let env = |n: &str| (n == "x1").then_some(Q { num: 7, den: 2 });
         assert_eq!(evaluate_with("2*x1 - 1", &env).unwrap().integer(), Some(6));
         assert_eq!(evaluate_with("y + 1", &env), None);
+    }
+    #[test]
+    fn min_max() {
+        let env = |n: &str| match n { "a" => Some(Q { num: 125, den: 1 }), "b" => Some(Q { num: 96, den: 1 }), _ => None };
+        assert_eq!(evaluate_with("max(a, b)", &env).unwrap().integer(), Some(125));
+        assert_eq!(evaluate_with("min(a,b)-1", &env).unwrap().integer(), Some(95));
+        assert_eq!(evaluate("max(2*3, (10/2), x)"), None); // unknown name
+        assert_eq!(evaluate("max((2*3), (10/2))").unwrap().integer(), Some(6));
+        assert_eq!(evaluate("max(1,5,2)"), None); // decimal comma or separator: ambiguous
+        assert_eq!(evaluate("max(4)"), None);
+        assert_eq!(evaluate("max(4, 2"), None);
     }
 }

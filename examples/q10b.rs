@@ -275,7 +275,7 @@ fn score(tasks: &str, answers: &str, capdir: &str) {
         let f: Vec<&str> = l.split('\t').collect();
         if f[2] == "A1" {
             let text = f[3].trim_end_matches(" Antworte nur mit der Zahl.").to_string();
-            task_of.insert(f[0].into(), (f[1].parse().unwrap(), text, f[4].parse().unwrap()));
+            task_of.insert(f[0].into(), (f[1].parse().unwrap_or(0), text, f[4].parse().unwrap()));
             order.push(f[0].into());
         }
     }
