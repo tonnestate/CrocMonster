@@ -4,6 +4,7 @@
 //!   q10b gen4 > tasks.tsv                     Q10-4: harder traps (families 12-17)
 //!   q10b gen5 > tasks.tsv                     Q10-5: longer multistage, late quantities (18-23)
 //!   q10b gen6 > tasks.tsv                     Q10-9: 4-6 operations, percent/rate/distractor (24-29)
+//!   q10b gen7 > tasks.tsv                     Q13-3: paraphrases of 24-29 (families 30-35)
 //!   q10b extract tasks.tsv answers.tsv        Q12-X: exact expression reproducing most A1 answers per family
 //!   q10b score tasks.tsv answers.tsv capdir   (answers: id arm seconds text)
 //! Arms: A1 direct; F1/F2 two independent CrocFormal formalizations (different
@@ -193,6 +194,37 @@ fn task(f: usize, r: &mut Rng) -> Option<(String, i64)> {
             let end = s + g * k - 7 * q - b;
             (end > 0 && distinct(&[s, g, k, q, b, e]) && ![s, g, k, q, b, e].contains(&7)).then(|| (format!("Ein Laden hat am Montagmorgen {s} Gläser Honig. An {k} Tagen der Woche wird je eine Lieferung von {g} Gläsern angenommen. Jeden der sieben Wochentage werden {q} Gläser verkauft, ein Glas kostet {e} Euro. Am Sonntagabend werden noch {b} zerbrochene Gläser aussortiert. Wie viele Gläser sind dann noch da?"), end))
         }
+        // Q13-3 (gen7): families 30-35 = paraphrases of 24-29 (same arithmetic, other wording and number order)
+        30 => {
+            let (k, d, m, p, w) = (r.r(2, 9) * 100, r.r(2, 9) * 10, r.r(3, 11), r.r(2, 6), r.r(1, 9) * 10);
+            let t = k + d * m;
+            (t * p % 100 == 0 && distinct(&[k, d, m, p, w])).then(|| (format!("Jemand zahlt {m} Monate lang monatlich {d} Euro auf ein Konto ein, auf dem vorher schon {k} Euro lagen. Danach gibt es einmal {p} Prozent Zinsen auf alles. Am Ende hebt er {w} Euro ab. Welcher Betrag in Euro bleibt?"), t * (100 + p) / 100 - w))
+        }
+        31 => {
+            let (a, g, b, k) = (r.r(2, 6), r.r(3, 9) * 50, r.r(7, 30), r.r(1, 5) * 250);
+            let need = g * b;
+            (need % a == 0 && (need / a) % k == 0 && a != b && distinct(&[a, g, b, k])).then(|| (format!("Für {b} Gäste soll ein Rezept gekocht werden, das für {a} Personen {g} Gramm Mehl vorsieht. Eine Packung Mehl enthält {k} Gramm. Wie viele Packungen werden benötigt?"), need / a / k))
+        }
+        32 => {
+            let (v1, t1, v2, t2, c, p) = (r.r(6, 13) * 10, r.r(2, 5), r.r(3, 9) * 10, r.r(1, 4), r.r(5, 9), r.r(2, 3));
+            let km = v1 * t1 + v2 * t2;
+            (km * c % 100 == 0 && v1 != v2 && distinct(&[v1, t1, v2, c, p]) && t1 != t2).then(|| (format!("Benzin kostet {p} Euro pro Liter, und ein Wagen braucht {c} Liter je 100 km. Er fährt erst {t1} Stunden lang mit {v1} km/h, dann {t2} Stunden lang mit {v2} km/h. Was kostet der Treibstoff in Euro insgesamt?"), km * c / 100 * p))
+        }
+        33 => {
+            let (n, q, c) = (r.r(2, 15) * 10, r.r(3, 9), r.r(1, 9) * 10);
+            let net = n * q - c;
+            (net > 0 && net * 119 % 100 == 0 && distinct(&[n, q, c])).then(|| (format!("Für {q} Lampen mit einem Nettostückpreis von {n} Euro wird ein Gutschein über {c} Euro vom Nettobetrag abgezogen; danach werden 19 Prozent Mehrwertsteuer aufgeschlagen. Wie hoch ist der Bruttobetrag in Euro?"), net * 119 / 100))
+        }
+        34 => {
+            let (w, x, d, y, z) = (r.r(2, 8), r.r(2, 6), r.r(3, 12), r.r(4, 12), r.r(2, 9));
+            let num = d * y * w;
+            (num % (x * z) == 0 && distinct(&[w, x, d, y, z])).then(|| (format!("Wenn {w} Maurer für {x} gleiche Mauern {d} Tage brauchen und alle gleich schnell sind, wie viele Tage brauchen dann {z} Maurer für {y} dieser Mauern?"), num / (x * z)))
+        }
+        35 => {
+            let (s, g, k, q, b, e) = (r.r(40, 90), r.r(10, 30), r.r(2, 4), r.r(5, 12), r.r(2, 9), r.r(3, 19));
+            let end = s + g * k - 7 * q - b;
+            (end > 0 && distinct(&[s, g, k, q, b, e]) && ![s, g, k, q, b, e].contains(&7)).then(|| (format!("Am Montagmorgen stehen {s} Honiggläser im Laden. An jedem der sieben Wochentage gehen {q} Gläser zu je {e} Euro über die Theke. An {k} Tagen kommt je eine Lieferung mit {g} Gläsern. Am Sonntagabend werden {b} kaputte Gläser entfernt. Wie viele Gläser bleiben übrig?"), end))
+        }
         _ => {
             let (l, b, w, f) = (r.r(12, 40), r.r(15, 30), r.r(2, 4), r.r(5, 9));
             let area = l * (b - w);
@@ -333,6 +365,7 @@ fn main() {
         Some("gen4") => gen(12..18, 0xd1b54a32d192ed03),
         Some("gen5") => gen(18..24, 0x8cb92ba72f3d8dd7),
         Some("gen6") => gen(24..30, 0x5851f42d4c957f2d),
+        Some("gen7") => gen(30..36, 0x7c13a3d1e5b70f29),
         Some("extract") => extract(&a[2], &a[3]),
         Some("score") => score(&a[2], &a[3], &a[4]),
         Some("holdout") => holdout(u64::from_str_radix(a[2].trim_start_matches("0x"), 16).unwrap(), &a[3]),
