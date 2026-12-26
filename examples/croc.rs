@@ -59,10 +59,22 @@ fn main() {
     let mut solver = Solver::open(dir).expect("capability store");
     let t = Instant::now();
     let srv = std::env::var("CROC_SERVER").ok();
-    let (v, src) = solver.answer(text, &mut |p| match &srv {
-        // the pipeline prompts are "text instruction-block"; the block becomes the system message
-        Some(addr) => server(addr, p.strip_prefix(text.as_str()).unwrap_or(p).trim_start(), text),
-        None => model(p),
+    let log = std::env::var("CROC_LOG").ok();
+    let (v, src) = solver.answer(text, &mut |p| {
+        let out = match &srv {
+            // the pipeline prompts are "text instruction-block"; the block becomes the system message
+            Some(addr) => server(addr, p.strip_prefix(text.as_str()).unwrap_or(p).trim_start(), text),
+            None => model(p),
+        };
+        // CROC_LOG=file: one line per model call, "arm<TAB>output" (newlines as ';'), for offline replays
+        if let Some(f) = &log {
+            use std::io::Write;
+            let arm = if p.contains(crocmonster::pipeline::EX1) { "F1" } else if p.contains(crocmonster::pipeline::EX2) { "F2" } else { "F3" };
+            if let Ok(mut h) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+                let _ = writeln!(h, "{arm}\t{}", out.replace(['\n', '\t'], ";"));
+            }
+        }
+        out
     });
     let secs = t.elapsed().as_secs_f64();
     match (v, src) {

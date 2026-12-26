@@ -368,6 +368,7 @@ fn main() {
         Some("gen7") => gen(30..36, 0x7c13a3d1e5b70f29),
         Some("extract") => extract(&a[2], &a[3]),
         Some("score") => score(&a[2], &a[3], &a[4]),
+        Some("genseed") => gen(0..36, u64::from_str_radix(a[2].trim_start_matches("0x"), 16).unwrap()),
         Some("tiebreak") => tiebreak(&a[2], &a[3..]),
         Some("holdout") => holdout(u64::from_str_radix(a[2].trim_start_matches("0x"), 16).unwrap(), &a[3]),
         _ => eprintln!("usage: q10b gen | q10b score tasks.tsv answers.tsv capdir"),

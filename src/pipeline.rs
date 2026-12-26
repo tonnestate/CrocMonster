@@ -70,6 +70,9 @@ pub struct Solver {
     pub cap: Capabilities,
     // checked candidate templates per skeleton with the text numbers they came from, not yet confirmed by a second one
     pool: HashMap<String, Vec<(String, Vec<Q>)>>,
+    /// Q13-5 tie-break (third formalization on disagreement). Off by default since Q13-8: F2 and F3 shared a
+    /// unit error (h x m/s) and outvoted a correct F1. Opt-in: CROC_F3=1. Tie-broken values never become templates.
+    pub tiebreak: bool,
 }
 
 /// Slots (text numbers) a template never reads. A template generalizes over a slot only if it reads it or two
@@ -119,7 +122,7 @@ fn split_guards(payload: &str) -> (Vec<(usize, Q)>, &str) {
 
 impl Solver {
     pub fn open(dir: &str) -> Result<Self, String> {
-        Ok(Solver { cap: Capabilities::open(dir).map_err(|e| format!("{e:?}"))?, pool: HashMap::new() })
+        Ok(Solver { cap: Capabilities::open(dir).map_err(|e| format!("{e:?}"))?, pool: HashMap::new(), tiebreak: std::env::var("CROC_F3").is_ok_and(|v| v == "1") })
     }
 
     pub fn answer(&mut self, text: &str, model: &mut dyn FnMut(&str) -> String) -> (Option<Q>, Source) {
@@ -136,11 +139,11 @@ impl Solver {
         let (x1, x2) = (formalize(text, &model(&prompt_f1(text))), formalize(text, &model(&prompt_f2(text))));
         let slots = nums.len();
         // Q13-5: on disagreement a third formalization may complete an agreeing pair (same accepts() rule)
-        let x3 = (!accepts(&x1, &x2)).then(|| formalize(text, &model(&prompt_f3(text))));
+        let dual = accepts(&x1, &x2);
+        let x3 = (!dual && self.tiebreak).then(|| formalize(text, &model(&prompt_f3(text))));
         let calls = if x3.is_some() { 3 } else { 2 };
-        let value = if accepts(&x1, &x2) { x1.value } else {
-            let x3 = x3.as_ref().unwrap();
-            [(&x1, x3), (x3, &x1), (&x2, x3), (x3, &x2)].into_iter().find(|(a, b)| accepts(a, b)).and_then(|(a, _)| a.value)
+        let value = if dual { x1.value } else {
+            x3.as_ref().and_then(|x3| [(&x1, x3), (x3, &x1), (&x2, x3), (x3, &x2)].into_iter().find(|(a, b)| accepts(a, b)).and_then(|(a, _)| a.value))
         };
         let ok = value.is_some();
         if !self.pool.contains_key(&sk) {
@@ -149,8 +152,8 @@ impl Solver {
         }
         let pool = self.pool.get_mut(&sk).unwrap();
         let before = pool.len();
-        'acc: for x in [Some(&x1), Some(&x2), x3.as_ref()].into_iter().flatten() {
-            if let (Some(t), true) = (&x.tpl, (x.covered || (ok && x.value == value)) && x.value.is_some()) {
+        'acc: for x in [&x1, &x2] {
+            if let (Some(t), true) = (&x.tpl, (x.covered || dual) && x.value.is_some()) {
                 let agree: Vec<&Vec<Q>> = pool.iter().filter(|(old, _)| equivalent(old, t, slots, 8)).map(|(_, n)| n).collect();
                 if !agree.is_empty() {
                     let guards: String = unread(t, slots).into_iter()
@@ -249,9 +252,9 @@ mod tests {
         let mut never = |_: &str| -> String { panic!("model called for a known structure") };
         let (v, src) = s.answer("Betrag 300 Euro, 2 Jahre, 10 Prozent.", &mut never);
         assert_eq!((v.and_then(|q| q.integer()), src), (Some(363), Source::Capability));
-        // n = 3 differs from the guarded value: no capability answer, the model is asked (here: abstains after the tie-break call)
+        // n = 3 differs from the guarded value: no capability answer, the model is asked (here: abstains)
         let (v, src) = s.answer("Betrag 200 Euro, 3 Jahre, 10 Prozent.", &mut |_| String::new());
-        assert_eq!((v, src), (None, Source::Abstain { calls: 3 }));
+        assert_eq!((v, src), (None, Source::Abstain { calls: 2 }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -260,6 +263,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("croc_tie_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut s = Solver::open(dir.to_str().unwrap()).unwrap();
+        s.tiebreak = true;
         // F1 misreads, F2 and F3 agree (Q13-5 f28i0 pattern)
         let mut m = |p: &str| if p.contains("Lege zuerst") || p.contains("Ordne jeder") { "a = 6; b = 2; answer = a*b".into() } else { "answer = 6/2".to_string() };
         let (v, src) = s.answer("6 Kisten zu je 2 Flaschen.", &mut m);
