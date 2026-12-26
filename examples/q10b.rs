@@ -369,6 +369,7 @@ fn main() {
         Some("extract") => extract(&a[2], &a[3]),
         Some("score") => score(&a[2], &a[3], &a[4]),
         Some("genseed") => gen(0..36, u64::from_str_radix(a[2].trim_start_matches("0x"), 16).unwrap()),
+        Some("tpl") => tpl_why(&a[2], &a[3], &a[4..]),
         Some("tiebreak") => tiebreak(&a[2], &a[3..]),
         Some("holdout") => holdout(u64::from_str_radix(a[2].trim_start_matches("0x"), 16).unwrap(), &a[3]),
         _ => eprintln!("usage: q10b gen | q10b score tasks.tsv answers.tsv capdir"),
@@ -549,4 +550,24 @@ fn tiebreak(tasks: &str, answers: &[String]) {
             v.map_or("ABSTAIN".into(), |q| q.to_string()), if v.is_none() { "-" } else if ok { "OK" } else { "WRONG" });
     }
     println!("# tiebreak: {n} tasks, recovered correct {rec}, recovered wrong {wrong}");
+}
+
+/// Why did a dual-accepted instance store no template? Prints both templates, coverage and equivalence.
+fn tpl_why(tasks: &str, answers: &str, ids: &[String]) {
+    use crocmonster::pipeline::formalize;
+    let ans: HashMap<(String, String), String> = std::fs::read_to_string(answers).unwrap().lines()
+        .filter_map(|l| { let c: Vec<&str> = l.split('\t').collect(); (c.len() >= 4).then(|| ((c[0].into(), c[1].into()), c[c.len() - 1].into())) })
+        .collect();
+    for l in std::fs::read_to_string(tasks).unwrap().lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f[2] != "A1" || !ids.iter().any(|i| i == f[0]) { continue; }
+        let text = f[3].trim_end_matches(" Antworte nur mit der Zahl.");
+        let x: Vec<_> = ["F1", "F2"].iter().map(|a| formalize(text, ans.get(&(f[0].to_string(), a.to_string())).map_or("", |s| s.as_str()))).collect();
+        let slots = numbers(text).len();
+        println!("{} slots {slots}", f[0]);
+        for (k, xi) in x.iter().enumerate() {
+            println!("  F{} value {:?} covered {} unused {:?}\n     tpl {:?}", k + 1, xi.value.map(|q| q.to_string()), xi.covered, xi.unused.as_ref().map(|u| u.iter().map(|q| q.to_string()).collect::<Vec<_>>()), xi.tpl);
+        }
+        if let (Some(a), Some(b)) = (&x[0].tpl, &x[1].tpl) { println!("  equivalent {}", equivalent(a, b, slots, 8)); }
+    }
 }
