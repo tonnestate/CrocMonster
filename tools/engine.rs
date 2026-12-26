@@ -94,7 +94,9 @@ fn mv(w: &T, x: &[f32], tb: &Tabs) -> Vec<f32> {
     let mut out = vec![0f32; w.n1];
     if w.n1 < 1024 { rows(w, x, &xq, &mut out, 0, tb); return out; }
     let ch = w.n1.div_ceil(NTH);
-    std::thread::scope(|s| for (i, o) in out.chunks_mut(ch).enumerate() { let xq = &xq; s.spawn(move || rows(w, x, xq, o, i * ch, tb)); });
+    let parts: Vec<std::sync::Mutex<Vec<f32>>> = (0..NTH).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+    par(NTH, &|i| { let (r0, r1) = (i * ch, ((i + 1) * ch).min(w.n1)); let mut o = vec![0f32; r1 - r0]; rows(w, x, &xq, &mut o, r0, tb); *parts[i].lock().unwrap() = o; });
+    for (i, p) in parts.into_iter().enumerate() { let p = p.into_inner().unwrap(); out[i * ch..i * ch + p.len()].copy_from_slice(&p); }
     out
 }
 
@@ -189,8 +191,9 @@ fn mm(w: &T, xs: &[Vec<f32>], tb: &Tabs) -> Cols {
     let xq: Vec<Vec<u8>> = if w.ty == 0 { Vec::new() } else { xs.iter().map(|x| q8k(x)).collect() };
     let nt = if w.n1 * nc < 1024 { 1 } else { NTH };
     let ch = w.n1.div_ceil(nt);
-    let parts: Vec<Vec<f32>> = std::thread::scope(|s| { let hs: Vec<_> = (0..nt).map(|i| { let xq = &xq; s.spawn(move || rows_n(w, xs, xq, i * ch, ((i + 1) * ch).min(w.n1), tb)) }).collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect() });
+    let slots: Vec<std::sync::Mutex<Vec<f32>>> = (0..nt).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+    par(nt, &|i| *slots[i].lock().unwrap() = rows_n(w, xs, &xq, i * ch, ((i + 1) * ch).min(w.n1), tb));
+    let parts: Vec<Vec<f32>> = slots.into_iter().map(|s| s.into_inner().unwrap()).collect();
     let mut out = vec![vec![0f32; w.n1]; nc];
     for (i, p) in parts.iter().enumerate() { for (k, r) in p.chunks(nc).enumerate() { for c in 0..nc { out[c][i * ch + k] = r[c]; } } }
     out
@@ -307,10 +310,11 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
     let ecr = ecg.as_deref();
     let xq: Vec<Vec<u8>> = xs.iter().map(|x| q8k(x)).collect();
     // per (token, slot): expert output; summed in slot order afterwards (same order as the single-token path)
-    let res: Vec<Vec<(usize, usize, Vec<f32>)>> = std::thread::scope(|s| {
-        let hs: Vec<_> = (0..NTH).map(|ti| { let (xq, users, work) = (&xq, &users, &work); s.spawn(move || {
+    let rslots: Vec<std::sync::Mutex<Vec<(usize, usize, Vec<f32>)>>> = (0..NTH).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+    par(NTH.min(work.len()), &|ti| {
+            let nth = NTH.min(work.len());
             let mut r = Vec::new();
-            for &e in work.iter().skip(ti).step_by(NTH) {
+            for &e in work.iter().skip(ti).step_by(nth) {
                 let u = &users[e];
                 let cx: Vec<Vec<f32>> = u.iter().map(|&(t, _)| xs[t].clone()).collect();
                 let cq: Vec<Vec<u8>> = u.iter().map(|&(t, _)| xq[t].clone()).collect();
@@ -322,9 +326,8 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
                 let o = rows_n(&d, &hs, &hq, 0, D, tb);
                 for (c, &(t, k)) in u.iter().enumerate() { r.push((t, k, (0..D).map(|j| o[j * nc + c]).collect())); }
             }
-            r }) }).collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            *rslots[ti].lock().unwrap() = r; });
+    let res: Vec<Vec<(usize, usize, Vec<f32>)>> = rslots.into_iter().map(|s| s.into_inner().unwrap()).collect();
     let mut slot: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); KE]; n];
     for r in res { for (t, k, v) in r { slot[t][k] = v; } }
     let gs = mm(&m.l(il, "ffn_gate_shexp.weight"), xs, tb); let us = mm(&m.l(il, "ffn_up_shexp.weight"), xs, tb);
@@ -454,4 +457,37 @@ impl Engine {
         lo
     }
     pub fn step(&self, tok: u32, st: &mut State, dump: &mut dyn FnMut(usize, &[f32])) -> Vec<f32> { self.eval(&[tok], st, &mut |_, il, x| dump(il, x)) }
+}
+
+// ---- E1-7 persistent worker pool: a 4-thread std::thread::scope cost ~0.5 ms under the slice quota (32 us pooled), ~470 scopes per token ----
+type Job = &'static (dyn Fn(usize) + Sync);
+struct Pool { st: std::sync::Mutex<(u64, Option<Job>, usize, usize)>, cv: std::sync::Condvar, next: std::sync::atomic::AtomicUsize,
+    done: std::sync::Mutex<usize>, dcv: std::sync::Condvar, call: std::sync::Mutex<()> }
+thread_local!(static IN_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+fn pool() -> &'static Pool {
+    static P: std::sync::OnceLock<&'static Pool> = std::sync::OnceLock::new();
+    P.get_or_init(|| { let p: &'static Pool = Box::leak(Box::new(Pool { st: std::sync::Mutex::new((0, None, 0, 0)), cv: std::sync::Condvar::new(),
+        next: std::sync::atomic::AtomicUsize::new(0), done: std::sync::Mutex::new(0), dcv: std::sync::Condvar::new(), call: std::sync::Mutex::new(()) }));
+        for _ in 1..NTH { std::thread::spawn(move || { IN_POOL.with(|c| c.set(true)); let mut seen = 0; loop {
+            let (f, n) = { let mut g = p.st.lock().unwrap(); while g.0 == seen { g = p.cv.wait(g).unwrap(); } seen = g.0; g.3 += 1; (g.1, g.2) };
+            if let Some(f) = f { p.run(f, n); }
+            let mut g = p.st.lock().unwrap(); g.3 -= 1; drop(g); let _d = p.done.lock().unwrap(); p.dcv.notify_all(); } }); }
+        p })
+}
+impl Pool {
+    fn run(&self, f: Job, n: usize) { loop { let i = self.next.fetch_add(1, std::sync::atomic::Ordering::AcqRel); if i >= n { break; } f(i);
+        let mut d = self.done.lock().unwrap(); *d += 1; if *d == n { self.dcv.notify_all(); } } }
+}
+/// f(0..n) on the pool plus the calling thread; returns when all are done. Nested calls (from a pool worker) run inline.
+fn par(n: usize, f: &(dyn Fn(usize) + Sync)) {
+    if n <= 1 || IN_POOL.with(|c| c.get()) { for i in 0..n { f(i); } return; }
+    let p = pool(); let _c = p.call.lock().unwrap();
+    // SAFETY: f outlives this call; we return only after every item finished and no worker holds the job (active count g.3 == 0).
+    let fj: Job = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), Job>(f) };
+    *p.done.lock().unwrap() = 0; p.next.store(0, std::sync::atomic::Ordering::Release);
+    { let mut g = p.st.lock().unwrap(); g.0 += 1; g.1 = Some(fj); g.2 = n; } p.cv.notify_all();
+    p.run(fj, n);
+    let mut d = p.done.lock().unwrap(); while *d < n { d = p.dcv.wait(d).unwrap(); } drop(d);
+    loop { let mut g = p.st.lock().unwrap(); if g.3 == 0 { g.1 = None; g.2 = 0; break; } drop(g);
+        let d = p.done.lock().unwrap(); let _ = p.dcv.wait_timeout(d, std::time::Duration::from_micros(50)).unwrap(); }
 }
