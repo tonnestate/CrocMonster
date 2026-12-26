@@ -271,13 +271,17 @@ fn attn_layer(m: &M, il: usize, xs: &Cols, pos0: usize, st: &mut State, tb: &Tab
 
 /// Q9-11 pre-gate: router_{l+1} on rms(l_out_l) * post_attention_norm_{l+1} predicts the next layer's experts (recall@16 0.95);
 /// their weights are requested now so the read overlaps the next layer's attention/GDN compute. Numerics unchanged.
-fn pregate(m: &M, il: usize, xs: &Cols) {
+fn predict(m: &M, il: usize, xs: &Cols, k: usize) -> Vec<usize> {
     let (r, pn) = (m.l(il, "ffn_gate_inp.weight"), m.l(il, "post_attention_norm.weight"));
-    let (gt, ut, dt) = (m.l(il, "ffn_gate_exps.weight"), m.l(il, "ffn_up_exps.weight"), m.l(il, "ffn_down_exps.weight"));
     let rw = r.f32s(); let mut want = [false; NE];
     for x in xs { let h = rms(x, pn.f32s()); let lg: Vec<f32> = (0..NE).map(|e| rw[e * D..][..D].iter().zip(&h).map(|(a, b)| a * b).sum()).collect();
-        let mut idx: Vec<usize> = (0..NE).collect(); idx.select_nth_unstable_by(15, |&a, &b| lg[b].partial_cmp(&lg[a]).unwrap()); for &e in &idx[..16] { want[e] = true; } }
-    for e in (0..NE).filter(|&e| want[e]) { for w in [gt, ut, dt] { let s = w.sub(e); willneed(s.p, s.n1 * s.rb); } }
+        let mut idx: Vec<usize> = (0..NE).collect(); idx.select_nth_unstable_by(k - 1, |&a, &b| lg[b].partial_cmp(&lg[a]).unwrap()); for &e in &idx[..k] { want[e] = true; } }
+    (0..NE).filter(|&e| want[e]).collect()
+}
+fn ets(m: &M, il: usize) -> [T; 3] { [m.l(il, "ffn_gate_exps.weight"), m.l(il, "ffn_up_exps.weight"), m.l(il, "ffn_down_exps.weight")] }
+fn pregate(m: &M, il: usize, xs: &Cols) {
+    let ts = ets(m, il);
+    for e in predict(m, il, xs, 16) { for w in ts { let s = w.sub(e); willneed(s.p, s.n1 * s.rb); } }
 }
 
 fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECache>, usize)>) -> Cols {
@@ -299,7 +303,7 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
     for (t, s) in sel.iter().enumerate() { for (k, &(e, _)) in s.iter().enumerate() { users[e].push((t, k)); } }
     let work: Vec<usize> = (0..NE).filter(|&e| !users[e].is_empty()).collect();
     let (gt, ut, dt) = (m.l(il, "ffn_gate_exps.weight"), m.l(il, "ffn_up_exps.weight"), m.l(il, "ffn_down_exps.weight"));
-    let ecg = ec.map(|(c, base)| { let mut g = c.lock().unwrap(); g.fetch(il, &work, [gt, ut, dt], base as *const u8); g });
+    let ecg = ec.map(|(c, base)| { let mut g = c.lock().unwrap(); g.fetch(il, &work, [gt, ut, dt], base as *const u8, false); g });
     let ecr = ecg.as_deref();
     let xq: Vec<Vec<u8>> = xs.iter().map(|x| q8k(x)).collect();
     // per (token, slot): expert output; summed in slot order afterwards (same order as the single-token path)
@@ -345,20 +349,21 @@ unsafe impl Send for ABuf {} unsafe impl Sync for ABuf {}
 impl ABuf { fn new(n: usize) -> ABuf { ABuf { p: unsafe { std::alloc::alloc(std::alloc::Layout::from_size_align(n, 4096).unwrap()) }, n } } }
 impl Drop for ABuf { fn drop(&mut self) { unsafe { std::alloc::dealloc(self.p, std::alloc::Layout::from_size_align(self.n, 4096).unwrap()) } } }
 struct Entry { buf: ABuf, t: [T; 3], last: u64 }
-pub struct ECache { f: std::fs::File, cap: usize, pub used: usize, map: HashMap<(usize, usize), Entry>, clock: u64, pub hits: u64, pub misses: u64, pub read_s: f64 }
+pub struct ECache { f: std::fs::File, cap: usize, pub used: usize, map: HashMap<(usize, usize), Entry>, clock: u64, pub hits: u64, pub misses: u64, pub read_s: f64, pub pf: u64, pub pf_s: f64 }
 impl ECache {
     fn open(path: &str, cap: usize) -> ECache {
         use std::os::unix::fs::OpenOptionsExt;
         let f = std::fs::OpenOptions::new().read(true).custom_flags(0o40000 /* O_DIRECT */).open(path).unwrap();
-        ECache { f, cap, used: 0, map: HashMap::new(), clock: 0, hits: 0, misses: 0, read_s: 0.0 }
+        ECache { f, cap, used: 0, map: HashMap::new(), clock: 0, hits: 0, misses: 0, read_s: 0.0, pf: 0, pf_s: 0.0 }
     }
     /// make experts `es` of layer il resident; ts = [gate, up, down] tensors (mmap views), base = mmap start
-    fn fetch(&mut self, il: usize, es: &[usize], ts: [T; 3], base: *const u8) {
+    /// pf = speculative prefetch (pre-gate prediction, runs while the next layer's mixer computes): own counters, no hit/miss stats
+    fn fetch(&mut self, il: usize, es: &[usize], ts: [T; 3], base: *const u8, pf: bool) {
         self.clock += 1;
         let mut miss = Vec::new();
-        for &e in es { match self.map.get_mut(&(il, e)) { Some(en) => { en.last = self.clock; self.hits += 1; } None => miss.push(e) } }
+        for &e in es { match self.map.get_mut(&(il, e)) { Some(en) => { en.last = self.clock; if !pf { self.hits += 1; } } None => miss.push(e) } }
         if miss.is_empty() { return; }
-        self.misses += miss.len() as u64;
+        if pf { self.pf += miss.len() as u64; } else { self.misses += miss.len() as u64; }
         let t0 = std::time::Instant::now();
         let base = base as usize;
         let ranges = move |e: usize| ts.map(|t| { let s = t.sub(e); let off = s.p as usize - base; let a = off & !4095; (a, off - a, (off + s.n1 * s.rb + 4095 & !4095) - a, s) });
@@ -383,7 +388,7 @@ impl ECache {
             hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
         });
         for (e, mut en) in loaded { en.last = self.clock; self.used += en.buf.n; self.map.insert((il, e), en); }
-        self.read_s += t0.elapsed().as_secs_f64();
+        if pf { self.pf_s += t0.elapsed().as_secs_f64(); } else { self.read_s += t0.elapsed().as_secs_f64(); }
     }
     fn get(&self, il: usize, e: usize) -> [T; 3] { self.map[&(il, e)].t }
 }
@@ -414,17 +419,32 @@ impl Engine {
         let emb = m.g("token_embd.weight");
         let mut xs: Cols = toks.iter().map(|&tok| { let mut x = vec![0f32; D];
             for b in 0..D / 256 { deq_q6k(unsafe { emb.row(tok as usize).add(b * 210) }, &mut x[b * 256..(b + 1) * 256]); } x }).collect();
+        let prof = std::env::var("ENG_PROF").is_ok(); let (mut ta, mut tm) = (0f64, 0f64);
+        let pfk: usize = if toks.len() == 1 && self.ec.is_some() { std::env::var("ENG_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(16) } else { 0 };
+        std::thread::scope(|sc| { let mut pfh: Option<std::thread::ScopedJoinHandle<()>> = None;
         for il in 0..NL {
             let an = m.l(il, "attn_norm.weight"); let hs: Cols = xs.iter().map(|x| rms(x, an.f32s())).collect();
+            let t0 = std::time::Instant::now();
             let a = if (il + 1) % 4 != 0 { delta_layer(m, il, &hs, st, tb) } else { attn_layer(m, il, &hs, pos, st, tb) };
+            ta += t0.elapsed().as_secs_f64(); let t0 = std::time::Instant::now();
             for (x, a) in xs.iter_mut().zip(&a) { for j in 0..D { x[j] += a[j]; } }
             let pn = m.l(il, "post_attention_norm.weight"); let hs: Cols = xs.iter().map(|x| rms(x, pn.f32s())).collect();
+            if let Some(h) = pfh.take() { h.join().unwrap(); }
             let f = moe(m, il, &hs, tb, self.ec.as_ref().map(|c| (c, self.base)));
+            tm += t0.elapsed().as_secs_f64();
             for (t, (x, f)) in xs.iter_mut().zip(&f).enumerate() { for j in 0..D { x[j] += f[j]; } dump(t, il, x); }
             if il + 1 < NL && std::env::var("ENG_PREGATE").is_ok() { pregate(m, il + 1, &xs); } // opt-in: with 32-token batches it read 8 GB vs 3.6 GB (cache thrash, E1-3)
+            if pfk > 0 && il + 1 < NL { // E1-5: speculative expert prefetch for layer il+1, overlaps its mixer compute; numerics unchanged
+                let (xc, c, base) = (xs.clone(), self.ec.as_ref().unwrap(), self.base);
+                pfh = Some(sc.spawn(move || { let es = predict(m, il + 1, &xc, pfk); c.lock().unwrap().fetch(il + 1, &es, ets(m, il + 1), base as *const u8, true); }));
+            }
         }
+        });
         st.pos += toks.len();
-        mv(&m.g("output.weight"), &rms(xs.last().unwrap(), m.g("output_norm.weight").f32s()), tb)
+        let t0 = std::time::Instant::now();
+        let lo = mv(&m.g("output.weight"), &rms(xs.last().unwrap(), m.g("output_norm.weight").f32s()), tb);
+        if prof { eprintln!("PROF mix {:.3} moe {:.3} out {:.3}", ta, tm, t0.elapsed().as_secs_f64()); }
+        lo
     }
     pub fn step(&self, tok: u32, st: &mut State, dump: &mut dyn FnMut(usize, &[f32])) -> Vec<f32> { self.eval(&[tok], st, &mut |_, il, x| dump(il, x)) }
 }

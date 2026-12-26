@@ -11,7 +11,7 @@ fn main() {
         if let Some(w) = dump.as_mut() { use std::io::Write; for v in &buf { w.write_all(&v.to_le_bytes()).unwrap(); } }
         let mut idx: Vec<usize> = (0..lg.len()).collect(); idx.sort_by(|&a, &b| lg[b].partial_cmp(&lg[a]).unwrap());
         println!("batch {n} tokens top1 {} {:.2}s", idx[0], t0.elapsed().as_secs_f32());
-        if let Some(c) = &e.ec { let c = c.lock().unwrap(); println!("ecache hits {} misses {} read {:.2}s used {} MiB", c.hits, c.misses, c.read_s, c.used >> 20); } return;
+        if let Some(c) = &e.ec { let c = c.lock().unwrap(); println!("ecache hits {} misses {} read {:.2}s prefetched {} in {:.2}s used {} MiB", c.hits, c.misses, c.read_s, c.pf, c.pf_s, c.used >> 20); } return;
     }
     for &tok in &toks {
         let t0 = std::time::Instant::now();
@@ -20,6 +20,6 @@ fn main() {
         let mx = lg[idx[0]]; let lz = lg.iter().map(|v| ((v - mx) as f64).exp()).sum::<f64>().ln() as f32 + mx;
         let top: Vec<String> = idx[..5].iter().map(|&i| format!("{i}:{:.4}", lg[i] - lz)).collect();
         println!("pos {} tok {tok} top5 {} ({:.2}s)", st.pos - 1, top.join(" "), t0.elapsed().as_secs_f32());
-        if let (Some(c), true) = (&e.ec, st.pos == toks.len()) { let c = c.lock().unwrap(); println!("ecache hits {} misses {} read {:.2}s used {} MiB", c.hits, c.misses, c.read_s, c.used >> 20); }
+        if let (Some(c), true) = (&e.ec, st.pos == toks.len()) { let c = c.lock().unwrap(); println!("ecache hits {} misses {} read {:.2}s prefetched {} in {:.2}s used {} MiB", c.hits, c.misses, c.read_s, c.pf, c.pf_s, c.used >> 20); }
     }
 }
