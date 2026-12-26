@@ -392,7 +392,7 @@ impl ECache {
     }
     fn get(&self, il: usize, e: usize) -> [T; 3] { self.map[&(il, e)].t }
 }
-pub struct Engine { m: M, tb: Tabs, pub n_vocab: usize, base: usize, pub ec: Option<std::sync::Mutex<ECache>> }
+pub struct Engine { m: M, tb: Tabs, pub n_vocab: usize, base: usize, pub ec: Option<std::sync::Mutex<ECache>>, _pin: Vec<ABuf> }
 impl State {
     pub fn new() -> State { State { pos: 0, conv: vec![vec![0f32; 3 * 8192]; NL], ssm: vec![vec![0f32; HV * SD * SD]; NL], k: vec![Vec::new(); NL / 4], v: vec![Vec::new(); NL / 4] } }
     /// rewind to n tokens: only possible to 0 (recurrent state), or keep as is
@@ -404,14 +404,21 @@ impl Engine {
         let f = std::fs::File::open(path).unwrap(); let len = f.metadata().unwrap().len() as usize;
         use std::os::fd::AsRawFd;
         let mp = unsafe { mmap(std::ptr::null_mut(), len, 1, 2, f.as_raw_fd(), 0) }; assert!(mp as isize != -1, "mmap");
-        let t: HashMap<String, T> = infos.into_iter().map(|(n, d, ty, off)| { let n0 = d[0] as usize; let n1 = d.get(1).copied().unwrap_or(1) as usize;
-            (n, T { p: unsafe { mp.add((base + off) as usize) }, n0, n1, ty, rb: rowbytes(ty, n0) }) }).collect();
+        let mut t: HashMap<String, T> = HashMap::new(); let mut pin: Vec<ABuf> = Vec::new();
+        // E1-6: dense weights (all but experts and token_embd) copied once into own memory when the expert cache is on; under the cgroup cap
+        // the mmap page cache dropped and re-read them every token (perf: readahead/shrink_page_list under q6k_multi).
+        let pinning = std::env::var("CROC_ECACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) > 0 && std::env::var("ENG_NOPIN").is_err();
+        for (n, d, ty, off) in infos { let n0 = d[0] as usize; let n1 = d.get(1).copied().unwrap_or(1) as usize; let rb = rowbytes(ty, n0);
+            let mut p = unsafe { mp.add((base + off) as usize) } as *const u8;
+            if pinning && d.len() < 3 && n != "token_embd.weight" { use std::os::unix::fs::FileExt; let b = ABuf::new(rb * n1);
+                let dst = unsafe { std::slice::from_raw_parts_mut(b.p, rb * n1) }; f.read_exact_at(dst, base + off).expect("pin read"); p = b.p; pin.push(b); }
+            t.insert(n, T { p, n0, n1, ty, rb }); }
         let n_vocab = t["output.weight"].n1;
         let ks = &iqtables::KSIGNS_IQ2XS;
         let tb = Tabs { g3: iqtables::IQ3XXS_GRID, sg: std::array::from_fn(|k| (0..8).fold(0u64, |a, j| a | (if (ks[k] >> j) & 1 == 1 { 0xFFu64 } else { 0x01 }) << (8 * j))) };
         // CROC_ECACHE_MB=N: own expert cache of N MiB (E1-4); unset/0 = experts read through the mmap page cache
         let ec = std::env::var("CROC_ECACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).map(|mb| std::sync::Mutex::new(ECache::open(path, mb << 20)));
-        Engine { m: M { t }, tb, n_vocab, base: mp as usize, ec }
+        Engine { m: M { t }, tb, n_vocab, base: mp as usize, ec, _pin: pin }
     }
     /// tokens at positions st.pos.. in one batch (prompt prefill); returns the logits of the last token; dump(t, il, residual)
     pub fn eval(&self, toks: &[u32], st: &mut State, dump: &mut dyn FnMut(usize, usize, &[f32])) -> Vec<f32> {
