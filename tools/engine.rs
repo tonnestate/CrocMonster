@@ -8,7 +8,8 @@
 #[path = "iqtables.rs"] mod iqtables;
 use std::collections::HashMap;
 
-const D: usize = 2048; const NL: usize = 40; const NE: usize = 256; const KE: usize = 8; const FF: usize = 512;
+const D: usize = 2048; const NL: usize = 40; const NE: usize = 256; const KE0: usize = 8; // trained top-k; ENG_K overrides (intelligence lever, E1-9)
+fn ke() -> usize { static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *K.get_or_init(|| std::env::var("ENG_K").ok().and_then(|v| v.parse().ok()).unwrap_or(KE0)) } const FF: usize = 512;
 const HK: usize = 16; const HV: usize = 32; const SD: usize = 128;          // delta net: k-heads, v-heads, head dim
 const NH: usize = 16; const NKV: usize = 2; const HD: usize = 256; const NROT: usize = 64; // attention
 const EPS: f32 = 1e-6; const NTH: usize = 4;
@@ -296,8 +297,8 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
         let e: Vec<f32> = lg.iter().map(|v| (v - mx).exp()).collect(); let z: f32 = e.iter().sum();
         let p: Vec<f32> = e.iter().map(|v| v / z).collect();
         let mut idx: Vec<usize> = (0..NE).collect(); idx.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap());
-        let top = &idx[..KE];
-        if std::env::var("ENG_TOPK").is_ok() { let mut t = top.to_vec(); t.sort(); eprintln!("TOPK {il} gap {:.2e} {}", p[idx[KE - 1]] - p[idx[KE]], t.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")); }
+        let top = &idx[..ke()];
+        if std::env::var("ENG_TOPK").is_ok() { let mut t = top.to_vec(); t.sort(); eprintln!("TOPK {il} gap {:.2e} {}", p[idx[ke() - 1]] - p[idx[ke()]], t.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")); }
         let ws: f32 = top.iter().map(|&i| p[i]).sum();
         sel.push(top.iter().map(|&i| (i, p[i] / ws)).collect());
     }
@@ -328,7 +329,7 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
             }
             *rslots[ti].lock().unwrap() = r; });
     let res: Vec<Vec<(usize, usize, Vec<f32>)>> = rslots.into_iter().map(|s| s.into_inner().unwrap()).collect();
-    let mut slot: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); KE]; n];
+    let mut slot: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); ke()]; n];
     for r in res { for (t, k, v) in r { slot[t][k] = v; } }
     let gs = mm(&m.l(il, "ffn_gate_shexp.weight"), xs, tb); let us = mm(&m.l(il, "ffn_up_shexp.weight"), xs, tb);
     let hs: Cols = gs.iter().zip(&us).map(|(g, u)| g.iter().zip(u).map(|(&a, &b)| silu(a) * b).collect()).collect();
@@ -336,7 +337,7 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
     let gi = m.l(il, "ffn_gate_inp_shexp.weight");
     (0..n).map(|t| {
         let mut y = vec![0f32; D];
-        for k in 0..KE { let w = sel[t][k].1; for j in 0..D { y[j] += slot[t][k][j] * w; } }
+        for k in 0..ke() { let w = sel[t][k].1; for j in 0..D { y[j] += slot[t][k][j] * w; } }
         let sg = sigm(unsafe { dotg(gi.f32s(), &xs[t]) });
         for j in 0..D { y[j] += shs[t][j] * sg; }
         y
@@ -461,6 +462,14 @@ impl Engine {
         let lo = mv(&m.g("output.weight"), &rms(xs.last().unwrap(), m.g("output_norm.weight").f32s()), tb);
         if prof { eprintln!("PROF mix {:.3} moe {:.3} out {:.3}", ta, tm, t0.elapsed().as_secs_f64()); }
         lo
+    }
+    /// logits at every position of the batch (quality gauge: perplexity, examples/ppl.rs)
+    pub fn eval_all(&self, toks: &[u32], st: &mut State) -> Vec<Vec<f32>> {
+        let mut last: Cols = vec![Vec::new(); toks.len()];
+        self.eval(toks, st, &mut |t, il, x| if il == NL - 1 { last[t] = x.to_vec(); });
+        let on = self.m.g("output_norm.weight");
+        let hs: Cols = last.iter().map(|x| rms(x, on.f32s())).collect();
+        mm(&self.m.g("output.weight"), &hs, &self.tb)
     }
     pub fn step(&self, tok: u32, st: &mut State, dump: &mut dyn FnMut(usize, &[f32])) -> Vec<f32> { self.eval(&[tok], st, &mut |_, il, x| dump(il, x)) }
 }
