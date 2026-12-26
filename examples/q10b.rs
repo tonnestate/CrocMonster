@@ -370,6 +370,7 @@ fn main() {
         Some("score") => score(&a[2], &a[3], &a[4]),
         Some("genseed") => gen(0..36, u64::from_str_radix(a[2].trim_start_matches("0x"), 16).unwrap()),
         Some("tpl") => tpl_why(&a[2], &a[3], &a[4..]),
+        Some("single") => single(&a[2..]),
         Some("tiebreak") => tiebreak(&a[2], &a[3..]),
         Some("holdout") => holdout(u64::from_str_radix(a[2].trim_start_matches("0x"), 16).unwrap(), &a[3]),
         _ => eprintln!("usage: q10b gen | q10b score tasks.tsv answers.tsv capdir"),
@@ -570,4 +571,33 @@ fn tpl_why(tasks: &str, answers: &str, ids: &[String]) {
         }
         if let (Some(a), Some(b)) = (&x[0].tpl, &x[1].tpl) { println!("  equivalent {}", equivalent(a, b, slots, 8)); }
     }
+}
+
+/// Q13-10: would one formalization alone be safe when it parses, covers the text and is an integer?
+/// args: pairs tasks.tsv answers.tsv ...; prints per arm the confusion of that rule against gold.
+fn single(files: &[String]) {
+    use crocmonster::pipeline::formalize;
+    let mut stat: HashMap<String, [u32; 4]> = HashMap::new(); // [rule&right, rule&wrong, norule&right, norule&wrong]
+    for pair in files.chunks(2) {
+        let ans: HashMap<(String, String), String> = std::fs::read_to_string(&pair[1]).unwrap().lines()
+            .filter_map(|l| { let c: Vec<&str> = l.split('\t').collect(); (c.len() >= 4).then(|| ((c[0].into(), c[1].into()), c[c.len() - 1].into())) })
+            .collect();
+        for l in std::fs::read_to_string(&pair[0]).unwrap().lines() {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f[2] != "A1" { continue; }
+            let text = f[3].trim_end_matches(" Antworte nur mit der Zahl.");
+            let gold: i128 = f[4].parse().unwrap();
+            for arm in ["F1", "F2", "F3"] {
+                let Some(a) = ans.get(&(f[0].to_string(), arm.to_string())) else { continue };
+                let x = formalize(text, a);
+                let Some(v) = x.value else { continue };
+                let rule = x.covered && v.integer().is_some();
+                let right = v.integer() == Some(gold);
+                let e = stat.entry(arm.to_string()).or_default();
+                e[if rule { 0 } else { 2 } + if right { 0 } else { 1 }] += 1;
+                if rule && !right { println!("rule-but-wrong {} {arm} {} gold {gold}", f[0], v); }
+            }
+        }
+    }
+    for (arm, e) in &stat { println!("# {arm}: rule right {} wrong {} | not rule right {} wrong {}", e[0], e[1], e[2], e[3]); }
 }
