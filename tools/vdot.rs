@@ -61,6 +61,8 @@ pub unsafe fn iq3_multi<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u
 }
 
 
+/// scale shuffle masks: bytes 0..7 = 2*is, 8..15 = 2*is+1 (same as the former _mm_set_epi8 masks)
+static Q6_SHUF: [[u8; 16]; 8] = { let mut t = [[0u8; 16]; 8]; let mut i = 0; while i < 8 { let mut b = 0; while b < 16 { t[i][b] = (2 * i + b / 8) as u8; b += 1; } i += 1; } t };
 /// Q6_K x Q8_K, one row x NC columns, per-lane integer sums and float sequence of mainline ggml_vec_dot_q6_K_q8_K (AVX2).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -85,16 +87,13 @@ pub unsafe fn q6k_multi<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u
             let q = [_mm256_or_si256(_mm256_and_si256(b1, m15), h0), _mm256_or_si256(_mm256_and_si256(b2, m15), h1),
                      _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(b1, 4), m15), h2), _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(b2, 4), m15), h3)];
             let sc: [__m256i; 4] = std::array::from_fn(|k| { let is = (4 * j + k) as i8;
-                let mask = _mm_set_epi8(2*is+1, 2*is+1, 2*is+1, 2*is+1, 2*is+1, 2*is+1, 2*is+1, 2*is+1, 2*is, 2*is, 2*is, 2*is, 2*is, 2*is, 2*is, 2*is);
+                let mask = _mm_loadu_si128(Q6_SHUF[is as usize].as_ptr() as *const __m128i); // table as mainline get_scale_shuffle (E1-15)
                 _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, mask)) });
             for c in 0..NC {
                 let q8 = ys[c].add(i * Q8KB + 4 + 128 * j);
-                let mut s = sumi[c];
-                for k in 0..4 {
-                    let p = _mm256_madd_epi16(sc[k], _mm256_maddubs_epi16(q[k], _mm256_loadu_si256(q8.add(32 * k) as *const __m256i)));
-                    s = _mm256_add_epi32(s, p);
-                }
-                sumi[c] = s;
+                // four independent products, pairwise sums as mainline (shorter dependency chain; integer adds -> bitwise identical, E1-15)
+                let p: [__m256i; 4] = std::array::from_fn(|k| _mm256_madd_epi16(sc[k], _mm256_maddubs_epi16(q[k], _mm256_loadu_si256(q8.add(32 * k) as *const __m256i))));
+                sumi[c] = _mm256_add_epi32(_mm256_add_epi32(sumi[c], _mm256_add_epi32(p[0], p[1])), _mm256_add_epi32(p[2], p[3]));
             }
         }
         for c in 0..NC {

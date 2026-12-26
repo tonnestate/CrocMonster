@@ -5,6 +5,7 @@ fn main() {
     let toks: Vec<u32> = a[2].split(',').map(|s| s.parse().unwrap()).collect();
     let mut dump = a.get(3).map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap()));
     let e = engine::Engine::load(&a[1]); let mut st = engine::State::new();
+    if let Ok(n) = std::env::var("ENG_BENCH") { for t in n.split(',') { e.bench_mm(t, 20); } return; }
     if std::env::var("ENG_BATCH").is_ok() { // one batched eval(); same dump layout (per position 40 x 2048)
         let t0 = std::time::Instant::now(); let n = toks.len(); let mut buf = vec![0f32; n * 40 * 2048];
         let lg = e.eval(&toks, &mut st, &mut |t, il, x| buf[(t * 40 + il) * 2048..][..2048].copy_from_slice(x));

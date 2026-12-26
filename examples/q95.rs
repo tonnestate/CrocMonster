@@ -777,12 +777,14 @@ fn vdot(path: &str, hdr: &str, lib: &str, spec: &str, ncols: usize, reps: usize)
     }
     let mut refo = vec![0f32; rows * ncols]; let mut mo = vec![0f32; rows * ncols];
     let run_ref = |o: &mut [f32]| for rr in 0..rows { for c in 0..ncols { unsafe { vd(cols as i32, &mut o[rr * ncols + c], 0, w.as_ptr().add(rr * nb * bsz), 0, y.as_ptr().add(c * nb * Q8KB), 0, 1) } } };
-    let run_m = |o: &mut [f32]| for rr in 0..rows { let mut c = 0; while c < ncols {
+    // ncols == 1: the <1> instantiation (what the own engine uses in decode, E1-15) vs stock single-column vec_dot
+    let run_m = |o: &mut [f32]| if ncols == 1 { for rr in 0..rows { let ys = [y.as_ptr()]; let mut out = [0f32; 1]; let wp = unsafe { w.as_ptr().add(rr * nb * bsz) };
+        unsafe { if q6 { q6k_multi::<1>(nb, wp, &ys, &mut out) } else if i2 { iq2s_multi::<1>(nb, wp, &ys, &mut out, g2) } else { iq3_multi::<1>(nb, wp, &ys, &mut out, &grid, &signs) } } o[rr] = out[0]; } } else { for rr in 0..rows { let mut c = 0; while c < ncols {
         let n = (ncols - c).min(4);
         let ys: [*const u8; 4] = std::array::from_fn(|k| unsafe { y.as_ptr().add((c + k.min(n - 1)) * nb * Q8KB) });
         let mut out = [0f32; 4];
         unsafe { if q6 { q6k_multi::<4>(nb, w.as_ptr().add(rr * nb * bsz), &ys, &mut out) } else if i2 { iq2s_multi::<4>(nb, w.as_ptr().add(rr * nb * bsz), &ys, &mut out, g2) } else { iq3_multi::<4>(nb, w.as_ptr().add(rr * nb * bsz), &ys, &mut out, &grid, &signs) } };
-        o[rr * ncols + c..rr * ncols + c + n].copy_from_slice(&out[..n]); c += 4 } };
+        o[rr * ncols + c..rr * ncols + c + n].copy_from_slice(&out[..n]); c += 4 } } };
     run_ref(&mut refo); run_m(&mut mo);
     let diff = refo.iter().zip(&mo).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
     let t0 = std::time::Instant::now(); for _ in 0..reps { run_ref(&mut refo); } let tr = t0.elapsed().as_secs_f64();

@@ -204,11 +204,15 @@ fn mm(w: &T, xs: &[Vec<f32>], tb: &Tabs) -> Cols {
     out
 }
 
+pub static DT: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9]; // ns: in-mm, recur, out-mm, attn-layer, moe: router, fetch, experts, shexp, combine
+fn dt_add(i: usize, t: std::time::Instant) { DT[i].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); }
 fn delta_layer(m: &M, il: usize, xs: &Cols, st: &mut State, tb: &Tabs) -> Cols {
+    let t0 = std::time::Instant::now();
     let qkvs = mm(&m.l(il, "attn_qkv.weight"), xs, tb);         // 8192 = q 2048 | k 2048 | v 4096
     let zs = mm(&m.l(il, "attn_gate.weight"), xs, tb);          // 4096
     let betas = mm(&m.l(il, "ssm_beta.weight"), xs, tb);
     let alphas = mm(&m.l(il, "ssm_alpha.weight"), xs, tb);
+    dt_add(0, t0); let t0 = std::time::Instant::now();
     let (dt, a, cw, nw) = (m.l(il, "ssm_dt.bias"), m.l(il, "ssm_a"), m.l(il, "ssm_conv1d.weight"), m.l(il, "ssm_norm.weight"));
     let (dt, a, cw, nw) = (dt.f32s(), a.f32s(), cw.f32s(), nw.f32s());
     let mut outs = Vec::with_capacity(xs.len());
@@ -245,7 +249,8 @@ fn delta_layer(m: &M, il: usize, xs: &Cols, st: &mut State, tb: &Tabs) -> Cols {
         });
         outs.push(out);
     }
-    mm(&m.l(il, "ssm_out.weight"), &outs, tb)
+    dt_add(1, t0); let t0 = std::time::Instant::now();
+    let r = mm(&m.l(il, "ssm_out.weight"), &outs, tb); dt_add(2, t0); r
 }
 
 fn attn_layer(m: &M, il: usize, xs: &Cols, pos0: usize, st: &mut State, tb: &Tabs) -> Cols {
@@ -296,6 +301,7 @@ fn pregate(m: &M, il: usize, xs: &Cols) {
 }
 
 fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECache>, usize)>) -> Cols {
+    let t0 = std::time::Instant::now();
     let n = xs.len();
     let lgs = mm(&m.l(il, "ffn_gate_inp.weight"), xs, tb);
     let mut sel: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n);  // per token: (expert, weight) in top order
@@ -318,13 +324,16 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
     for (t, s) in sel.iter().enumerate() { for (k, &(e, _)) in s.iter().enumerate() { users[e].push((t, k)); } }
     let work: Vec<usize> = (0..NE).filter(|&e| !users[e].is_empty()).collect();
     let (gt, ut, dt) = (m.l(il, "ffn_gate_exps.weight"), m.l(il, "ffn_up_exps.weight"), m.l(il, "ffn_down_exps.weight"));
+    dt_add(4, t0); let t0 = std::time::Instant::now();
     let ecg = ec.map(|(c, base)| { let mut g = c.lock().unwrap(); g.fetch(il, &work, [gt, ut, dt], base as *const u8, false); g });
+    dt_add(5, t0); let t0 = std::time::Instant::now();
     let ecr = ecg.as_deref();
     let xq: Vec<Vec<u8>> = xs.iter().map(|x| q8k(x)).collect();
     // per (token, slot): expert output; summed in slot order afterwards (same order as the single-token path)
     let rslots: Vec<std::sync::Mutex<Vec<(usize, usize, Vec<f32>)>>> = (0..NTH).map(|_| std::sync::Mutex::new(Vec::new())).collect();
     par(NTH.min(work.len()), &|ti| {
             let nth = NTH.min(work.len());
+            let tq = std::time::Instant::now();
             let mut r = Vec::new();
             for &e in work.iter().skip(ti).step_by(nth) {
                 let u = &users[e];
@@ -338,13 +347,15 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
                 let o = rows_n(&d, &hs, &hq, 0, D, tb);
                 for (c, &(t, k)) in u.iter().enumerate() { r.push((t, k, (0..D).map(|j| o[j * nc + c]).collect())); }
             }
-            *rslots[ti].lock().unwrap() = r; });
+            dt_add(8, tq); *rslots[ti].lock().unwrap() = r; });
     let res: Vec<Vec<(usize, usize, Vec<f32>)>> = rslots.into_iter().map(|s| s.into_inner().unwrap()).collect();
+    dt_add(6, t0); let t0 = std::time::Instant::now();
     let mut slot: Vec<Vec<Vec<f32>>> = sel.iter().map(|s| vec![Vec::new(); s.len()]).collect();
     for r in res { for (t, k, v) in r { slot[t][k] = v; } }
     let gs = mm(&m.l(il, "ffn_gate_shexp.weight"), xs, tb); let us = mm(&m.l(il, "ffn_up_shexp.weight"), xs, tb);
     let hs: Cols = gs.iter().zip(&us).map(|(g, u)| g.iter().zip(u).map(|(&a, &b)| silu(a) * b).collect()).collect();
     let shs = mm(&m.l(il, "ffn_down_shexp.weight"), &hs, tb);
+    dt_add(7, t0); let t0 = std::time::Instant::now();
     let gi = m.l(il, "ffn_gate_inp_shexp.weight");
     (0..n).map(|t| {
         let mut y = vec![0f32; D];
@@ -448,17 +459,17 @@ impl Engine {
         let emb = m.g("token_embd.weight");
         let mut xs: Cols = toks.iter().map(|&tok| { let mut x = vec![0f32; D];
             for b in 0..D / 256 { deq_q6k(unsafe { emb.row(tok as usize).add(b * 210) }, &mut x[b * 256..(b + 1) * 256]); } x }).collect();
-        let prof = std::env::var("ENG_PROF").is_ok(); let (mut ta, mut tm) = (0f64, 0f64);
+        let prof = std::env::var("ENG_PROF").is_ok(); let (mut ta, mut tm, mut tw) = (0f64, 0f64, 0f64);
         let pfk: usize = if toks.len() == 1 && self.ec.is_some() { std::env::var("ENG_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(16) } else { 0 };
         std::thread::scope(|sc| { let mut pfh: Option<std::thread::ScopedJoinHandle<()>> = None;
         for il in 0..NL {
             let an = m.l(il, "attn_norm.weight"); let hs: Cols = xs.iter().map(|x| rms(x, an.f32s())).collect();
             let t0 = std::time::Instant::now();
-            let a = if (il + 1) % 4 != 0 { delta_layer(m, il, &hs, st, tb) } else { attn_layer(m, il, &hs, pos, st, tb) };
+            let a = if (il + 1) % 4 != 0 { delta_layer(m, il, &hs, st, tb) } else { let t9 = std::time::Instant::now(); let r = attn_layer(m, il, &hs, pos, st, tb); dt_add(3, t9); r };
             ta += t0.elapsed().as_secs_f64(); let t0 = std::time::Instant::now();
             for (x, a) in xs.iter_mut().zip(&a) { for j in 0..D { x[j] += a[j]; } }
             let pn = m.l(il, "post_attention_norm.weight"); let hs: Cols = xs.iter().map(|x| rms(x, pn.f32s())).collect();
-            if let Some(h) = pfh.take() { h.join().unwrap(); }
+            if let Some(h) = pfh.take() { let tj = std::time::Instant::now(); h.join().unwrap(); tw += tj.elapsed().as_secs_f64(); }
             let f = moe(m, il, &hs, tb, self.ec.as_ref().map(|c| (c, self.base)));
             tm += t0.elapsed().as_secs_f64();
             for (t, (x, f)) in xs.iter_mut().zip(&f).enumerate() { for j in 0..D { x[j] += f[j]; } dump(t, il, x); }
@@ -472,9 +483,14 @@ impl Engine {
         st.pos += toks.len();
         let t0 = std::time::Instant::now();
         let lo = mv(&m.g("output.weight"), &rms(xs.last().unwrap(), m.g("output_norm.weight").f32s()), tb);
-        if prof { eprintln!("PROF mix {:.3} moe {:.3} out {:.3}", ta, tm, t0.elapsed().as_secs_f64()); }
+        if prof { eprintln!("PROF mix {:.3} moe {:.3} out {:.3} pfwait {:.3}", ta, tm, t0.elapsed().as_secs_f64(), tw); let d: Vec<f64> = DT.iter().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9).collect(); eprintln!("PROFD inmm {:.3} recur {:.3} outmm {:.3} attn {:.3} router {:.3} fetch {:.3} experts {:.3} shexp {:.3} itembusy {:.3}", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8]); }
         lo
     }
+    /// ENG_BENCH: time mm/mv of one pinned tensor (E1-15 diagnosis)
+    pub fn bench_mm(&self, name: &str, reps: usize) { let w = self.m.g(name); let x = vec![vec![0.01f32; w.n0]];
+        let t0 = std::time::Instant::now(); for _ in 0..reps { std::hint::black_box(mm(&w, &x, &self.tb)); } let t = t0.elapsed().as_secs_f64() / reps as f64;
+        let t1 = std::time::Instant::now(); for _ in 0..reps { std::hint::black_box(rows_n(&w, &x, &[q8k(&x[0])], 0, w.n1, &self.tb)); } let t2 = t1.elapsed().as_secs_f64() / reps as f64;
+        let mb = (w.rb * w.n1) as f64 / 1e6; eprintln!("BENCH {name} {mb:.1} MB: mm(4 thr) {:.3} ms = {:.1} GB/s; 1 thr {:.3} ms = {:.1} GB/s", t * 1e3, mb / t / 1e3, t2 * 1e3, mb / t2 / 1e3); }
     /// logits at every position of the batch (quality gauge: perplexity, examples/ppl.rs)
     pub fn eval_all(&self, toks: &[u32], st: &mut State) -> Vec<Vec<f32>> {
         let mut last: Cols = vec![Vec::new(); toks.len()];
