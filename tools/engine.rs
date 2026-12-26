@@ -280,7 +280,7 @@ fn pregate(m: &M, il: usize, xs: &Cols) {
     for e in (0..NE).filter(|&e| want[e]) { for w in [gt, ut, dt] { let s = w.sub(e); willneed(s.p, s.n1 * s.rb); } }
 }
 
-fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs) -> Cols {
+fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECache>, usize)>) -> Cols {
     let n = xs.len();
     let lgs = mm(&m.l(il, "ffn_gate_inp.weight"), xs, tb);
     let mut sel: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n);  // per token: (expert, weight) in top order
@@ -299,7 +299,8 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs) -> Cols {
     for (t, s) in sel.iter().enumerate() { for (k, &(e, _)) in s.iter().enumerate() { users[e].push((t, k)); } }
     let work: Vec<usize> = (0..NE).filter(|&e| !users[e].is_empty()).collect();
     let (gt, ut, dt) = (m.l(il, "ffn_gate_exps.weight"), m.l(il, "ffn_up_exps.weight"), m.l(il, "ffn_down_exps.weight"));
-    for &e in &work { for w in [gt, ut, dt] { let s = w.sub(e); willneed(s.p, s.n1 * s.rb); } }
+    let ecg = ec.map(|(c, base)| { let mut g = c.lock().unwrap(); g.fetch(il, &work, [gt, ut, dt], base as *const u8); g });
+    let ecr = ecg.as_deref();
     let xq: Vec<Vec<u8>> = xs.iter().map(|x| q8k(x)).collect();
     // per (token, slot): expert output; summed in slot order afterwards (same order as the single-token path)
     let res: Vec<Vec<(usize, usize, Vec<f32>)>> = std::thread::scope(|s| {
@@ -309,7 +310,7 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs) -> Cols {
                 let u = &users[e];
                 let cx: Vec<Vec<f32>> = u.iter().map(|&(t, _)| xs[t].clone()).collect();
                 let cq: Vec<Vec<u8>> = u.iter().map(|&(t, _)| xq[t].clone()).collect();
-                let (g, up, d) = (gt.sub(e), ut.sub(e), dt.sub(e));
+                let (g, up, d) = match ecr { Some(c) => { let t = c.get(il, e); (t[0], t[1], t[2]) } None => (gt.sub(e), ut.sub(e), dt.sub(e)) };
                 let gv = rows_n(&g, &cx, &cq, 0, FF, tb); let uv = rows_n(&up, &cx, &cq, 0, FF, tb);
                 let nc = u.len();
                 let hs: Vec<Vec<f32>> = (0..nc).map(|c| (0..FF).map(|r| silu(gv[r * nc + c]) * uv[r * nc + c]).collect()).collect();
@@ -336,7 +337,57 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs) -> Cols {
 }
 
 
-pub struct Engine { m: M, tb: Tabs, pub n_vocab: usize }
+
+// ---- E1-4 expert cache: whole experts read with parallel O_DIRECT preads into own memory, LRU eviction ----
+// Page faults on the mmap read 0.29 GB/s (Q9-20 calibration); 1 MiB direct reads measured 0.7-0.8 GB/s per stream, ~3.4 GB/s with 4 streams.
+struct ABuf { p: *mut u8, n: usize }
+unsafe impl Send for ABuf {} unsafe impl Sync for ABuf {}
+impl ABuf { fn new(n: usize) -> ABuf { ABuf { p: unsafe { std::alloc::alloc(std::alloc::Layout::from_size_align(n, 4096).unwrap()) }, n } } }
+impl Drop for ABuf { fn drop(&mut self) { unsafe { std::alloc::dealloc(self.p, std::alloc::Layout::from_size_align(self.n, 4096).unwrap()) } } }
+struct Entry { buf: ABuf, t: [T; 3], last: u64 }
+pub struct ECache { f: std::fs::File, cap: usize, pub used: usize, map: HashMap<(usize, usize), Entry>, clock: u64, pub hits: u64, pub misses: u64, pub read_s: f64 }
+impl ECache {
+    fn open(path: &str, cap: usize) -> ECache {
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new().read(true).custom_flags(0o40000 /* O_DIRECT */).open(path).unwrap();
+        ECache { f, cap, used: 0, map: HashMap::new(), clock: 0, hits: 0, misses: 0, read_s: 0.0 }
+    }
+    /// make experts `es` of layer il resident; ts = [gate, up, down] tensors (mmap views), base = mmap start
+    fn fetch(&mut self, il: usize, es: &[usize], ts: [T; 3], base: *const u8) {
+        self.clock += 1;
+        let mut miss = Vec::new();
+        for &e in es { match self.map.get_mut(&(il, e)) { Some(en) => { en.last = self.clock; self.hits += 1; } None => miss.push(e) } }
+        if miss.is_empty() { return; }
+        self.misses += miss.len() as u64;
+        let t0 = std::time::Instant::now();
+        let base = base as usize;
+        let ranges = move |e: usize| ts.map(|t| { let s = t.sub(e); let off = s.p as usize - base; let a = off & !4095; (a, off - a, (off + s.n1 * s.rb + 4095 & !4095) - a, s) });
+        let need: usize = miss.iter().map(|&e| ranges(e).iter().map(|r| r.2).sum::<usize>()).sum();
+        while self.used + need > self.cap && !self.map.is_empty() { // evict least recently used (never the current layer's set: they carry clock now)
+            let (&k, _) = self.map.iter().filter(|(_, v)| v.last < self.clock).min_by_key(|(_, v)| v.last).unwrap_or_else(|| self.map.iter().next().unwrap());
+            let v = self.map.remove(&k).unwrap(); self.used -= v.buf.n;
+        }
+        let f = &self.f;
+        let loaded: Vec<(usize, Entry)> = std::thread::scope(|s| {
+            let hs: Vec<_> = miss.chunks(miss.len().div_ceil(8)).map(|ch| s.spawn(move || ch.iter().map(|&e| {
+                use std::os::unix::fs::FileExt;
+                let r = ranges(e); let buf = ABuf::new(r.iter().map(|x| x.2).sum());
+                let mut at = 0; let mut t = [r[0].3; 3];
+                for (k, &(a, inner, len, s)) in r.iter().enumerate() {
+                    let dst = unsafe { std::slice::from_raw_parts_mut(buf.p.add(at), len) };
+                    let mut done = 0; while done < len { let n = f.read_at(&mut dst[done..], (a + done) as u64).expect("pread"); if n == 0 { break; } done += n; }
+                    t[k] = T { p: unsafe { buf.p.add(at + inner) }, ..s }; at += len;
+                }
+                (e, Entry { buf, t, last: 0 })
+            }).collect::<Vec<_>>())).collect();
+            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        for (e, mut en) in loaded { en.last = self.clock; self.used += en.buf.n; self.map.insert((il, e), en); }
+        self.read_s += t0.elapsed().as_secs_f64();
+    }
+    fn get(&self, il: usize, e: usize) -> [T; 3] { self.map[&(il, e)].t }
+}
+pub struct Engine { m: M, tb: Tabs, pub n_vocab: usize, base: usize, pub ec: Option<std::sync::Mutex<ECache>> }
 impl State {
     pub fn new() -> State { State { pos: 0, conv: vec![vec![0f32; 3 * 8192]; NL], ssm: vec![vec![0f32; HV * SD * SD]; NL], k: vec![Vec::new(); NL / 4], v: vec![Vec::new(); NL / 4] } }
     /// rewind to n tokens: only possible to 0 (recurrent state), or keep as is
@@ -353,7 +404,9 @@ impl Engine {
         let n_vocab = t["output.weight"].n1;
         let ks = &iqtables::KSIGNS_IQ2XS;
         let tb = Tabs { g3: iqtables::IQ3XXS_GRID, sg: std::array::from_fn(|k| (0..8).fold(0u64, |a, j| a | (if (ks[k] >> j) & 1 == 1 { 0xFFu64 } else { 0x01 }) << (8 * j))) };
-        Engine { m: M { t }, tb, n_vocab }
+        // CROC_ECACHE_MB=N: own expert cache of N MiB (E1-4); unset/0 = experts read through the mmap page cache
+        let ec = std::env::var("CROC_ECACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).map(|mb| std::sync::Mutex::new(ECache::open(path, mb << 20)));
+        Engine { m: M { t }, tb, n_vocab, base: mp as usize, ec }
     }
     /// tokens at positions st.pos.. in one batch (prompt prefill); returns the logits of the last token; dump(t, il, residual)
     pub fn eval(&self, toks: &[u32], st: &mut State, dump: &mut dyn FnMut(usize, usize, &[f32])) -> Vec<f32> {
@@ -366,7 +419,7 @@ impl Engine {
             let a = if (il + 1) % 4 != 0 { delta_layer(m, il, &hs, st, tb) } else { attn_layer(m, il, &hs, pos, st, tb) };
             for (x, a) in xs.iter_mut().zip(&a) { for j in 0..D { x[j] += a[j]; } }
             let pn = m.l(il, "post_attention_norm.weight"); let hs: Cols = xs.iter().map(|x| rms(x, pn.f32s())).collect();
-            let f = moe(m, il, &hs, tb);
+            let f = moe(m, il, &hs, tb, self.ec.as_ref().map(|c| (c, self.base)));
             for (t, (x, f)) in xs.iter_mut().zip(&f).enumerate() { for j in 0..D { x[j] += f[j]; } dump(t, il, x); }
             if il + 1 < NL && std::env::var("ENG_PREGATE").is_ok() { pregate(m, il + 1, &xs); } // opt-in: with 32-token batches it read 8 GB vs 3.6 GB (cache thrash, E1-3)
         }
