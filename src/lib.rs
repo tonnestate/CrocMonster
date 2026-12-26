@@ -25,6 +25,7 @@ mod runs;
 pub mod store;
 pub mod symbolic;
 pub mod symbol;
+pub mod units;
 
 pub use rustedduck::gf2::dynamic::BitVector;
 pub use rustedduck::version;

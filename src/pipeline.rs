@@ -43,6 +43,8 @@ pub struct Formalized {
     /// text numbers no live statement uses; None if the answer does not parse
     pub unused: Option<Vec<Q>>,
     pub tpl: Option<String>,
+    /// unit consistency (Q13-11); gates the opt-in tie-break
+    pub units: crate::units::Verdict,
 }
 
 /// Dual acceptance: equal values, and F1 either uses every text number or both
@@ -63,7 +65,8 @@ pub fn formalize(text: &str, answer: &str) -> Formalized {
     let unused = p.as_ref().map(|p| coverage(text, p));
     let covered = unused.as_ref().is_some_and(|u| u.is_empty());
     let tpl = p.as_ref().and_then(|p| template(text, p));
-    Formalized { value, covered, unused, tpl }
+    let units = p.as_ref().map_or(crate::units::Verdict::Unknown, |p| crate::units::check(text, p));
+    Formalized { value, covered, unused, tpl, units }
 }
 
 pub struct Solver {
@@ -71,7 +74,8 @@ pub struct Solver {
     // checked candidate templates per skeleton with the text numbers they came from, not yet confirmed by a second one
     pool: HashMap<String, Vec<(String, Vec<Q>)>>,
     /// Q13-5 tie-break (third formalization on disagreement). Off by default since Q13-8: F2 and F3 shared a
-    /// unit error (h x m/s) and outvoted a correct F1. Opt-in: CROC_F3=1. Tie-broken values never become templates.
+    /// unit error (h x m/s) and outvoted a correct F1. Opt-in: CROC_F3=1; since Q13-11 both members of the
+    /// agreeing pair must be unit-consistent (units::check). Tie-broken values never become templates.
     pub tiebreak: bool,
 }
 
@@ -143,7 +147,7 @@ impl Solver {
         let x3 = (!dual && self.tiebreak).then(|| formalize(text, &model(&prompt_f3(text))));
         let calls = if x3.is_some() { 3 } else { 2 };
         let value = if dual { x1.value } else {
-            x3.as_ref().and_then(|x3| [(&x1, x3), (x3, &x1), (&x2, x3), (x3, &x2)].into_iter().find(|(a, b)| accepts(a, b)).and_then(|(a, _)| a.value))
+            x3.as_ref().and_then(|x3| [(&x1, x3), (x3, &x1), (&x2, x3), (x3, &x2)].into_iter().find(|(a, b)| accepts(a, b) && [a, b].iter().all(|x| x.units != crate::units::Verdict::Inconsistent)).and_then(|(a, _)| a.value))
         };
         let ok = value.is_some();
         if !self.pool.contains_key(&sk) {

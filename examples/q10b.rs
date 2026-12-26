@@ -371,6 +371,7 @@ fn main() {
         Some("genseed") => gen(0..36, u64::from_str_radix(a[2].trim_start_matches("0x"), 16).unwrap()),
         Some("tpl") => tpl_why(&a[2], &a[3], &a[4..]),
         Some("single") => single(&a[2..]),
+        Some("units") => units_eval(&a[2..]),
         Some("tiebreak") => tiebreak(&a[2], &a[3..]),
         Some("holdout") => holdout(u64::from_str_radix(a[2].trim_start_matches("0x"), 16).unwrap(), &a[3]),
         _ => eprintln!("usage: q10b gen | q10b score tasks.tsv answers.tsv capdir"),
@@ -600,4 +601,36 @@ fn single(files: &[String]) {
         }
     }
     for (arm, e) in &stat { println!("# {arm}: rule right {} wrong {} | not rule right {} wrong {}", e[0], e[1], e[2], e[3]); }
+}
+
+/// Q13-11: unit-consistency verdict of every stored formalization against gold (pairs tasks answers ...).
+fn units_eval(files: &[String]) {
+    use crocmonster::units::{check, Verdict};
+    let mut t: HashMap<(bool, &str), u32> = HashMap::new();
+    for pair in files.chunks(2) {
+        let ans: HashMap<(String, String), String> = std::fs::read_to_string(&pair[1]).unwrap().lines()
+            .filter_map(|l| { let c: Vec<&str> = l.split('\t').collect(); (c.len() >= 4).then(|| ((c[0].into(), c[1].into()), c[c.len() - 1].into())) })
+            .collect();
+        for l in std::fs::read_to_string(&pair[0]).unwrap().lines() {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f[2] != "A1" { continue; }
+            let text = f[3].trim_end_matches(" Antworte nur mit der Zahl.");
+            let gold: i128 = f[4].parse().unwrap();
+            for arm in ["F1", "F2", "F3"] {
+                let Some(a) = ans.get(&(f[0].to_string(), arm.to_string())) else { continue };
+                let mut a2 = a.replace(';', "\n");
+                for (u, r) in [("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("ß", "ss")] { a2 = a2.replace(u, r); }
+                let Some(p) = crocmonster::formal::Program::parse(&a2) else { continue };
+                let Some((v, _)) = p.eval() else { continue };
+                let right = v.integer() == Some(gold);
+                let verdict = check(text, &p);
+                let key = match verdict { Verdict::Consistent => "consistent", Verdict::Inconsistent => "INCONSISTENT", Verdict::Unknown => "unknown" };
+                *t.entry((right, key)).or_default() += 1;
+                if right == (verdict == Verdict::Inconsistent) { println!("{} {} {arm} value {} gold {gold} {key}", pair[0].rsplit('/').nth(1).unwrap_or(""), f[0], v); }
+            }
+        }
+    }
+    let mut keys: Vec<_> = t.into_iter().collect();
+    keys.sort();
+    for ((right, k), n) in keys { println!("# {} {k}: {n}", if right { "right" } else { "wrong" }); }
 }
