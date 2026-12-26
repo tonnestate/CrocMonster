@@ -10,6 +10,10 @@ use std::collections::HashMap;
 
 const D: usize = 2048; const NL: usize = 40; const NE: usize = 256; const KE0: usize = 8; // trained top-k; ENG_K overrides (intelligence lever, E1-9)
 fn ke() -> usize { static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *K.get_or_init(|| std::env::var("ENG_K").ok().and_then(|v| v.parse().ok()).unwrap_or(KE0)) } const FF: usize = 512;
+fn kp() -> Option<f32> { static P: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new(); *P.get_or_init(|| std::env::var("ENG_KP").ok().and_then(|v| v.parse().ok())) }
+fn kmax() -> usize { static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *K.get_or_init(|| std::env::var("ENG_KMAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16)) }
+pub static MASS: std::sync::Mutex<(f64, f64, f64, u64)> = std::sync::Mutex::new((0.0, 0.0, 0.0, 0)); // sum of router mass in top-4, top-8, top-16; count
+pub static KSUM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0); pub static KCNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const HK: usize = 16; const HV: usize = 32; const SD: usize = 128;          // delta net: k-heads, v-heads, head dim
 const NH: usize = 16; const NKV: usize = 2; const HD: usize = 256; const NROT: usize = 64; // attention
 const EPS: f32 = 1e-6; const NTH: usize = 4;
@@ -297,7 +301,11 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
         let e: Vec<f32> = lg.iter().map(|v| (v - mx).exp()).collect(); let z: f32 = e.iter().sum();
         let p: Vec<f32> = e.iter().map(|v| v / z).collect();
         let mut idx: Vec<usize> = (0..NE).collect(); idx.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap());
-        let top = &idx[..ke()];
+        // ENG_KP=p (E1-10): dynamic top-p routing, k = smallest count with cumulative prob >= p, clamped to [ke(), ENG_KMAX=16]
+        let kk = match kp() { Some(pp) => { let mut c = 0f32; let mut k = 0; while k < NE && c < pp { c += p[idx[k]]; k += 1; } k.clamp(ke(), kmax()) } None => ke() };
+        let top = &idx[..kk];
+        { let mut g = MASS.lock().unwrap(); let c = |k: usize| idx[..k].iter().map(|&i| p[i] as f64).sum::<f64>(); g.0 += c(4); g.1 += c(8); g.2 += c(16); g.3 += 1; }
+        KSUM.fetch_add(kk, std::sync::atomic::Ordering::Relaxed); KCNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if std::env::var("ENG_TOPK").is_ok() { let mut t = top.to_vec(); t.sort(); eprintln!("TOPK {il} gap {:.2e} {}", p[idx[ke() - 1]] - p[idx[ke()]], t.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")); }
         let ws: f32 = top.iter().map(|&i| p[i]).sum();
         sel.push(top.iter().map(|&i| (i, p[i] / ws)).collect());
@@ -329,7 +337,7 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
             }
             *rslots[ti].lock().unwrap() = r; });
     let res: Vec<Vec<(usize, usize, Vec<f32>)>> = rslots.into_iter().map(|s| s.into_inner().unwrap()).collect();
-    let mut slot: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); ke()]; n];
+    let mut slot: Vec<Vec<Vec<f32>>> = sel.iter().map(|s| vec![Vec::new(); s.len()]).collect();
     for r in res { for (t, k, v) in r { slot[t][k] = v; } }
     let gs = mm(&m.l(il, "ffn_gate_shexp.weight"), xs, tb); let us = mm(&m.l(il, "ffn_up_shexp.weight"), xs, tb);
     let hs: Cols = gs.iter().zip(&us).map(|(g, u)| g.iter().zip(u).map(|(&a, &b)| silu(a) * b).collect()).collect();
@@ -337,7 +345,7 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
     let gi = m.l(il, "ffn_gate_inp_shexp.weight");
     (0..n).map(|t| {
         let mut y = vec![0f32; D];
-        for k in 0..ke() { let w = sel[t][k].1; for j in 0..D { y[j] += slot[t][k][j] * w; } }
+        for k in 0..sel[t].len() { let w = sel[t][k].1; for j in 0..D { y[j] += slot[t][k][j] * w; } }
         let sg = sigm(unsafe { dotg(gi.f32s(), &xs[t]) });
         for j in 0..D { y[j] += shs[t][j] * sg; }
         y

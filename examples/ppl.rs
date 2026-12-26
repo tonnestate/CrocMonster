@@ -18,5 +18,6 @@ fn main() {
             if lg.iter().enumerate().all(|(j, &v)| v < lg[want] || (v == lg[want] && j >= want)) { hit += 1; }
         }
     }
-    println!("tokens {cnt} nll {:.5} ppl {:.4} top1 {:.4} ({:.1}s)", nll / cnt as f64, (nll / cnt as f64).exp(), hit as f64 / cnt as f64, t0.elapsed().as_secs_f64());
+    { let g = engine::MASS.lock().unwrap(); println!("router mass top4 {:.3} top8 {:.3} top16 {:.3}", g.0 / g.3 as f64, g.1 / g.3 as f64, g.2 / g.3 as f64); }
+    println!("tokens {cnt} nll {:.5} ppl {:.4} top1 {:.4} meank {:.2} ({:.1}s)", nll / cnt as f64, (nll / cnt as f64).exp(), hit as f64 / cnt as f64, engine::KSUM.load(std::sync::atomic::Ordering::Relaxed) as f64 / engine::KCNT.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64, t0.elapsed().as_secs_f64());
 }

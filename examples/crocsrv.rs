@@ -58,10 +58,12 @@ impl Srv {
                                json!({"content": String::from_utf8_lossy(&self.t.decode(&ids))}) }
             "/completion" | "/v1/chat/completions" => {
                 let chat = path != "/completion";
+                let think = body["enable_thinking"].as_bool().or(body["chat_template_kwargs"]["enable_thinking"].as_bool()).unwrap_or(false);
                 let prompt: Vec<u32> = if chat {
                     let mut s = String::new();
                     for m in body["messages"].as_array().cloned().unwrap_or_default() { s += &format!("<|im_start|>{}\n{}<|im_end|>\n", m["role"].as_str().unwrap_or("user"), m["content"].as_str().unwrap_or("")); }
-                    s += "<|im_start|>assistant\n<think>\n\n</think>\n\n"; self.t.encode(&s)
+                    // thinking (intelligence lever, owner 2026-12-26): "enable_thinking": true or chat_template_kwargs.enable_thinking; default off (empty think block)
+                    s += if think { "<|im_start|>assistant\n<think>\n" } else { "<|im_start|>assistant\n<think>\n\n</think>\n\n" }; self.t.encode(&s)
                 } else if let Some(a) = body["prompt"].as_array() { a.iter().filter_map(|v| v.as_u64()).map(|v| v as u32).collect() } else { self.t.encode(body["prompt"].as_str().unwrap_or("")) };
                 let g = |k: &str, d: f64| body[k].as_f64().unwrap_or(d);
                 let n = body["n_predict"].as_u64().or(body["max_tokens"].as_u64()).unwrap_or(128) as usize;
@@ -75,8 +77,10 @@ impl Srv {
                     let _ = write!(cc, "data: {ev}\n\n"); let _ = cc.flush(); };
                 let r = self.complete(prompt, n, &mut sm, body["n_probs"].as_u64().unwrap_or(0) as usize, &stop, &mut emit);
                 let fin = if r["stop_type"] == "limit" { "length" } else { "stop" };
+                let msg = { let t = r["content"].as_str().unwrap_or("").to_string(); match (think, t.split_once("</think>")) {
+                    (true, Some((rs, ct))) => json!({"role": "assistant", "reasoning_content": rs.trim(), "content": ct.trim_start()}), _ => json!({"role": "assistant", "content": t}) } };
                 let res = if chat { json!({"object": "chat.completion", "model": "qwen3.6-35b-a3b-croc", "choices": [{"index": 0, "finish_reason": fin,
-                       "message": {"role": "assistant", "content": r["content"]}}], "usage": {"prompt_tokens": r["tokens_evaluated"], "completion_tokens": r["tokens_predicted"]}, "timings": r["timings"]}) } else { r };
+                       "message": msg}], "usage": {"prompt_tokens": r["tokens_evaluated"], "completion_tokens": r["tokens_predicted"]}, "timings": r["timings"]}) } else { r };
                 if stream {
                     let last = if chat { json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": fin}], "timings": res["timings"]}) } else { let mut v = res.clone(); v["content"] = json!(""); v };
                     let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n"); return None;
