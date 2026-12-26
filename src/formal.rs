@@ -529,19 +529,21 @@ pub fn repair_names(src: &str) -> Option<String> {
     changed.then_some(out)
 }
 
-pub fn numbers(text: &str) -> Vec<Q> {
-    let mut out = Vec::new();
+/// Byte spans of the number tokens of a text: digits with inner '.'/',' before a digit, and a leading point ".75" (= 0.75)
+/// when the point does not follow a letter, digit or '_'. The single tokenizer for numbers, percent flags, units and bw.
+pub fn number_spans(text: &str) -> Vec<(usize, usize)> {
     let b = text.as_bytes();
-    let mut i = 0;
+    let (mut out, mut i) = (Vec::new(), 0);
+    let word = |j: usize| j > 0 && (b[j - 1].is_ascii_alphanumeric() || b[j - 1] == b'_');
     while i < b.len() {
-        if b[i].is_ascii_digit() && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
+        let lead = b[i] == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit() && !word(i);
+        if (b[i].is_ascii_digit() && !word(i)) || lead {
             let s = i;
+            i += lead as usize;
             while i < b.len() && (b[i].is_ascii_digit() || ((b[i] == b',' || b[i] == b'.') && i + 1 < b.len() && b[i + 1].is_ascii_digit())) {
                 i += 1;
             }
-            if let Some(q) = crate::calc::evaluate(&text[s..i]) {
-                out.push(q);
-            }
+            out.push((s, i));
         } else {
             i += 1;
         }
@@ -549,26 +551,20 @@ pub fn numbers(text: &str) -> Vec<Q> {
     out
 }
 
+pub fn numbers(text: &str) -> Vec<Q> {
+    number_spans(text).into_iter().filter_map(|(s, e)| crate::calc::evaluate(&text[s..e])).collect()
+}
+
 /// For each number of `numbers(text)`: is it a percentage ("Prozent", "percent", "%" follows)?
 pub fn percent_flags(text: &str) -> Vec<bool> {
-    let mut out = Vec::new();
-    let b = text.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i].is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
-            let s = i;
-            while i < b.len() && (b[i].is_ascii_digit() || ((b[i] == b',' || b[i] == b'.') && i + 1 < b.len() && b[i + 1].is_ascii_digit())) {
-                i += 1;
-            }
-            if crate::calc::evaluate(&text[s..i]).is_some() {
-                let rest = text[i..].trim_start().to_lowercase();
-                out.push(rest.starts_with("prozent") || rest.starts_with("percent") || rest.starts_with('%'));
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
+    number_spans(text)
+        .into_iter()
+        .filter(|&(s, e)| crate::calc::evaluate(&text[s..e]).is_some())
+        .map(|(_, e)| {
+            let rest = text[e..].trim_start().to_lowercase();
+            rest.starts_with("prozent") || rest.starts_with("percent") || rest.starts_with('%')
+        })
+        .collect()
 }
 
 /// Ways a program may write text number q: q itself and, for a percentage, q/100, 1+q/100,
@@ -754,6 +750,14 @@ mod tests {
 
     const T1: &str = "Ein Mantel kostet 120 Euro und wird um 25 % reduziert, danach kommen 5 Euro Versand dazu.";
     const T2: &str = "Ein Mantel kostet 80 Euro und wird um 10 % reduziert, danach kommen 7 Euro Versand dazu.";
+
+    #[test]
+    fn leading_point_numbers() {
+        let t = "Only .75 of the 160 came; costs $.5 total. 2,5 Euro. End.";
+        let got: Vec<&str> = number_spans(t).iter().map(|&(s, e)| &t[s..e]).collect();
+        assert_eq!(got, [".75", "160", ".5", "2,5"]);
+        assert_eq!(numbers(t)[0], crate::calc::evaluate("0.75").unwrap());
+    }
 
     #[test]
     fn multistage_with_dead_binding() {

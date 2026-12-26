@@ -29,20 +29,7 @@ fn server(addr: &str, system: &str, user: &str) -> String {
 
 /// Byte spans of the digit numbers, same tokenization as formal::numbers.
 fn spans(text: &str) -> Vec<(usize, usize)> {
-    let b = text.as_bytes();
-    let (mut out, mut i) = (Vec::new(), 0);
-    while i < b.len() {
-        if b[i].is_ascii_digit() && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
-            let s = i;
-            while i < b.len() && (b[i].is_ascii_digit() || ((b[i] == b',' || b[i] == b'.') && i + 1 < b.len() && b[i + 1].is_ascii_digit())) {
-                i += 1;
-            }
-            out.push((s, i));
-        } else {
-            i += 1;
-        }
-    }
-    out
+    crocmonster::formal::number_spans(text)
 }
 
 fn main() {

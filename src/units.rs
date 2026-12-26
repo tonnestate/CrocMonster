@@ -107,22 +107,10 @@ fn word_unit(w: &str) -> Option<(Vecq, bool)> {
 
 /// Number tokens of the text with byte ranges, in the order of `formal::numbers`.
 fn number_spans(text: &str) -> Vec<(Q, usize, usize)> {
-    let b = text.as_bytes();
-    let (mut out, mut i) = (Vec::new(), 0);
-    while i < b.len() {
-        if b[i].is_ascii_digit() && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
-            let s = i;
-            while i < b.len() && (b[i].is_ascii_digit() || ((b[i] == b',' || b[i] == b'.') && i + 1 < b.len() && b[i + 1].is_ascii_digit())) {
-                i += 1;
-            }
-            if let Some(v) = crate::calc::evaluate(&text[s..i].replace(',', ".")) {
-                out.push((v, s, i));
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
+    crate::formal::number_spans(text)
+        .into_iter()
+        .filter_map(|(s, e)| Some((crate::calc::evaluate(&text[s..e].replace(',', "."))?, s, e)))
+        .collect()
 }
 
 /// Unit after each text number: (unit, soft) or None (free).
