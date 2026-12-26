@@ -194,7 +194,7 @@ fn rows_n(w: &T, xf: &[Vec<f32>], xq: &[Vec<u8>], r0: usize, r1: usize, tb: &Tab
 fn mm(w: &T, xs: &[Vec<f32>], tb: &Tabs) -> Cols {
     let nc = xs.len();
     let xq: Vec<Vec<u8>> = if w.ty == 0 { Vec::new() } else { xs.iter().map(|x| q8k(x)).collect() };
-    let nt = if w.n1 * nc < 1024 { 1 } else { NTH };
+    let nt = if w.n1 * nc < 128 { 1 } else { NTH }; // E1-14: was 1024 (router 256 rows, shexp 512 rows ran serial)
     let ch = w.n1.div_ceil(nt);
     let slots: Vec<std::sync::Mutex<Vec<f32>>> = (0..nt).map(|_| std::sync::Mutex::new(Vec::new())).collect();
     par(nt, &|i| *slots[i].lock().unwrap() = rows_n(w, xs, &xq, i * ch, ((i + 1) * ch).min(w.n1), tb));
@@ -226,20 +226,23 @@ fn delta_layer(m: &M, il: usize, xs: &Cols, st: &mut State, tb: &Tabs) -> Cols {
         for h in 0..HK { l2(&mut c[h * SD..(h + 1) * SD]); l2(&mut c[2048 + h * SD..2048 + (h + 1) * SD]); }
         let mut out = vec![0f32; HV * SD];
         let scale = 1.0 / (SD as f32).sqrt();
-        for h in 0..HV {
+        // E1-14: heads are independent -> split over the pool; per-head arithmetic order unchanged (bitwise identical)
+        let (sp0, op0, c) = (st.ssm[il].as_mut_ptr() as usize, out.as_mut_ptr() as usize, &c);
+        par(NTH, &|ti| for h in ti * HV / NTH..(ti + 1) * HV / NTH {
+            let out = unsafe { std::slice::from_raw_parts_mut((op0 as *mut f32).add(h * SD), SD) };
+            let s = unsafe { std::slice::from_raw_parts_mut((sp0 as *mut f32).add(h * SD * SD), SD * SD) }; // s[j*SD+i] = S[i][j]
             let ab = alpha[h] + dt[h];
             let sp = if ab > 20.0 { ab } else { (1.0 + ab.exp()).ln() };
             let g = (sp * a[h]).exp(); let b = sigm(beta[h]);
             let (q, k, v) = (&c[(h % HK) * SD..][..SD], &c[2048 + (h % HK) * SD..][..SD], &c[4096 + h * SD..][..SD]);
-            let s = &mut st.ssm[il][h * SD * SD..(h + 1) * SD * SD]; // s[j*SD+i] = S[i][j]
             s.iter_mut().for_each(|e| *e *= g);
             let mut dl = [0f32; SD];
             for j in 0..SD { let sum = unsafe { dotg(&s[j * SD..][..SD], k) }; dl[j] = (v[j] - sum) * b; }
             for j in 0..SD { unsafe { madg(&mut s[j * SD..][..SD], k, dl[j]) } }
-            for j in 0..SD { out[h * SD + j] = unsafe { dotg(&s[j * SD..][..SD], q) } * scale; }
-            let o = rms(&out[h * SD..(h + 1) * SD], nw);
-            for j in 0..SD { out[h * SD + j] = o[j] * silu(z[h * SD + j]); }
-        }
+            for j in 0..SD { out[j] = unsafe { dotg(&s[j * SD..][..SD], q) } * scale; }
+            let o = rms(out, nw);
+            for j in 0..SD { out[j] = o[j] * silu(z[h * SD + j]); }
+        });
         outs.push(out);
     }
     mm(&m.l(il, "ssm_out.weight"), &outs, tb)
