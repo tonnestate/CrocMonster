@@ -94,16 +94,36 @@ fn expr(b: &[u8], i: &mut usize, depth: u32, env: Env) -> Option<Q> {
 }
 
 fn term(b: &[u8], i: &mut usize, depth: u32, env: Env) -> Option<Q> {
-    let mut v = factor(b, i, depth, env)?;
+    let mut v = power(b, i, depth, env)?;
     while let Some(&c) = b.get(*i) {
         if c != b'*' && c != b'/' {
             break;
         }
         *i += 1;
-        let f = factor(b, i, depth, env)?;
+        let f = power(b, i, depth, env)?;
         v = v.mul(if c == b'*' { f } else { f.inv()? })?;
     }
     Some(v)
+}
+
+/// `x ^ n` / `x ** n` (right-associative) for an integer exponent |n| <= 64; anything else fails.
+fn power(b: &[u8], i: &mut usize, depth: u32, env: Env) -> Option<Q> {
+    let base = factor(b, i, depth, env)?;
+    let op = match (b.get(*i), b.get(*i + 1)) {
+        (Some(b'^'), _) => 1,
+        (Some(b'*'), Some(b'*')) => 2,
+        _ => return Some(base),
+    };
+    *i += op;
+    let e = power(b, i, depth + 1, env)?.integer()?;
+    if e.abs() > 64 {
+        return None;
+    }
+    let mut v = Q { num: 1, den: 1 };
+    for _ in 0..e.abs() {
+        v = v.mul(base)?;
+    }
+    if e < 0 { v.inv() } else { Some(v) }
 }
 
 fn factor(b: &[u8], i: &mut usize, depth: u32, env: Env) -> Option<Q> {
@@ -149,6 +169,14 @@ fn factor(b: &[u8], i: &mut usize, depth: u32, env: Env) -> Option<Q> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn integer_power() {
+        assert_eq!(evaluate("60000*(1+0.2)^3*100").unwrap().integer(), Some(10368000));
+        assert_eq!(evaluate("2**3**2").unwrap().integer(), Some(512));
+        assert_eq!(evaluate("2^-1").unwrap(), Q { num: 1, den: 2 });
+        assert_eq!(evaluate("2^0.5"), None);
+        assert_eq!(evaluate("2^65"), None);
+    }
     #[test]
     fn exact() {
         assert_eq!(evaluate("12*7 + 3*(5-2)").unwrap().integer(), Some(93));

@@ -153,7 +153,7 @@ impl Program {
             }
             let v = if let Some(rest) = e.trim().strip_prefix("count") {
                 w.counts += 1;
-                count(rest)?
+                count(&inline_conditions(rest, &self.stmts[..k]))?
             } else {
                 let lookup = |x: &str| env.get(x).copied();
                 evaluate_with(e, &lookup)?
@@ -377,6 +377,33 @@ fn native(b: &B) -> Option<Option<Constraint>> {
         B::Or(v) => Constraint::Clause(v.iter().map(lit).collect::<Option<_>>()?),
         b => Constraint::Clause(vec![lit(b)?]),
     }))
+}
+
+/// Conditions named before the count (`b1 = or(b,d)`, then `count[..]{b1 and ..}`) are inlined into
+/// the count body; names that are count variables are left alone. Three rounds cover nested names.
+fn inline_conditions(rest: &str, before: &[(String, String)]) -> String {
+    let Some((vars_, body)) = rest.trim().strip_prefix('[').and_then(|r| r.split_once(']')) else { return rest.to_string() };
+    let vars: Vec<&str> = vars_.split(',').map(str::trim).collect();
+    let mut body = body.to_string();
+    for _ in 0..3 {
+        let mut out = String::new();
+        let mut word = String::new();
+        for ch in body.chars().chain(std::iter::once(' ')) {
+            if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' {
+                word.push(ch);
+                continue;
+            }
+            match before.iter().rev().find(|(n, _)| *n == word) {
+                Some((_, e)) if !vars.contains(&word.as_str()) && !word.starts_with(|c: char| c.is_ascii_digit()) => out += &format!("({e})"),
+                _ => out += &word,
+            }
+            word.clear();
+            out.push(ch);
+        }
+        out.pop();
+        body = out;
+    }
+    format!("[{vars_}]{body}")
 }
 
 fn count(s: &str) -> Option<Q> {
@@ -705,5 +732,14 @@ mod tests {
         assert!(equivalent(&tpl, &t3, 3, 8));
         let wrong = template(T1, &Program::parse("answer = 120*(100-5)/100 + 25").unwrap()).unwrap();
         assert!(!equivalent(&tpl, &wrong, 3, 8));
+    }
+
+    #[test]
+    fn named_conditions_are_inlined_into_count() {
+        // Q13-5 f3i0 F3 (dead junk line `schalter = {..}` included)
+        let p = Program::parse("schalter = {a,b,c,d,e}; b1 = or(b,d); b2 = one(c,d,a); b3 = one(c,e,a); n = count[a,b,c,d,e]{b1 and b2 and b3}; answer = 88 + n*3*27").unwrap();
+        let q = Program::parse("n = count[a,b,c,d,e]{or(b,d) one(c,d,a) one(c,e,a)}; answer = 88 + n*3*27").unwrap();
+        assert_eq!(p.eval().map(|v| v.0), q.eval().map(|v| v.0));
+        assert!(p.eval().is_some());
     }
 }
