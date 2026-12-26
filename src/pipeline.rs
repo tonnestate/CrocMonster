@@ -24,7 +24,7 @@ pub fn prompt_f1(text: &str) -> String {
 pub fn prompt_f2(text: &str) -> String {
     format!("{text} {SYNTAX} {EX2}")
 }
-pub const EX3: &str = "Ordne jeder Zahl im Text zuerst ihre Bedeutung zu (Menge, Preis, Dauer, Anteil); Zahlen, die für die Frage keine Rolle spielen, lässt du weg. Beispiel: \"Ein Becken mit 500 Litern verliert 8 Minuten lang je 20 Liter pro Minute; die Pumpe ist 4 Jahre alt. Dann werden 50 Liter nachgefüllt.\" -> becken = 500; rate = 20; dauer = 8; verlust = rate*dauer; nachfuellung = 50; answer = becken - verlust + nachfuellung";
+pub const EX3: &str = "Ordne jeder Zahl im Text zuerst ihre Bedeutung zu (Menge, Preis, Dauer, Anteil); Zahlen, die für die Frage keine Rolle spielen, lässt du weg. Ist die gesuchte Größe nur über eine Beziehung bestimmt, schreibe name = solve(linke Seite == rechte Seite), wobei name in der Gleichung vorkommt. Beispiel: \"Von 100 Euro werden 4 gleich teure Einkäufe bezahlt und 15 Euro Trinkgeld gegeben; die Geldbörse ist 3 Jahre alt. Danach sind noch 25 Euro übrig. Was kostet ein Einkauf?\" -> start = 100; anzahl = 4; trinkgeld = 15; rest = 25; einkauf = solve(start - anzahl*einkauf - trinkgeld == rest); answer = einkauf";
 /// Tie-break (Q13-5): asked only when F1/F2 are not accepted.
 pub fn prompt_f3(text: &str) -> String {
     format!("{text} {SYNTAX} {EX3}")

@@ -129,7 +129,8 @@ impl Program {
         let mut def: HashMap<&str, usize> = HashMap::new();
         let mut deps: Vec<Vec<usize>> = Vec::new();
         for (k, (n, e)) in self.stmts.iter().enumerate() {
-            deps.push(Self::refs(e).iter().filter_map(|r| def.get(r.as_str()).copied()).collect());
+            let own = e.trim_start().starts_with("solve(");
+            deps.push(Self::refs(e).iter().filter(|r| !(own && *r == n)).filter_map(|r| def.get(r.as_str()).copied()).collect());
             def.insert(n, k);
         }
         let mut live = HashSet::new();
@@ -154,6 +155,8 @@ impl Program {
             let v = if let Some(rest) = e.trim().strip_prefix("count") {
                 w.counts += 1;
                 count(&inline_conditions(rest, &self.stmts[..k]))?
+            } else if let Some(eq) = e.trim().strip_prefix("solve(").and_then(|r| r.strip_suffix(')')) {
+                solve(n, eq, &env)?
             } else {
                 let lookup = |x: &str| env.get(x).copied();
                 evaluate_with(e, &lookup)?
@@ -406,6 +409,33 @@ fn inline_conditions(rest: &str, before: &[(String, String)]) -> String {
     format!("[{vars_}]{body}")
 }
 
+/// `x = solve(lhs == rhs)`: the binding's own name is the unknown. The equation is solved exactly when
+/// lhs - rhs is affine in x or in 1/x (checked at four points); the root is verified by substitution.
+fn solve(x: &str, eq: &str, env: &HashMap<String, Q>) -> Option<Q> {
+    let (l, r) = eq.split_once("==").or_else(|| eq.split_once('='))?;
+    let f = |v: Q| -> Option<Q> {
+        let look = |n: &str| if n == x { Some(v) } else { env.get(n).copied() };
+        evaluate_with(l, &look)?.add(evaluate_with(r, &look)?.neg()?)
+    };
+    let q = |n: i128| Q { num: n, den: 1 };
+    for inverse in [false, true] {
+        let at = |t: Q| if inverse { t.inv().and_then(|y| f(y)) } else { f(t) };
+        let pts: Option<Vec<Q>> = (1..=4).map(|t| at(q(t))).collect();
+        let Some(p) = pts else { continue };
+        let d = p[1].add(p[0].neg()?)?;
+        if d.num == 0 || (1..3).any(|k| p[k].neg().and_then(|m| p[k + 1].add(m)) != Some(d)) {
+            continue;
+        }
+        // affine in t: p(t) = p(1) + (t-1) d = 0
+        let t = q(1).add(p[0].mul(d.inv()?)?.neg()?)?;
+        let root = if inverse { t.inv()? } else { t };
+        if f(root)?.num == 0 {
+            return Some(root);
+        }
+    }
+    None
+}
+
 fn count(s: &str) -> Option<Q> {
     let s = s.trim();
     let (vars_, rest) = s.strip_prefix('[')?.split_once(']')?;
@@ -554,6 +584,9 @@ pub fn template(text: &str, p: &Program) -> Option<String> {
         if !live.contains(&k) {
             continue;
         }
+        if e.trim_start().starts_with("solve(") && n != "answer" {
+            rename.insert(n.clone(), format!("v{}", rename.len()));
+        }
         let mut t = String::new();
         let b = e.as_bytes();
         let mut i = 0;
@@ -595,7 +628,10 @@ pub fn template(text: &str, p: &Program) -> Option<String> {
             }
             i += 1;
         }
-        let canon = if n == "answer" { "answer".to_string() } else { format!("v{}", rename.len()) };
+        let canon = match rename.get(n.as_str()) {
+            Some(c) if e.trim_start().starts_with("solve(") => c.clone(),
+            _ => if n == "answer" { "answer".to_string() } else { format!("v{}", rename.len()) },
+        };
         rename.insert(n.clone(), canon.clone());
         out.push(format!("{canon}={t}"));
     }
@@ -749,5 +785,23 @@ mod tests {
         let q = Program::parse("n = count[a,b,c,d,e]{or(b,d) one(c,d,a) one(c,e,a)}; answer = n").unwrap();
         assert_eq!(p.eval().map(|v| v.0), q.eval().map(|v| v.0));
         assert!(p.eval().is_some());
+    }
+
+    #[test]
+    fn solve_finds_the_unknown_of_a_proportion() {
+        // 5 Maurer, 4 Mauern, 8 Tage; 2 Maurer, 9 Mauern: Maurer*Tage/Mauern constant
+        let p = Program::parse("k = 5*8/4; tage = solve(2*tage/9 == k); answer = tage").unwrap();
+        assert_eq!(p.eval().map(|v| v.0.integer()), Some(Some(45)));
+        // inverse form (unknown in a denominator) and the unknown named answer
+        let p = Program::parse("answer = solve(9/answer == 1/5)").unwrap();
+        assert_eq!(p.eval().map(|v| v.0.integer()), Some(Some(45)));
+        // not affine: no value
+        assert!(Program::parse("answer = solve(answer*answer == 2)").unwrap().eval().is_none());
+        // template keeps the unknown consistent and transfers to new numbers
+        let text = "Wenn 5 Maurer für 4 Mauern 8 Tage brauchen, wie viele Tage brauchen 2 Maurer für 9 Mauern?";
+        let p = Program::parse("k = 5*8/4; tage = solve(2*tage/9 == k); answer = tage").unwrap();
+        let t = template(text, &p).unwrap();
+        let q = instantiate(&t, "Wenn 3 Maurer für 2 Mauern 6 Tage brauchen, wie viele Tage brauchen 9 Maurer für 12 Mauern?").unwrap();
+        assert_eq!(q.eval().map(|v| v.0.integer()), Some(Some(12)));
     }
 }

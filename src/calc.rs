@@ -33,16 +33,16 @@ impl Q {
         let s = if den < 0 { -1 } else { 1 };
         Some(Q { num: s * num / g, den: s * den / g })
     }
-    fn add(self, o: Q) -> Option<Q> {
+    pub fn add(self, o: Q) -> Option<Q> {
         Q::new(self.num.checked_mul(o.den)?.checked_add(o.num.checked_mul(self.den)?)?, self.den.checked_mul(o.den)?)
     }
-    fn mul(self, o: Q) -> Option<Q> {
+    pub fn mul(self, o: Q) -> Option<Q> {
         Q::new(self.num.checked_mul(o.num)?, self.den.checked_mul(o.den)?)
     }
-    fn neg(self) -> Option<Q> {
+    pub fn neg(self) -> Option<Q> {
         Some(Q { num: self.num.checked_neg()?, den: self.den })
     }
-    fn inv(self) -> Option<Q> {
+    pub fn inv(self) -> Option<Q> {
         Q::new(self.den, self.num)
     }
     pub fn integer(self) -> Option<i128> {
