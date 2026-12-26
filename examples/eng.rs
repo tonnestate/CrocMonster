@@ -5,6 +5,13 @@ fn main() {
     let toks: Vec<u32> = a[2].split(',').map(|s| s.parse().unwrap()).collect();
     let mut dump = a.get(3).map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap()));
     let e = engine::Engine::load(&a[1]); let mut st = engine::State::new();
+    if std::env::var("ENG_BATCH").is_ok() { // one batched eval(); same dump layout (per position 40 x 2048)
+        let t0 = std::time::Instant::now(); let n = toks.len(); let mut buf = vec![0f32; n * 40 * 2048];
+        let lg = e.eval(&toks, &mut st, &mut |t, il, x| buf[(t * 40 + il) * 2048..][..2048].copy_from_slice(x));
+        if let Some(w) = dump.as_mut() { use std::io::Write; for v in &buf { w.write_all(&v.to_le_bytes()).unwrap(); } }
+        let mut idx: Vec<usize> = (0..lg.len()).collect(); idx.sort_by(|&a, &b| lg[b].partial_cmp(&lg[a]).unwrap());
+        println!("batch {n} tokens top1 {} {:.2}s", idx[0], t0.elapsed().as_secs_f32()); return;
+    }
     for &tok in &toks {
         let t0 = std::time::Instant::now();
         let lg = e.step(tok, &mut st, &mut |_, x| if let Some(w) = dump.as_mut() { use std::io::Write; for v in x { w.write_all(&v.to_le_bytes()).unwrap(); } });

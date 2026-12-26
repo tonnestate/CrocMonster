@@ -14,7 +14,9 @@ const NH: usize = 16; const NKV: usize = 2; const HD: usize = 256; const NROT: u
 const EPS: f32 = 1e-6; const NTH: usize = 4;
 const KV_IQ4: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
-extern "C" { fn mmap(a: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; }
+extern "C" { fn mmap(a: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; fn madvise(a: *mut u8, len: usize, adv: i32) -> i32; }
+/// MADV_WILLNEED on the pages of [p, p+len): asynchronous read-ahead of expert weights as soon as the router has chosen them
+fn willneed(p: *const u8, len: usize) { let a = (p as usize) & !4095; unsafe { madvise(a as *mut u8, len + (p as usize - a), 3); } }
 
 #[derive(Clone, Copy)] struct T { p: *const u8, n0: usize, n1: usize, ty: u32, rb: usize }
 unsafe impl Send for T {} unsafe impl Sync for T {}
@@ -102,6 +104,26 @@ fn rms(x: &[f32], w: &[f32]) -> Vec<f32> {
     x.iter().zip(w).map(|(&v, &g)| v * sc * g).collect()
 }
 fn l2(x: &mut [f32]) { let s: f64 = x.iter().map(|&v| (v * v) as f64).sum(); let sc = 1.0 / (s as f32).sqrt().max(EPS); x.iter_mut().for_each(|v| *v *= sc); }
+/// ggml_vec_dot_f32, AVX2 path (vec.cpp:11, simd-mappings.h GGML_F32x8_REDUCE): 4 x 8-lane FMA accumulators, pairwise reduce, hadd, scalar tail
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dotg(x: &[f32], y: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len(); let np = n & !31; let mut s = [_mm256_setzero_ps(); 4];
+    let mut i = 0; while i < np { for j in 0..4 { s[j] = _mm256_fmadd_ps(_mm256_loadu_ps(x.as_ptr().add(i + 8 * j)), _mm256_loadu_ps(y.as_ptr().add(i + 8 * j)), s[j]); } i += 32; }
+    s[0] = _mm256_add_ps(s[0], s[2]); s[1] = _mm256_add_ps(s[1], s[3]); s[0] = _mm256_add_ps(s[0], s[1]);
+    let t0 = _mm_add_ps(_mm256_castps256_ps128(s[0]), _mm256_extractf128_ps(s[0], 1)); let t1 = _mm_hadd_ps(t0, t0);
+    let mut r = _mm_cvtss_f32(_mm_hadd_ps(t1, t1));
+    for i in np..n { r = x[i].mul_add(y[i], r); }
+    r
+}
+/// ggml_vec_mad_f32 (vec.h): y += x * v with fused multiply-add, 8 lanes
+#[target_feature(enable = "avx2,fma")]
+unsafe fn madg(y: &mut [f32], x: &[f32], v: f32) {
+    use std::arch::x86_64::*;
+    let n = y.len(); let np = n & !7; let vv = _mm256_set1_ps(v);
+    let mut i = 0; while i < np { let p = y.as_mut_ptr().add(i); _mm256_storeu_ps(p, _mm256_fmadd_ps(_mm256_loadu_ps(x.as_ptr().add(i)), vv, _mm256_loadu_ps(p))); i += 8; }
+    for i in np..n { y[i] = x[i].mul_add(v, y[i]); }
+}
 fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
 fn sigm(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
 fn f16r(x: f32) -> f32 { // round to f16 and back (round to nearest even), as the F16 KV cache / FA query conversion
@@ -137,97 +159,180 @@ impl M {
 }
 pub struct State { pub pos: usize, conv: Vec<Vec<f32>>, ssm: Vec<Vec<f32>>, k: Vec<Vec<f32>>, v: Vec<Vec<f32>> }
 
-fn delta_layer(m: &M, il: usize, x: &[f32], st: &mut State, tb: &Tabs) -> Vec<f32> {
-    let qkv = mv(&m.l(il, "attn_qkv.weight"), x, tb);           // 8192 = q 2048 | k 2048 | v 4096
-    let z = mv(&m.l(il, "attn_gate.weight"), x, tb);            // 4096
-    let beta = mv(&m.l(il, "ssm_beta.weight"), x, tb);
-    let alpha = mv(&m.l(il, "ssm_alpha.weight"), x, tb);
+type Cols = Vec<Vec<f32>>;
+
+/// rows r0..r1 of W times NC columns; returns (r1-r0) x nc row-major. Quantized types use the register-blocked multi kernels
+/// (bit-identical per column to the single-column call).
+fn rows_n(w: &T, xf: &[Vec<f32>], xq: &[Vec<u8>], r0: usize, r1: usize, tb: &Tabs) -> Vec<f32> {
+    let (nb, nc) = (w.n0 / 256, xf.len());
+    let mut out = vec![0f32; (r1 - r0) * nc];
+    for r in r0..r1 {
+        let row = w.row(r); let o = &mut out[(r - r0) * nc..][..nc];
+        if w.ty == 0 { let wr = unsafe { std::slice::from_raw_parts(row as *const f32, w.n0) }; for c in 0..nc { o[c] = unsafe { dotg(wr, &xf[c]) }; } continue; }
+        if w.ty == 23 { for c in 0..nc { o[c] = iq4xs_dot(nb, row, xq[c].as_ptr()); } continue; }
+        let mut c = 0;
+        while c < nc {
+            let take = (nc - c).min(4);
+            macro_rules! go { ($n:literal) => {{ let ys: [*const u8; $n] = std::array::from_fn(|k| xq[c + k].as_ptr()); let mut v = [0f32; $n];
+                unsafe { match w.ty { 14 => vdot::q6k_multi::<$n>(nb, row, &ys, &mut v), 18 => vdot::iq3_multi::<$n>(nb, row, &ys, &mut v, &tb.g3, &tb.sg),
+                    22 => vdot::iq2s_multi::<$n>(nb, row, &ys, &mut v, &iqtables::IQ2S_GRID), t => panic!("type {t}") } }
+                o[c..c + $n].copy_from_slice(&v); }} }
+            match take { 4 => go!(4), 3 => go!(3), 2 => go!(2), _ => go!(1) }
+            c += take;
+        }
+    }
+    out
+}
+/// W times every column (threads over rows); returns one output vector per column
+fn mm(w: &T, xs: &[Vec<f32>], tb: &Tabs) -> Cols {
+    let nc = xs.len();
+    let xq: Vec<Vec<u8>> = if w.ty == 0 { Vec::new() } else { xs.iter().map(|x| q8k(x)).collect() };
+    let nt = if w.n1 * nc < 1024 { 1 } else { NTH };
+    let ch = w.n1.div_ceil(nt);
+    let parts: Vec<Vec<f32>> = std::thread::scope(|s| { let hs: Vec<_> = (0..nt).map(|i| { let xq = &xq; s.spawn(move || rows_n(w, xs, xq, i * ch, ((i + 1) * ch).min(w.n1), tb)) }).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect() });
+    let mut out = vec![vec![0f32; w.n1]; nc];
+    for (i, p) in parts.iter().enumerate() { for (k, r) in p.chunks(nc).enumerate() { for c in 0..nc { out[c][i * ch + k] = r[c]; } } }
+    out
+}
+
+fn delta_layer(m: &M, il: usize, xs: &Cols, st: &mut State, tb: &Tabs) -> Cols {
+    let qkvs = mm(&m.l(il, "attn_qkv.weight"), xs, tb);         // 8192 = q 2048 | k 2048 | v 4096
+    let zs = mm(&m.l(il, "attn_gate.weight"), xs, tb);          // 4096
+    let betas = mm(&m.l(il, "ssm_beta.weight"), xs, tb);
+    let alphas = mm(&m.l(il, "ssm_alpha.weight"), xs, tb);
     let (dt, a, cw, nw) = (m.l(il, "ssm_dt.bias"), m.l(il, "ssm_a"), m.l(il, "ssm_conv1d.weight"), m.l(il, "ssm_norm.weight"));
     let (dt, a, cw, nw) = (dt.f32s(), a.f32s(), cw.f32s(), nw.f32s());
-    let cs = &mut st.conv[il];                                  // 3 previous qkv rows
-    let mut c = vec![0f32; 8192];
-    for ch in 0..8192 {
-        let mut s = 0f32;
-        for k in 0..3 { s += cs[k * 8192 + ch] * cw[ch * 4 + k]; }
-        s += qkv[ch] * cw[ch * 4 + 3];
-        c[ch] = silu(s);
+    let mut outs = Vec::with_capacity(xs.len());
+    for t in 0..xs.len() {
+        let (qkv, z, beta, alpha) = (&qkvs[t], &zs[t], &betas[t], &alphas[t]);
+        let cs = &mut st.conv[il];                              // 3 previous qkv rows
+        let mut c = vec![0f32; 8192];
+        for ch in 0..8192 {
+            let mut s = 0f32;
+            for k in 0..3 { s += cs[k * 8192 + ch] * cw[ch * 4 + k]; }
+            s += qkv[ch] * cw[ch * 4 + 3];
+            c[ch] = silu(s);
+        }
+        cs.copy_within(8192.., 0); cs[2 * 8192..].copy_from_slice(qkv);
+        for h in 0..HK { l2(&mut c[h * SD..(h + 1) * SD]); l2(&mut c[2048 + h * SD..2048 + (h + 1) * SD]); }
+        let mut out = vec![0f32; HV * SD];
+        let scale = 1.0 / (SD as f32).sqrt();
+        for h in 0..HV {
+            let ab = alpha[h] + dt[h];
+            let sp = if ab > 20.0 { ab } else { (1.0 + ab.exp()).ln() };
+            let g = (sp * a[h]).exp(); let b = sigm(beta[h]);
+            let (q, k, v) = (&c[(h % HK) * SD..][..SD], &c[2048 + (h % HK) * SD..][..SD], &c[4096 + h * SD..][..SD]);
+            let s = &mut st.ssm[il][h * SD * SD..(h + 1) * SD * SD]; // s[j*SD+i] = S[i][j]
+            s.iter_mut().for_each(|e| *e *= g);
+            let mut dl = [0f32; SD];
+            for j in 0..SD { let sum = unsafe { dotg(&s[j * SD..][..SD], k) }; dl[j] = (v[j] - sum) * b; }
+            for j in 0..SD { unsafe { madg(&mut s[j * SD..][..SD], k, dl[j]) } }
+            for j in 0..SD { out[h * SD + j] = unsafe { dotg(&s[j * SD..][..SD], q) } * scale; }
+            let o = rms(&out[h * SD..(h + 1) * SD], nw);
+            for j in 0..SD { out[h * SD + j] = o[j] * silu(z[h * SD + j]); }
+        }
+        outs.push(out);
     }
-    cs.copy_within(8192.., 0); cs[2 * 8192..].copy_from_slice(&qkv);
-    for h in 0..HK { l2(&mut c[h * SD..(h + 1) * SD]); l2(&mut c[2048 + h * SD..2048 + (h + 1) * SD]); }
-    let mut out = vec![0f32; HV * SD];
-    let scale = 1.0 / (SD as f32).sqrt();
-    for h in 0..HV {
-        let ab = alpha[h] + dt[h];
-        let sp = if ab > 20.0 { ab } else { (1.0 + ab.exp()).ln() };
-        let g = (sp * a[h]).exp(); let b = sigm(beta[h]);
-        let (q, k, v) = (&c[(h % HK) * SD..][..SD], &c[2048 + (h % HK) * SD..][..SD], &c[4096 + h * SD..][..SD]);
-        let s = &mut st.ssm[il][h * SD * SD..(h + 1) * SD * SD]; // s[j*SD+i] = S[i][j]
-        s.iter_mut().for_each(|e| *e *= g);
-        let mut dl = [0f32; SD];
-        for j in 0..SD { let r = &s[j * SD..][..SD]; let mut sum = 0f32; for i in 0..SD { sum += r[i] * k[i]; } dl[j] = (v[j] - sum) * b; }
-        for j in 0..SD { let r = &mut s[j * SD..][..SD]; for i in 0..SD { r[i] += k[i] * dl[j]; } }
-        for j in 0..SD { let r = &s[j * SD..][..SD]; let mut sum = 0f32; for i in 0..SD { sum += r[i] * q[i]; } out[h * SD + j] = sum * scale; }
-        let o = rms(&out[h * SD..(h + 1) * SD], nw);
-        for j in 0..SD { out[h * SD + j] = o[j] * silu(z[h * SD + j]); }
-    }
-    mv(&m.l(il, "ssm_out.weight"), &out, tb)
+    mm(&m.l(il, "ssm_out.weight"), &outs, tb)
 }
 
-fn attn_layer(m: &M, il: usize, x: &[f32], pos: usize, st: &mut State, tb: &Tabs) -> Vec<f32> {
-    let qf = mv(&m.l(il, "attn_q.weight"), x, tb);              // per head: 256 q | 256 gate
-    let kf = mv(&m.l(il, "attn_k.weight"), x, tb);
-    let vf = mv(&m.l(il, "attn_v.weight"), x, tb);
+fn attn_layer(m: &M, il: usize, xs: &Cols, pos0: usize, st: &mut State, tb: &Tabs) -> Cols {
+    let qfs = mm(&m.l(il, "attn_q.weight"), xs, tb);            // per head: 256 q | 256 gate
+    let kfs = mm(&m.l(il, "attn_k.weight"), xs, tb);
+    let vfs = mm(&m.l(il, "attn_v.weight"), xs, tb);
     let (qn, kn) = (m.l(il, "attn_q_norm.weight"), m.l(il, "attn_k_norm.weight"));
     let theta_scale = 10000000f32.powf(-2.0 / NROT as f32);
-    let rope = |v: &mut [f32]| { let mut th = pos as f32; for i in 0..NROT / 2 { let (s, c) = th.sin_cos(); let (a, b) = (v[i], v[i + NROT / 2]); v[i] = a * c - b * s; v[i + NROT / 2] = a * s + b * c; th *= theta_scale; } };
-    let mut q = vec![0f32; NH * HD];
-    for h in 0..NH { let mut r = rms(&qf[h * 2 * HD..h * 2 * HD + HD], qn.f32s()); rope(&mut r); q[h * HD..(h + 1) * HD].copy_from_slice(&r); }
     let ai = il / 4;
-    for h in 0..NKV {
-        let mut r = rms(&kf[h * HD..(h + 1) * HD], kn.f32s()); rope(&mut r);
-        st.k[ai].extend(r.iter().map(|&v| f16r(v))); st.v[ai].extend(vf[h * HD..(h + 1) * HD].iter().map(|&v| f16r(v)));
+    let mut outs = Vec::with_capacity(xs.len());
+    for t in 0..xs.len() {
+        let (qf, kf, vf, pos) = (&qfs[t], &kfs[t], &vfs[t], pos0 + t);
+        let rope = |v: &mut [f32]| { let mut th = pos as f32; for i in 0..NROT / 2 { let (s, c) = th.sin_cos(); let (a, b) = (v[i], v[i + NROT / 2]); v[i] = a * c - b * s; v[i + NROT / 2] = a * s + b * c; th *= theta_scale; } };
+        let mut q = vec![0f32; NH * HD];
+        for h in 0..NH { let mut r = rms(&qf[h * 2 * HD..h * 2 * HD + HD], qn.f32s()); rope(&mut r); q[h * HD..(h + 1) * HD].copy_from_slice(&r); }
+        for h in 0..NKV {
+            let mut r = rms(&kf[h * HD..(h + 1) * HD], kn.f32s()); rope(&mut r);
+            st.k[ai].extend(r.iter().map(|&v| f16r(v))); st.v[ai].extend(vf[h * HD..(h + 1) * HD].iter().map(|&v| f16r(v)));
+        }
+        let n = pos + 1; let mut o = vec![0f32; NH * HD];
+        for h in 0..NH {
+            let kh = h / (NH / NKV);
+            let qh = &q[h * HD..(h + 1) * HD]; // tiled FA (ops.cpp:8741) keeps Q in F32; K/V come from the F16 cache
+            let sc: Vec<f32> = (0..n).map(|t| { let k = &st.k[ai][(t * NKV + kh) * HD..][..HD]; qh.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / 16.0 }).collect();
+            let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let e: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect(); let z: f32 = e.iter().sum();
+            for t in 0..n { let v = &st.v[ai][(t * NKV + kh) * HD..][..HD]; for j in 0..HD { o[h * HD + j] += e[t] / z * v[j]; } }
+            for j in 0..HD { o[h * HD + j] *= sigm(qf[h * 2 * HD + HD + j]); }
+        }
+        outs.push(o);
     }
-    let n = pos + 1; let mut o = vec![0f32; NH * HD];
-    for h in 0..NH {
-        let kh = h / (NH / NKV);
-        let qh = &q[h * HD..(h + 1) * HD]; // tiled FA (ops.cpp:8741) keeps Q in F32; K/V come from the F16 cache
-        let sc: Vec<f32> = (0..n).map(|t| { let k = &st.k[ai][(t * NKV + kh) * HD..][..HD]; qh.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / 16.0 }).collect();
-        let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        let e: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect(); let z: f32 = e.iter().sum();
-        for t in 0..n { let v = &st.v[ai][(t * NKV + kh) * HD..][..HD]; for j in 0..HD { o[h * HD + j] += e[t] / z * v[j]; } }
-        for j in 0..HD { o[h * HD + j] *= sigm(qf[h * 2 * HD + HD + j]); }
-    }
-    mv(&m.l(il, "attn_output.weight"), &o, tb)
+    mm(&m.l(il, "attn_output.weight"), &outs, tb)
 }
 
-fn moe(m: &M, il: usize, x: &[f32], tb: &Tabs) -> Vec<f32> {
-    let lg = mv(&m.l(il, "ffn_gate_inp.weight"), x, tb);
-    let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let e: Vec<f32> = lg.iter().map(|v| (v - mx).exp()).collect(); let z: f32 = e.iter().sum();
-    let p: Vec<f32> = e.iter().map(|v| v / z).collect();
-    let mut idx: Vec<usize> = (0..NE).collect(); idx.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap());
-    let top = &idx[..KE];
-    if std::env::var("ENG_TOPK").is_ok() { let mut t = top.to_vec(); t.sort(); eprintln!("TOPK {il} gap {:.2e} {}", p[idx[KE - 1]] - p[idx[KE]], t.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")); }
-    let ws: f32 = top.iter().map(|&i| p[i]).sum();
+/// Q9-11 pre-gate: router_{l+1} on rms(l_out_l) * post_attention_norm_{l+1} predicts the next layer's experts (recall@16 0.95);
+/// their weights are requested now so the read overlaps the next layer's attention/GDN compute. Numerics unchanged.
+fn pregate(m: &M, il: usize, xs: &Cols) {
+    let (r, pn) = (m.l(il, "ffn_gate_inp.weight"), m.l(il, "post_attention_norm.weight"));
     let (gt, ut, dt) = (m.l(il, "ffn_gate_exps.weight"), m.l(il, "ffn_up_exps.weight"), m.l(il, "ffn_down_exps.weight"));
-    let xq = q8k(x);
-    let outs: Vec<Vec<f32>> = std::thread::scope(|s| {
-        let hs: Vec<_> = top.iter().map(|&ei| { let xq = &xq; s.spawn(move || {
-            let (g, u, d) = (gt.sub(ei), ut.sub(ei), dt.sub(ei));
-            let (mut gv, mut uv) = (vec![0f32; FF], vec![0f32; FF]);
-            rows(&g, x, xq, &mut gv, 0, tb); rows(&u, x, xq, &mut uv, 0, tb);
-            let h: Vec<f32> = gv.iter().zip(&uv).map(|(&a, &b)| silu(a) * b).collect();
-            let hq = q8k(&h); let mut o = vec![0f32; D]; rows(&d, &h, &hq, &mut o, 0, tb); o }) }).collect();
+    let rw = r.f32s(); let mut want = [false; NE];
+    for x in xs { let h = rms(x, pn.f32s()); let lg: Vec<f32> = (0..NE).map(|e| rw[e * D..][..D].iter().zip(&h).map(|(a, b)| a * b).sum()).collect();
+        let mut idx: Vec<usize> = (0..NE).collect(); idx.select_nth_unstable_by(15, |&a, &b| lg[b].partial_cmp(&lg[a]).unwrap()); for &e in &idx[..16] { want[e] = true; } }
+    for e in (0..NE).filter(|&e| want[e]) { for w in [gt, ut, dt] { let s = w.sub(e); willneed(s.p, s.n1 * s.rb); } }
+}
+
+fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs) -> Cols {
+    let n = xs.len();
+    let lgs = mm(&m.l(il, "ffn_gate_inp.weight"), xs, tb);
+    let mut sel: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n);  // per token: (expert, weight) in top order
+    for lg in &lgs {
+        let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let e: Vec<f32> = lg.iter().map(|v| (v - mx).exp()).collect(); let z: f32 = e.iter().sum();
+        let p: Vec<f32> = e.iter().map(|v| v / z).collect();
+        let mut idx: Vec<usize> = (0..NE).collect(); idx.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap());
+        let top = &idx[..KE];
+        if std::env::var("ENG_TOPK").is_ok() { let mut t = top.to_vec(); t.sort(); eprintln!("TOPK {il} gap {:.2e} {}", p[idx[KE - 1]] - p[idx[KE]], t.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")); }
+        let ws: f32 = top.iter().map(|&i| p[i]).sum();
+        sel.push(top.iter().map(|&i| (i, p[i] / ws)).collect());
+    }
+    // expert -> list of (token, slot k)
+    let mut users: Vec<Vec<(usize, usize)>> = vec![Vec::new(); NE];
+    for (t, s) in sel.iter().enumerate() { for (k, &(e, _)) in s.iter().enumerate() { users[e].push((t, k)); } }
+    let work: Vec<usize> = (0..NE).filter(|&e| !users[e].is_empty()).collect();
+    let (gt, ut, dt) = (m.l(il, "ffn_gate_exps.weight"), m.l(il, "ffn_up_exps.weight"), m.l(il, "ffn_down_exps.weight"));
+    for &e in &work { for w in [gt, ut, dt] { let s = w.sub(e); willneed(s.p, s.n1 * s.rb); } }
+    let xq: Vec<Vec<u8>> = xs.iter().map(|x| q8k(x)).collect();
+    // per (token, slot): expert output; summed in slot order afterwards (same order as the single-token path)
+    let res: Vec<Vec<(usize, usize, Vec<f32>)>> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..NTH).map(|ti| { let (xq, users, work) = (&xq, &users, &work); s.spawn(move || {
+            let mut r = Vec::new();
+            for &e in work.iter().skip(ti).step_by(NTH) {
+                let u = &users[e];
+                let cx: Vec<Vec<f32>> = u.iter().map(|&(t, _)| xs[t].clone()).collect();
+                let cq: Vec<Vec<u8>> = u.iter().map(|&(t, _)| xq[t].clone()).collect();
+                let (g, up, d) = (gt.sub(e), ut.sub(e), dt.sub(e));
+                let gv = rows_n(&g, &cx, &cq, 0, FF, tb); let uv = rows_n(&up, &cx, &cq, 0, FF, tb);
+                let nc = u.len();
+                let hs: Vec<Vec<f32>> = (0..nc).map(|c| (0..FF).map(|r| silu(gv[r * nc + c]) * uv[r * nc + c]).collect()).collect();
+                let hq: Vec<Vec<u8>> = hs.iter().map(|h| q8k(h)).collect();
+                let o = rows_n(&d, &hs, &hq, 0, D, tb);
+                for (c, &(t, k)) in u.iter().enumerate() { r.push((t, k, (0..D).map(|j| o[j * nc + c]).collect())); }
+            }
+            r }) }).collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    let mut y = vec![0f32; D];
-    for (k, &ei) in top.iter().enumerate() { let w = p[ei] / ws; for j in 0..D { y[j] += outs[k][j] * w; } }
-    let g = mv(&m.l(il, "ffn_gate_shexp.weight"), x, tb); let u = mv(&m.l(il, "ffn_up_shexp.weight"), x, tb);
-    let h: Vec<f32> = g.iter().zip(&u).map(|(&a, &b)| silu(a) * b).collect();
-    let sh = mv(&m.l(il, "ffn_down_shexp.weight"), &h, tb);
-    let sg = sigm(m.l(il, "ffn_gate_inp_shexp.weight").f32s().iter().zip(x).map(|(a, b)| a * b).sum());
-    for j in 0..D { y[j] += sh[j] * sg; }
-    y
+    let mut slot: Vec<Vec<Vec<f32>>> = vec![vec![Vec::new(); KE]; n];
+    for r in res { for (t, k, v) in r { slot[t][k] = v; } }
+    let gs = mm(&m.l(il, "ffn_gate_shexp.weight"), xs, tb); let us = mm(&m.l(il, "ffn_up_shexp.weight"), xs, tb);
+    let hs: Cols = gs.iter().zip(&us).map(|(g, u)| g.iter().zip(u).map(|(&a, &b)| silu(a) * b).collect()).collect();
+    let shs = mm(&m.l(il, "ffn_down_shexp.weight"), &hs, tb);
+    let gi = m.l(il, "ffn_gate_inp_shexp.weight");
+    (0..n).map(|t| {
+        let mut y = vec![0f32; D];
+        for k in 0..KE { let w = sel[t][k].1; for j in 0..D { y[j] += slot[t][k][j] * w; } }
+        let sg = sigm(unsafe { dotg(gi.f32s(), &xs[t]) });
+        for j in 0..D { y[j] += shs[t][j] * sg; }
+        y
+    }).collect()
 }
 
 
@@ -250,22 +355,23 @@ impl Engine {
         let tb = Tabs { g3: iqtables::IQ3XXS_GRID, sg: std::array::from_fn(|k| (0..8).fold(0u64, |a, j| a | (if (ks[k] >> j) & 1 == 1 { 0xFFu64 } else { 0x01 }) << (8 * j))) };
         Engine { m: M { t }, tb, n_vocab }
     }
-    /// one token at position st.pos; returns logits; dump(il, residual) after each layer
-    pub fn step(&self, tok: u32, st: &mut State, dump: &mut dyn FnMut(usize, &[f32])) -> Vec<f32> {
+    /// tokens at positions st.pos.. in one batch (prompt prefill); returns the logits of the last token; dump(t, il, residual)
+    pub fn eval(&self, toks: &[u32], st: &mut State, dump: &mut dyn FnMut(usize, usize, &[f32])) -> Vec<f32> {
         let (m, tb, pos) = (&self.m, &self.tb, st.pos);
         let emb = m.g("token_embd.weight");
-        let mut x = vec![0f32; D];
-        for b in 0..D / 256 { deq_q6k(unsafe { emb.row(tok as usize).add(b * 210) }, &mut x[b * 256..(b + 1) * 256]); }
+        let mut xs: Cols = toks.iter().map(|&tok| { let mut x = vec![0f32; D];
+            for b in 0..D / 256 { deq_q6k(unsafe { emb.row(tok as usize).add(b * 210) }, &mut x[b * 256..(b + 1) * 256]); } x }).collect();
         for il in 0..NL {
-            let h = rms(&x, m.l(il, "attn_norm.weight").f32s());
-            let a = if (il + 1) % 4 != 0 { delta_layer(m, il, &h, st, tb) } else { attn_layer(m, il, &h, pos, st, tb) };
-            for j in 0..D { x[j] += a[j]; }
-            let h = rms(&x, m.l(il, "post_attention_norm.weight").f32s());
-            let f = moe(m, il, &h, tb);
-            for j in 0..D { x[j] += f[j]; }
-            dump(il, &x);
+            let an = m.l(il, "attn_norm.weight"); let hs: Cols = xs.iter().map(|x| rms(x, an.f32s())).collect();
+            let a = if (il + 1) % 4 != 0 { delta_layer(m, il, &hs, st, tb) } else { attn_layer(m, il, &hs, pos, st, tb) };
+            for (x, a) in xs.iter_mut().zip(&a) { for j in 0..D { x[j] += a[j]; } }
+            let pn = m.l(il, "post_attention_norm.weight"); let hs: Cols = xs.iter().map(|x| rms(x, pn.f32s())).collect();
+            let f = moe(m, il, &hs, tb);
+            for (t, (x, f)) in xs.iter_mut().zip(&f).enumerate() { for j in 0..D { x[j] += f[j]; } dump(t, il, x); }
+            if il + 1 < NL && std::env::var("ENG_PREGATE").is_ok() { pregate(m, il + 1, &xs); } // opt-in: with 32-token batches it read 8 GB vs 3.6 GB (cache thrash, E1-3)
         }
-        st.pos += 1;
-        mv(&m.g("output.weight"), &rms(&x, m.g("output_norm.weight").f32s()), tb)
+        st.pos += toks.len();
+        mv(&m.g("output.weight"), &rms(xs.last().unwrap(), m.g("output_norm.weight").f32s()), tb)
     }
+    pub fn step(&self, tok: u32, st: &mut State, dump: &mut dyn FnMut(usize, &[f32])) -> Vec<f32> { self.eval(&[tok], st, &mut |_, il, x| dump(il, x)) }
 }
