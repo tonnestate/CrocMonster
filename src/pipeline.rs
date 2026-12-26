@@ -18,11 +18,16 @@ pub const SYNTAX: &str = "Notation: eine Zeile pro Schritt, name = Ausdruck; Aus
 pub const EX1: &str = "Beispiel: \"Ein Heft kostet 3 Euro, ein Stift 2 Euro. Tom kauft 4 Hefte und 5 Stifte.\" -> hefte = 4*3; stifte = 5*2; answer = hefte + stifte";
 pub const EX2: &str = "Lege zuerst jede gegebene Größe als eigenen Namen an, dann die Rechenschritte. Beispiel: \"Ein Zug fährt 2 Stunden mit 60 km/h und danach 3 Stunden mit 40 km/h.\" -> t1 = 2; v1 = 60; t2 = 3; v2 = 40; s1 = t1*v1; s2 = t2*v2; answer = s1 + s2";
 
+/// Q13-13 experiment switch CROC_SHORT=1: ask for short names (fewer decode tokens; names carry no meaning for the verifier).
+pub const SHORT: &str = "Verwende kurze Namen mit höchstens drei Zeichen (z. B. a, b, p1). ";
+fn short() -> &'static str {
+    if std::env::var("CROC_SHORT").as_deref() == Ok("1") { SHORT } else { "" }
+}
 pub fn prompt_f1(text: &str) -> String {
-    format!("{text} {SYNTAX} {EX1}")
+    format!("{text} {SYNTAX} {}{EX1}", short())
 }
 pub fn prompt_f2(text: &str) -> String {
-    format!("{text} {SYNTAX} {EX2}")
+    format!("{text} {SYNTAX} {}{EX2}", short())
 }
 pub const EX3: &str = "Ordne jeder Zahl im Text zuerst ihre Bedeutung zu (Menge, Preis, Dauer, Anteil); Zahlen, die für die Frage keine Rolle spielen, lässt du weg. Ist die gesuchte Größe nur über eine Beziehung bestimmt, schreibe name = solve(linke Seite == rechte Seite), wobei name in der Gleichung vorkommt. Beispiel: \"Von 100 Euro werden 4 gleich teure Einkäufe bezahlt und 15 Euro Trinkgeld gegeben; die Geldbörse ist 3 Jahre alt. Danach sind noch 25 Euro übrig. Was kostet ein Einkauf?\" -> start = 100; anzahl = 4; trinkgeld = 15; rest = 25; einkauf = solve(start - anzahl*einkauf - trinkgeld == rest); answer = einkauf";
 /// Tie-break (Q13-5): asked only when F1/F2 are not accepted.
