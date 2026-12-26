@@ -352,12 +352,12 @@ unsafe impl Send for ABuf {} unsafe impl Sync for ABuf {}
 impl ABuf { fn new(n: usize) -> ABuf { ABuf { p: unsafe { std::alloc::alloc(std::alloc::Layout::from_size_align(n, 4096).unwrap()) }, n } } }
 impl Drop for ABuf { fn drop(&mut self) { unsafe { std::alloc::dealloc(self.p, std::alloc::Layout::from_size_align(self.n, 4096).unwrap()) } } }
 struct Entry { buf: ABuf, t: [T; 3], last: u64 }
-pub struct ECache { f: std::fs::File, cap: usize, pub used: usize, map: HashMap<(usize, usize), Entry>, clock: u64, pub hits: u64, pub misses: u64, pub read_s: f64, pub pf: u64, pub pf_s: f64 }
+pub struct ECache { f: std::fs::File, cap: usize, pub used: usize, map: HashMap<(usize, usize), Entry>, clock: u64, pub hits: u64, pub misses: u64, pub read_s: f64, pub pf: u64, pub pf_s: f64, free: Vec<ABuf> }
 impl ECache {
     fn open(path: &str, cap: usize) -> ECache {
         use std::os::unix::fs::OpenOptionsExt;
         let f = std::fs::OpenOptions::new().read(true).custom_flags(0o40000 /* O_DIRECT */).open(path).unwrap();
-        ECache { f, cap, used: 0, map: HashMap::new(), clock: 0, hits: 0, misses: 0, read_s: 0.0, pf: 0, pf_s: 0.0 }
+        ECache { f, cap, used: 0, map: HashMap::new(), clock: 0, hits: 0, misses: 0, read_s: 0.0, pf: 0, pf_s: 0.0, free: Vec::new() }
     }
     /// make experts `es` of layer il resident; ts = [gate, up, down] tensors (mmap views), base = mmap start
     /// pf = speculative prefetch (pre-gate prediction, runs while the next layer's mixer computes): own counters, no hit/miss stats
@@ -373,13 +373,19 @@ impl ECache {
         let need: usize = miss.iter().map(|&e| ranges(e).iter().map(|r| r.2).sum::<usize>()).sum();
         while self.used + need > self.cap && !self.map.is_empty() { // evict least recently used (never the current layer's set: they carry clock now)
             let (&k, _) = self.map.iter().filter(|(_, v)| v.last < self.clock).min_by_key(|(_, v)| v.last).unwrap_or_else(|| self.map.iter().next().unwrap());
-            let v = self.map.remove(&k).unwrap(); self.used -= v.buf.n;
+            let v = self.map.remove(&k).unwrap(); self.used -= v.buf.n; self.free.push(v.buf);
         }
+        // reuse evicted buffers of the same size (fresh allocations cost page faults + clear_page, E1-8)
+        let mut jobs: Vec<(usize, ABuf)> = miss.iter().map(|&e| { let n: usize = ranges(e).iter().map(|x| x.2).sum();
+            let b = match self.free.iter().position(|b| b.n == n) { Some(i) => self.free.swap_remove(i), None => ABuf::new(n) }; (e, b) }).collect();
+        self.free.truncate(8);
+        let mut groups: Vec<Vec<(usize, ABuf)>> = Vec::new(); let gsz = jobs.len().div_ceil(8);
+        while !jobs.is_empty() { let rest = jobs.split_off(gsz.min(jobs.len())); groups.push(std::mem::replace(&mut jobs, rest)); }
         let f = &self.f;
         let loaded: Vec<(usize, Entry)> = std::thread::scope(|s| {
-            let hs: Vec<_> = miss.chunks(miss.len().div_ceil(8)).map(|ch| s.spawn(move || ch.iter().map(|&e| {
+            let hs: Vec<_> = groups.into_iter().map(|ch| s.spawn(move || ch.into_iter().map(|(e, buf)| {
                 use std::os::unix::fs::FileExt;
-                let r = ranges(e); let buf = ABuf::new(r.iter().map(|x| x.2).sum());
+                let r = ranges(e);
                 let mut at = 0; let mut t = [r[0].3; 3];
                 for (k, &(a, inner, len, s)) in r.iter().enumerate() {
                     let dst = unsafe { std::slice::from_raw_parts_mut(buf.p.add(at), len) };
