@@ -373,6 +373,7 @@ fn main() {
         Some("single") => single(&a[2..]),
         Some("units") => units_eval(&a[2..]),
         Some("typo") => typo_eval(&a[2..]),
+        Some("resample") => resample_eval(&a[2..]),
         Some("tiebreak") => tiebreak(&a[2], &a[3..]),
         Some("holdout") => holdout(u64::from_str_radix(a[2].trim_start_matches("0x"), 16).unwrap(), &a[3]),
         _ => eprintln!("usage: q10b gen | q10b score tasks.tsv answers.tsv capdir"),
@@ -602,6 +603,36 @@ fn single(files: &[String]) {
         }
     }
     for (arm, e) in &stat { println!("# {arm}: rule right {} wrong {} | not rule right {} wrong {}", e[0], e[1], e[2], e[3]); }
+}
+
+/// Q13-17: of the dual-accepted answers, how many have F1/F2 templates that differ as functions
+/// (agreement only at the stated numbers, ADMITOR Theorem 1 transfer), split by correctness.
+fn resample_eval(files: &[String]) {
+    use crocmonster::formal::{equivalent, numbers};
+    use crocmonster::pipeline::{accepts, formalize};
+    let mut t: HashMap<&str, u32> = HashMap::new();
+    for pair in files.chunks(2) {
+        let ans: HashMap<(String, String), String> = std::fs::read_to_string(&pair[1]).unwrap().lines()
+            .filter_map(|l| { let c: Vec<&str> = l.split('\t').collect(); (c.len() >= 4).then(|| ((c[0].into(), c[1].into()), c[c.len() - 1].into())) })
+            .collect();
+        for l in std::fs::read_to_string(&pair[0]).unwrap().lines() {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f[2] != "A1" { continue; }
+            let text = f[3].trim_end_matches(" Antworte nur mit der Zahl.");
+            let Ok(gold) = f[4].parse::<i128>() else { continue };
+            let (Some(a1), Some(a2)) = (ans.get(&(f[0].to_string(), "F1".into())), ans.get(&(f[0].to_string(), "F2".into()))) else { continue };
+            let (x1, x2) = (formalize(text, a1), formalize(text, a2));
+            if !accepts(&x1, &x2) { continue; }
+            let right = x1.value.and_then(|q| q.integer()) == Some(gold);
+            let k = match (&x1.tpl, &x2.tpl) {
+                (Some(p), Some(q)) => if equivalent(p, q, numbers(text).len(), 8) { "equivalent" } else { println!("differ {} right={right}", f[0]); "DIFFER" },
+                _ => "no-template",
+            };
+            *t.entry(if right { k } else { match k { "equivalent" => "WRONG equivalent", "DIFFER" => "WRONG DIFFER", _ => "WRONG no-template" } }).or_default() += 1;
+        }
+    }
+    let mut v: Vec<_> = t.into_iter().collect(); v.sort();
+    for (k, n) in v { println!("# dual-accepted {k}: {n}"); }
 }
 
 /// Q13-15: how many failed formalizations are repaired by renaming an undefined name to the unique
