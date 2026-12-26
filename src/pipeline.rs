@@ -24,6 +24,11 @@ pub fn prompt_f1(text: &str) -> String {
 pub fn prompt_f2(text: &str) -> String {
     format!("{text} {SYNTAX} {EX2}")
 }
+pub const EX3: &str = "Ordne jeder Zahl im Text zuerst ihre Bedeutung zu (Menge, Preis, Dauer, Anteil); Zahlen, die für die Frage keine Rolle spielen, lässt du weg. Beispiel: \"Ein Becken mit 500 Litern verliert 8 Minuten lang je 20 Liter pro Minute; die Pumpe ist 4 Jahre alt. Dann werden 50 Liter nachgefüllt.\" -> becken = 500; rate = 20; dauer = 8; verlust = rate*dauer; nachfuellung = 50; answer = becken - verlust + nachfuellung";
+/// Tie-break (Q13-5): asked only when F1/F2 are not accepted.
+pub fn prompt_f3(text: &str) -> String {
+    format!("{text} {SYNTAX} {EX3}")
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
@@ -130,15 +135,22 @@ impl Solver {
         }
         let (x1, x2) = (formalize(text, &model(&prompt_f1(text))), formalize(text, &model(&prompt_f2(text))));
         let slots = nums.len();
-        let ok = accepts(&x1, &x2);
+        // Q13-5: on disagreement a third formalization may complete an agreeing pair (same accepts() rule)
+        let x3 = (!accepts(&x1, &x2)).then(|| formalize(text, &model(&prompt_f3(text))));
+        let calls = if x3.is_some() { 3 } else { 2 };
+        let value = if accepts(&x1, &x2) { x1.value } else {
+            let x3 = x3.as_ref().unwrap();
+            [(&x1, x3), (x3, &x1), (&x2, x3), (x3, &x2)].into_iter().find(|(a, b)| accepts(a, b)).and_then(|(a, _)| a.value)
+        };
+        let ok = value.is_some();
         if !self.pool.contains_key(&sk) {
             let p = load_pool(&mut self.cap, &sk);
             self.pool.insert(sk.clone(), p);
         }
         let pool = self.pool.get_mut(&sk).unwrap();
         let before = pool.len();
-        'acc: for x in [&x1, &x2] {
-            if let (Some(t), true) = (&x.tpl, (x.covered || ok) && x.value.is_some()) {
+        'acc: for x in [Some(&x1), Some(&x2), x3.as_ref()].into_iter().flatten() {
+            if let (Some(t), true) = (&x.tpl, (x.covered || (ok && x.value == value)) && x.value.is_some()) {
                 let agree: Vec<&Vec<Q>> = pool.iter().filter(|(old, _)| equivalent(old, t, slots, 8)).map(|(_, n)| n).collect();
                 if !agree.is_empty() {
                     let guards: String = unread(t, slots).into_iter()
@@ -155,9 +167,9 @@ impl Solver {
             save_pool(&mut self.cap, &sk, &p);
         }
         if ok {
-            (x1.value, Source::Model { calls: 2 })
+            (value, Source::Model { calls })
         } else {
-            (None, Source::Abstain { calls: 2 })
+            (None, Source::Abstain { calls })
         }
     }
 }
@@ -237,9 +249,25 @@ mod tests {
         let mut never = |_: &str| -> String { panic!("model called for a known structure") };
         let (v, src) = s.answer("Betrag 300 Euro, 2 Jahre, 10 Prozent.", &mut never);
         assert_eq!((v.and_then(|q| q.integer()), src), (Some(363), Source::Capability));
-        // n = 3 differs from the guarded value: no capability answer, the model is asked (here: abstains)
+        // n = 3 differs from the guarded value: no capability answer, the model is asked (here: abstains after the tie-break call)
         let (v, src) = s.answer("Betrag 200 Euro, 3 Jahre, 10 Prozent.", &mut |_| String::new());
-        assert_eq!((v, src), (None, Source::Abstain { calls: 2 }));
+        assert_eq!((v, src), (None, Source::Abstain { calls: 3 }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn third_formalization_breaks_a_tie_but_not_a_three_way_split() {
+        let dir = std::env::temp_dir().join(format!("croc_tie_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Solver::open(dir.to_str().unwrap()).unwrap();
+        // F1 misreads, F2 and F3 agree (Q13-5 f28i0 pattern)
+        let mut m = |p: &str| if p.contains("Lege zuerst") || p.contains("Ordne jeder") { "a = 6; b = 2; answer = a*b".into() } else { "answer = 6/2".to_string() };
+        let (v, src) = s.answer("6 Kisten zu je 2 Flaschen.", &mut m);
+        assert_eq!((v.and_then(|q| q.integer()), src), (Some(12), Source::Model { calls: 3 }));
+        // all three differ: abstain
+        let mut m3 = |p: &str| if p.contains("Lege zuerst") { "answer = 7*3".into() } else if p.contains("Ordne jeder") { "answer = 7-3".into() } else { "answer = 7+3".to_string() };
+        let (v, src) = s.answer("7 Kisten mit 3 Flaschen.", &mut m3);
+        assert_eq!((v, src), (None, Source::Abstain { calls: 3 }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

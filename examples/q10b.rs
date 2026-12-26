@@ -368,6 +368,7 @@ fn main() {
         Some("gen7") => gen(30..36, 0x7c13a3d1e5b70f29),
         Some("extract") => extract(&a[2], &a[3]),
         Some("score") => score(&a[2], &a[3], &a[4]),
+        Some("tiebreak") => tiebreak(&a[2], &a[3..]),
         Some("holdout") => holdout(u64::from_str_radix(a[2].trim_start_matches("0x"), 16).unwrap(), &a[3]),
         _ => eprintln!("usage: q10b gen | q10b score tasks.tsv answers.tsv capdir"),
     }
@@ -515,4 +516,36 @@ fn extract(tasks: &str, answers: &str) {
         let (ah, as_) = score(&|r| r.2);
         println!("family {family}: n {n}, A1 answered {answered}, correct {correct} | gold best {gh}/{n} {gs} | A1 best {ah}/{n} {as_} | expressions {}", seen.len());
     }
+}
+
+/// Q13-5: on tasks where F1/F2 are not accepted, does a third formalization F3 complete an agreeing pair?
+/// answers files: id arm seconds answer (later files override earlier rows).
+fn tiebreak(tasks: &str, answers: &[String]) {
+    use crocmonster::pipeline::{accepts, formalize};
+    let mut ans: HashMap<(String, String), String> = HashMap::new();
+    for f in answers {
+        for l in std::fs::read_to_string(f).unwrap().lines() {
+            let c: Vec<&str> = l.split('\t').collect();
+            if c.len() >= 4 { ans.insert((c[0].into(), c[1].into()), c[c.len() - 1].into()); }
+        }
+    }
+    let (mut rec, mut wrong, mut n) = (0, 0, 0);
+    for l in std::fs::read_to_string(tasks).unwrap().lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f[2] != "A1" { continue; }
+        let text = f[3].trim_end_matches(" Antworte nur mit der Zahl.");
+        let gold: i64 = f[4].parse().unwrap();
+        let x = |arm: &str| formalize(text, ans.get(&(f[0].to_string(), arm.to_string())).map_or("", |s| s.as_str()));
+        let (x1, x2, x3) = (x("F1"), x("F2"), x("F3"));
+        n += 1;
+        let old = accepts(&x1, &x2);
+        let pair = [(&x1, &x3), (&x3, &x1), (&x2, &x3), (&x3, &x2)].into_iter().find(|(a, b)| accepts(a, b));
+        let v = if old { x1.value } else { pair.and_then(|(a, _)| a.value) };
+        let ok = v.and_then(|q| q.integer()) == Some(gold as i128);
+        if !old && v.is_some() { if ok { rec += 1 } else { wrong += 1 } }
+        let show = |x: &crocmonster::pipeline::Formalized| x.value.map_or("-".into(), |q| q.to_string());
+        println!("{}\tgold {gold}\tF1 {} F2 {} F3 {}\told {old}\tnew {}\t{}", f[0], show(&x1), show(&x2), show(&x3),
+            v.map_or("ABSTAIN".into(), |q| q.to_string()), if v.is_none() { "-" } else if ok { "OK" } else { "WRONG" });
+    }
+    println!("# tiebreak: {n} tasks, recovered correct {rec}, recovered wrong {wrong}");
 }
