@@ -220,7 +220,7 @@ fn tokens(s: &str) -> Option<Vec<Tok>> {
         let ch = c[i];
         i += 1;
         out.push(match ch {
-            ' ' | '\t' | ';' | '.' => continue,
+            ' ' | '\t' | '\n' | '\r' | ';' | '.' => continue,
             '(' | '[' => Tok::Open,
             ')' | ']' => Tok::Close,
             ',' => Tok::Comma,
@@ -739,6 +739,14 @@ mod tests {
         // Q13-5 f3i0 F3 (dead junk line `schalter = {..}` included)
         let p = Program::parse("schalter = {a,b,c,d,e}; b1 = or(b,d); b2 = one(c,d,a); b3 = one(c,e,a); n = count[a,b,c,d,e]{b1 and b2 and b3}; answer = 88 + n*3*27").unwrap();
         let q = Program::parse("n = count[a,b,c,d,e]{or(b,d) one(c,d,a) one(c,e,a)}; answer = 88 + n*3*27").unwrap();
+        assert_eq!(p.eval().map(|v| v.0), q.eval().map(|v| v.0));
+        assert!(p.eval().is_some());
+    }
+
+    #[test]
+    fn count_body_may_span_lines() {
+        let p = Program::parse("n = count[a,b,c,d,e]{\n  (b or d) and\n  one(c, d, a) and\n  one(c, e, a)\n}\nanswer = n").unwrap();
+        let q = Program::parse("n = count[a,b,c,d,e]{or(b,d) one(c,d,a) one(c,e,a)}; answer = n").unwrap();
         assert_eq!(p.eval().map(|v| v.0), q.eval().map(|v| v.0));
         assert!(p.eval().is_some());
     }
