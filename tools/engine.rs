@@ -19,7 +19,7 @@ const NH: usize = 16; const NKV: usize = 2; const HD: usize = 256; const NROT: u
 const EPS: f32 = 1e-6; const NTH: usize = 4;
 const KV_IQ4: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
-extern "C" { fn mmap(a: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; fn madvise(a: *mut u8, len: usize, adv: i32) -> i32; }
+extern "C" { fn mmap(a: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8; fn madvise(a: *mut u8, len: usize, adv: i32) -> i32; fn munmap(a: *mut u8, len: usize) -> i32; }
 /// MADV_WILLNEED on the pages of [p, p+len): asynchronous read-ahead of expert weights as soon as the router has chosen them
 fn willneed(p: *const u8, len: usize) { let a = (p as usize) & !4095; unsafe { madvise(a as *mut u8, len + (p as usize - a), 3); } }
 
@@ -358,8 +358,9 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
 // Page faults on the mmap read 0.29 GB/s (Q9-20 calibration); 1 MiB direct reads measured 0.7-0.8 GB/s per stream, ~3.4 GB/s with 4 streams.
 struct ABuf { p: *mut u8, n: usize }
 unsafe impl Send for ABuf {} unsafe impl Sync for ABuf {}
-impl ABuf { fn new(n: usize) -> ABuf { ABuf { p: unsafe { std::alloc::alloc(std::alloc::Layout::from_size_align(n, 4096).unwrap()) }, n } } }
-impl Drop for ABuf { fn drop(&mut self) { unsafe { std::alloc::dealloc(self.p, std::alloc::Layout::from_size_align(self.n, 4096).unwrap()) } } }
+// anonymous mmap per buffer (E1-12): heap allocation from 8 loader threads fragmented glibc arenas, anon RSS 6.28 GB > 6G cap (OOM) with a 4.7 GB budget
+impl ABuf { fn new(n: usize) -> ABuf { let p = unsafe { mmap(std::ptr::null_mut(), n, 3, 0x22, -1, 0) }; assert!(p as isize != -1, "mmap anon"); ABuf { p, n } } }
+impl Drop for ABuf { fn drop(&mut self) { unsafe { munmap(self.p, self.n); } } }
 struct Entry { buf: ABuf, t: [T; 3], last: u64 }
 pub struct ECache { f: std::fs::File, cap: usize, pub used: usize, map: HashMap<(usize, usize), Entry>, clock: u64, pub hits: u64, pub misses: u64, pub read_s: f64, pub pf: u64, pub pf_s: f64, free: Vec<ABuf> }
 impl ECache {
