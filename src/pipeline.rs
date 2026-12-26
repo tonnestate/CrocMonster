@@ -77,6 +77,28 @@ fn unread(tpl: &str, slots: usize) -> Vec<usize> {
     }).collect()
 }
 
+/// Unconfirmed candidate templates of a skeleton, persisted in the store under the class text `skeleton#cand`
+/// (records separated by U+1E, fields by U+1F: text numbers as num/den, template), so a later process can confirm
+/// them (Q13-3: one croc CLI process per task lost every candidate). Keeps the newest 8 per skeleton.
+fn load_pool(cap: &mut Capabilities, sk: &str) -> Vec<(String, Vec<Q>)> {
+    let Some((p, _)) = cap.get_text(&format!("{sk}#cand")) else { return Vec::new() };
+    p.split('\u{1e}').filter_map(|r| {
+        let (n, t) = r.split_once('\u{1f}')?;
+        let nums = n.split(',').filter(|x| !x.is_empty()).map(|q| {
+            let (a, b) = q.split_once('/')?;
+            Some(Q { num: a.parse().ok()?, den: b.parse().ok()? })
+        }).collect::<Option<Vec<Q>>>()?;
+        Some((t.to_string(), nums))
+    }).collect()
+}
+
+fn save_pool(cap: &mut Capabilities, sk: &str, pool: &[(String, Vec<Q>)]) {
+    let recs: Vec<String> = pool.iter().rev().take(8).rev()
+        .map(|(t, n)| format!("{}\u{1f}{t}", n.iter().map(|q| format!("{}/{}", q.num, q.den)).collect::<Vec<_>>().join(",")))
+        .collect();
+    let _ = cap.put_text(&format!("{sk}#cand"), &recs.join("\u{1e}"), "crocformal-cand", "unconfirmed checked formalizations");
+}
+
 /// Guard lines `#guard j num den` (prefix of the stored payload) and the template after them.
 fn split_guards(payload: &str) -> (Vec<(usize, Q)>, &str) {
     let mut g = Vec::new();
@@ -109,7 +131,12 @@ impl Solver {
         let (x1, x2) = (formalize(text, &model(&prompt_f1(text))), formalize(text, &model(&prompt_f2(text))));
         let slots = nums.len();
         let ok = accepts(&x1, &x2);
-        let pool = self.pool.entry(sk.clone()).or_default();
+        if !self.pool.contains_key(&sk) {
+            let p = load_pool(&mut self.cap, &sk);
+            self.pool.insert(sk.clone(), p);
+        }
+        let pool = self.pool.get_mut(&sk).unwrap();
+        let before = pool.len();
         'acc: for x in [&x1, &x2] {
             if let (Some(t), true) = (&x.tpl, (x.covered || ok) && x.value.is_some()) {
                 let agree: Vec<&Vec<Q>> = pool.iter().filter(|(old, _)| equivalent(old, t, slots, 8)).map(|(_, n)| n).collect();
@@ -122,6 +149,10 @@ impl Solver {
                 }
                 pool.push((t.clone(), nums.clone()));
             }
+        }
+        if pool.len() != before {
+            let p = pool.clone();
+            save_pool(&mut self.cap, &sk, &p);
         }
         if ok {
             (x1.value, Source::Model { calls: 2 })
@@ -159,6 +190,34 @@ mod tests {
         let mut never = |_: &str| -> String { panic!("model called for a known structure") };
         let (v, src) = s.answer(t2, &mut never);
         assert_eq!((v.and_then(|q| q.integer()), src), (Some(144), Source::Capability));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn candidates_survive_a_restart_and_confirm_a_distractor() {
+        let dir = std::env::temp_dir().join(format!("croc-pipeline-c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // F1 and F2 differ in form but agree in value; both ignore the age (distractor), so no template from one
+        // instance alone unless the forms are equivalent: here only F1 is checked-covered-free, F2 uses another form.
+        let mut model = |p: &str| -> String {
+            let n = numbers(p);
+            let (a, b) = (n[0].integer().unwrap(), n[2].integer().unwrap());
+            if p.contains("Lege zuerst") { format!("x = {a}; y = {b}; answer = x*y") } else { format!("answer = {a}*{b}") }
+        };
+        let t = |a: i64, age: i64, b: i64| format!("Eine Kiste wiegt {a} kg, der Fahrer ist {age} Jahre alt, es gibt {b} Kisten.");
+        {
+            let mut s = Solver::open(dir.to_str().unwrap()).unwrap();
+            assert_eq!(s.answer(&t(3, 40, 7), &mut model).0.and_then(|q| q.integer()), Some(21));
+        }
+        // new process, other age: confirms across instances, the age is a distractor -> no guard
+        {
+            let mut s = Solver::open(dir.to_str().unwrap()).unwrap();
+            assert_eq!(s.answer(&t(5, 33, 6), &mut model).0.and_then(|q| q.integer()), Some(30));
+        }
+        let mut s = Solver::open(dir.to_str().unwrap()).unwrap();
+        let mut never = |_: &str| -> String { panic!("model called for a known structure") };
+        let (v, src) = s.answer(&t(4, 51, 9), &mut never);
+        assert_eq!((v.and_then(|q| q.integer()), src), (Some(36), Source::Capability));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
