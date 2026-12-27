@@ -523,6 +523,11 @@ impl Engine {
             ta += t0.elapsed().as_secs_f64(); let t0 = std::time::Instant::now();
             for (x, a) in xs.iter_mut().zip(&a) { for j in 0..D { x[j] += a[j]; } }
             let pn = m.l(il, "post_attention_norm.weight"); let hs: Cols = xs.iter().map(|x| rms(x, pn.f32s())).collect();
+            // E1-32: ENG_HDUMP=il appends the MoE inputs of layer il (f32 x 2048 per token) to ENG_HDUMP_F, for GPTQ Hessians
+            if let Ok(hv) = std::env::var("ENG_HDUMP") { if hv == "all" || hv.parse::<usize>().ok() == Some(il) { use std::io::Write;
+                let fname = std::env::var("ENG_HDUMP_F").unwrap_or("hdump.{il}.f32".into()).replace("{il}", &il.to_string());
+                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(fname).unwrap();
+                for h in &hs { f.write_all(unsafe { std::slice::from_raw_parts(h.as_ptr() as *const u8, h.len() * 4) }).unwrap(); } } }
             if let Some(h) = pfh.take() { let tj = std::time::Instant::now(); h.join().unwrap(); tw += tj.elapsed().as_secs_f64(); }
             let f = moe(m, il, &hs, tb, self.ec.as_ref().map(|c| (c, self.base)));
             tm += t0.elapsed().as_secs_f64();
