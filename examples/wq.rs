@@ -150,7 +150,7 @@ fn gptq_mode(a: &[String]) {
         for (x, &g) in rows.iter().zip(ws) { let g2 = (g * g) as f64; for i in 0..n { let xi = x[i] as f64 * g2; for j in 0..=i { h[i * n + j] += xi * x[j] as f64; } } }
         for i in 0..n { for j in 0..i { h[j * n + i] = h[i * n + j]; } } h };
     let (tg, bg) = get(&format!("blk.{il}.ffn_gate_exps.weight")); let (tu, bu) = get(&format!("blk.{il}.ffn_up_exps.weight")); let (tdn, bdn) = get(&format!("blk.{il}.ffn_down_exps.weight"));
-    let mut tot = [[0f64; 7]; 3]; let mut otot = [0f64; 11]; let dmp: f64 = std::env::var("WQ_DAMP").ok().and_then(|v| v.parse().ok()).unwrap_or(0.01); let mut oden = 0f64; let lut = iq3s_lut(); let mut den = [0f64; 3];
+    let mut tot = [[0f64; 7]; 3]; let mut otot = [0f64; 11]; let dmp: f64 = envf("WQ_DAMP", 1.0); let shr: f64 = std::env::var("WQ_SHRINK").ok().and_then(|v| v.parse().ok()).unwrap_or(0.); let mut oden = 0f64; let lut = iq3s_lut(); let mut den = [0f64; 3];
     for &e in order.iter().step_by(256 / ne).take(ne) { // spread over the token-count ranking (frequent ... rare experts)
         let (tr, ev): (Vec<_>, Vec<_>) = routed[e].iter().partition(|&&(t, _)| t < ntr);
         let xs = |v: &[&(usize, f32)]| -> (Vec<Vec<f32>>, Vec<f32>) { (v.iter().map(|&&(t, _)| hd[t * d..(t + 1) * d].to_vec()).collect(), v.iter().map(|&&(_, g)| g).collect()) };
@@ -165,7 +165,7 @@ fn gptq_mode(a: &[String]) {
         for (k, (w, ty, b, n, r, ht, he)) in [(&wg, tg, &bg, d, 512usize, &htr, &hev), (&wu, tu, &bu, d, 512, &htr, &hev), (&wd, tdn, &bdn, 512, 2048, &hdtr, &hdev)].into_iter().enumerate() {
             let rb = rowbytes(ty, n); let bb = b(e, r, rb); let qu: Vec<f32> = (0..r).flat_map(|i| deq_row(ty, &bb[i * rb..(i + 1) * rb], n)).collect();
             let imp: Vec<f32> = (0..n).map(|i| ht[i * n + i] as f32 + 1e-8).collect(); let qr: Vec<f32> = w.chunks(n).flat_map(|x| rtn_iq4(x, &imp)).collect();
-            let mut hh = ht.to_vec(); damp(&mut hh, n, dmp); let uu = hinv_upper(&hh, n); let mut wc = w.to_vec(); let mut pkg = gptq_pack(&mut wc, r, n, &uu, &imp); let qg: Vec<f32> = pkg.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect(); let trq = std::time::Instant::now(); requant_iq4(&mut pkg, w, r, n, &hh, std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4)); let qrq: Vec<f32> = pkg.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect(); let mut pao = gptq_pack_ao(w, r, n, &hh, &imp); requant_iq4(&mut pao, w, r, n, &hh, std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4)); let qao: Vec<f32> = pao.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect(); eprintln!("rq {:.1}s", trq.elapsed().as_secs_f64());
+            let mut hh = ht.to_vec(); shrink(&mut hh, n, shr); damp(&mut hh, n, dmp); let uu = hinv_upper(&hh, n); let mut wc = w.to_vec(); let mut pkg = gptq_pack(&mut wc, r, n, &uu, &imp); let qg: Vec<f32> = pkg.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect(); let trq = std::time::Instant::now(); requant_iq4(&mut pkg, w, r, n, &hh, std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4)); let qrq: Vec<f32> = pkg.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect(); let mut pao = gptq_pack_ao(w, r, n, &hh, &imp); requant_iq4(&mut pao, w, r, n, &hh, std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4)); let qao: Vec<f32> = pao.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect(); eprintln!("rq {:.1}s", trq.elapsed().as_secs_f64());
             let (q3, q3rq): (Vec<f32>, Vec<f32>) = if k < 2 { let mut w3 = w.to_vec(); let mut p3 = gptq3_pack(&mut w3, r, n, &uu, &imp, &lut); let a = p3.chunks(rowbytes(21, n)).flat_map(|b| deq_row(21, b, n)).collect(); requant_iq3(&mut p3, w, r, n, &hh, &lut, std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4)); (a, p3.chunks(rowbytes(21, n)).flat_map(|b| deq_row(21, b, n)).collect()) } else { (qg.clone(), qrq.clone()) }; let q3ao: Vec<f32> = if k < 2 { let mut p = gptq3_pack_ao(w, r, n, &hh, &imp, &lut); requant_iq3(&mut p, w, r, n, &hh, &lut, std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4)); p.chunks(rowbytes(21, n)).flat_map(|b| deq_row(21, b, n)).collect() } else { qao.clone() };
             let s = relerr(w, w, n, Some(he)).1; den[k] += s;
             for (j, q) in [&qu, &qr, &qg, &q3, &qrq, &q3rq, &qao].into_iter().enumerate() { let v = relerr(w, q, n, Some(he)).0; tot[k][j] += v; line += &format!(" {}", if j == 0 { format!("[{}] u{ty} {:.4}", ["gate", "up", "down"][k], v / s) } else { format!("{:.4}", v / s) }); }
@@ -176,7 +176,7 @@ fn gptq_mode(a: &[String]) {
         let actq = |mg: &[f32], mu: &[f32], x: &[f32]| -> Vec<f32> { (0..512).map(|r| { let g: f32 = mg[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); let u: f32 = mu[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); g / (1. + (-g).exp()) * u }).collect() };
         let asym = |mi: usize| -> Vec<f32> { let aq: Vec<Vec<f32>> = xtr.iter().map(|x| actq(&mats[0][mi], &mats[1][mi], x)).collect(); let mut ht2 = hess(&aq, &gtr, 512); let mut cm = vec![0f64; 512 * 512];
         for ((q, a), &g) in aq.iter().zip(&atr).zip(&gtr) { let g2 = (g * g) as f64; for i in 0..512 { let qi = q[i] as f64 * g2; for j in 0..512 { cm[i * 512 + j] += qi * (q[j] - a[j]) as f64; } } }
-        let imp2: Vec<f32> = (0..512).map(|i| ht2[i * 512 + i] as f32 + 1e-8).collect(); damp(&mut ht2, 512, dmp); let u2 = hinv_upper(&ht2, 512); let mut wdc = wd.clone(); let mut pa = gptq_pack(&mut wdc, 2048, 512, &u2, &imp2);
+        let imp2: Vec<f32> = (0..512).map(|i| ht2[i * 512 + i] as f32 + 1e-8).collect(); shrink(&mut ht2, 512, shr); damp(&mut ht2, 512, dmp); let u2 = hinv_upper(&ht2, 512); let mut wdc = wd.clone(); let mut pa = gptq_pack(&mut wdc, 2048, 512, &u2, &imp2);
         requant_iq4c(&mut pa, &wd, 2048, 512, &ht2, Some(&cm), std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4)); pa.chunks(rowbytes(23, 512)).flat_map(|b| deq_row(23, b, 512)).collect() }; let qa = asym(2); let qa3 = asym(3);
         let yout = |mg: &[f32], mu: &[f32], md: &[f32], x: &[f32]| -> Vec<f32> { let a = actq(mg, mu, x); (0..2048).map(|o| md[o * 512..(o + 1) * 512].iter().zip(&a).map(|(p, q)| p * q).sum()).collect() };
         let cfgs: [(&[f32], &[f32], &[f32]); 8] = [(&mats[0][0], &mats[1][0], &mats[2][0]), (&mats[0][1], &mats[1][1], &mats[2][1]), (&mats[0][2], &mats[1][2], &mats[2][2]), (&mats[0][2], &mats[1][2], &qa), (&mats[0][3], &mats[1][3], &qa3), (&mats[0][4], &mats[1][4], &mats[2][4]), (&mats[0][5], &mats[1][5], &mats[2][5]), (&mats[0][6], &mats[1][6], &mats[2][4])];
@@ -189,7 +189,7 @@ fn gptq_mode(a: &[String]) {
         let rw = |w: &[f32], n: usize, dd: &[f32]| -> Vec<f32> { w.chunks(n).flat_map(|row| rot(row, dd)).collect() };
         let xtr_r: Vec<Vec<f32>> = xtr.iter().map(|x| rot(x, &d1)).collect(); let atr_r: Vec<Vec<f32>> = atr.iter().map(|a| rot(a, &d2)).collect();
         let rq = std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-        let quant = |w: &[f32], r: usize, n: usize, xs: &[Vec<f32>], iq3: bool| -> Vec<f32> { let mut h = hess(xs, &gtr, n); let imp: Vec<f32> = (0..n).map(|i| h[i * n + i] as f32 + 1e-8).collect(); damp(&mut h, n, dmp); let u = hinv_upper(&h, n); let mut wc = w.to_vec();
+        let quant = |w: &[f32], r: usize, n: usize, xs: &[Vec<f32>], iq3: bool| -> Vec<f32> { let mut h = hess(xs, &gtr, n); let imp: Vec<f32> = (0..n).map(|i| h[i * n + i] as f32 + 1e-8).collect(); shrink(&mut h, n, shr); damp(&mut h, n, dmp); let u = hinv_upper(&h, n); let mut wc = w.to_vec();
             if iq3 { let mut p = gptq3_pack(&mut wc, r, n, &u, &imp, &lut); requant_iq3(&mut p, w, r, n, &h, &lut, rq); p.chunks(rowbytes(21, n)).flat_map(|b| deq_row(21, b, n)).collect() } else { let mut p = gptq_pack(&mut wc, r, n, &u, &imp); requant_iq4(&mut p, w, r, n, &h, rq); p.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect() } };
         let (wgr, wur, wdr) = (rw(&wg, d, &d1), rw(&wu, d, &d1), rw(&wd, 512, &d2));
         let (gq4, uq4, gq3, uq3, dq4) = (quant(&wgr, 512, d, &xtr_r, false), quant(&wur, 512, d, &xtr_r, false), quant(&wgr, 512, d, &xtr_r, true), quant(&wur, 512, d, &xtr_r, true), quant(&wdr, 2048, 512, &atr_r, false));
@@ -303,7 +303,7 @@ fn layer_gptq(hf: &Hf, il: usize, hd: &[f32], down_iq4: bool) -> (Vec<u8>, Vec<u
         let mut h = vec![0f64; d * d]; for (x, g) in &toks_e { let g2 = (g * g) as f64; for i in 0..d { let xi = x[i] as f64 * g2; for j in 0..=i { h[i * d + j] += xi * x[j] as f64; } } }
         for i in 0..d { for j in 0..i { h[j * d + i] = h[i * d + j]; } } let imp: Vec<f32> = (0..d).map(|i| h[i * d + i] as f32 + 1e-8).collect();
         let wg0 = w[..512 * d].to_vec(); let wu0 = w[512 * d..].to_vec(); // unmodified for the down inputs
-        damp(&mut h, d, 0.01); let u = hinv_upper(&h, d); let rqs: usize = std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        shrink(&mut h, d, envf("WQ_SHRINK", 0.)); damp(&mut h, d, envf("WQ_DAMP", 1.0)); let u = hinv_upper(&h, d); let rqs: usize = std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let mut pk = if iq3 { gptq3_pack(&mut w, 1024, d, &u, &imp, &lut) } else { gptq_pack(&mut w, 1024, d, &u, &imp) }; if rqs > 0 { let w0: Vec<f32> = wg0.iter().chain(&wu0).cloned().collect(); if iq3 { requant_iq3(&mut pk, &w0, 1024, d, &h, &lut, rqs) } else { requant_iq4(&mut pk, &w0, 1024, d, &h, rqs) } } let half = pk.len() / 2;
         let mut dn = Vec::new();
         if down_iq4 { let mut wd = bf(&dnb[2 * e * 2048 * 512..2 * (e + 1) * 2048 * 512]); if rotq { wd = wd.chunks(512).flat_map(|row| rot(row, &d2)).collect(); } let mut h2 = vec![0f64; 512 * 512];
@@ -314,7 +314,7 @@ fn layer_gptq(hf: &Hf, il: usize, hd: &[f32], down_iq4: bool) -> (Vec<u8>, Vec<u
             for (x, g) in &toks_e { let mut a0 = act(&wg0, &wu0, x); let mut a = if asy { act(&qgm, &qum, x) } else { a0.clone() }; if rotq { a0 = rot(&a0, &d2); a = rot(&a, &d2); }
                 let g2 = (g * g) as f64; for i in 0..512 { let xi = a[i] as f64 * g2; for j in 0..=i { h2[i * 512 + j] += xi * a[j] as f64; } if asy { for j in 0..512 { cm[i * 512 + j] += xi * (a[j] - a0[j]) as f64; } } } }
             for i in 0..512 { for j in 0..i { h2[j * 512 + i] = h2[i * 512 + j]; } } let imp2: Vec<f32> = (0..512).map(|i| h2[i * 512 + i] as f32 + 1e-8).collect();
-            damp(&mut h2, 512, 0.01); let u2 = hinv_upper(&h2, 512); let wd0 = wd.clone(); dn = gptq_pack(&mut wd, 2048, 512, &u2, &imp2); if rqs > 0 { requant_iq4c(&mut dn, &wd0, 2048, 512, &h2, if asy { Some(&cm) } else { None }, rqs); } }
+            shrink(&mut h2, 512, envf("WQ_SHRINK", 0.)); damp(&mut h2, 512, envf("WQ_DAMP", 1.0)); let u2 = hinv_upper(&h2, 512); let wd0 = wd.clone(); dn = gptq_pack(&mut wd, 2048, 512, &u2, &imp2); if rqs > 0 { requant_iq4c(&mut dn, &wd0, 2048, 512, &h2, if asy { Some(&cm) } else { None }, rqs); } }
         *out[e].lock().unwrap() = (pk[..half].to_vec(), pk[half..].to_vec(), dn); }); } });
     let (mut g, mut u, mut dn) = (Vec::new(), Vec::new(), Vec::new()); for o in out { let (a, b, c) = o.into_inner().unwrap(); g.extend(a); u.extend(b); dn.extend(c); }
     eprintln!("L{il}: gptq done {:.0}s", t0.elapsed().as_secs_f64()); (g, u, if down_iq4 { Some(dn) } else { None }) }
@@ -550,3 +550,6 @@ fn gptq3_pack_ao(w: &[f32], r: usize, n: usize, h: &[f64], imp: &[f32], lut: &[u
         for ib in 0..8 { for l in 0..4 { o.push(sg[g0 + ib * 8 + 2 * l] | (sg[g0 + ib * 8 + 2 * l + 1] << 4)); } }
         for k in 0..4 { o.push(sc[row * n / 32 + sb * 8 + 2 * k] | (sc[row * n / 32 + sb * 8 + 2 * k + 1] << 4)); } } }
     o }
+/// shrink off-diagonal entries of H toward its diagonal: H <- (1-a) H + a diag(H) (low-rank calibration H, n > tokens)
+fn shrink(h: &mut [f64], n: usize, a: f64) { if a <= 0. { return; } for i in 0..n { for j in 0..n { if i != j { h[i * n + j] *= 1. - a; } } } }
+fn envf(k: &str, d: f64) -> f64 { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
