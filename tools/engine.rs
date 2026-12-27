@@ -51,7 +51,34 @@ fn q8k(x: &[f32]) -> Vec<u8> {
     out
 }
 
-fn iq4xs_dot(nb: usize, x: *const u8, y: *const u8) -> f32 {
+fn iq4xs_dot(nb: usize, x: *const u8, y: *const u8) -> f32 { static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); if !*S.get_or_init(|| std::env::var_os("ENG_IQ4S").is_some()) { unsafe { iq4xs_avx2(nb, x, y) } } else { iq4xs_scalar(nb, x, y) } }
+
+/// E1-19: integer sub-block sums by pshufb lookup + maddubs (exact), float accumulation in the scalar order -> bit-identical.
+#[target_feature(enable = "avx2")]
+unsafe fn iq4xs_avx2(nb: usize, x: *const u8, y: *const u8) -> f32 {
+    use std::arch::x86_64::*;
+    let kv = _mm256_broadcastsi128_si256(_mm_loadu_si128(KV_IQ4.as_ptr() as *const __m128i)); let m4 = _mm256_set1_epi8(15); let one = _mm256_set1_epi16(1);
+    let mut sumf = 0f32; let mut s = [0i32; 8];
+    for i in 0..nb {
+        let xb = x.add(i * 136); let yb = y.add(i * vdot::Q8KB);
+        let d4d8 = vdot::f16(u16::from_le_bytes([*xb, *xb.add(1)])) * f32::from_le_bytes([*yb, *yb.add(1), *yb.add(2), *yb.add(3)]);
+        let h = u16::from_le_bytes([*xb.add(2), *xb.add(3)]) as u32; let sl = xb.add(4);
+        for k in 0..4 {
+            let q = _mm256_loadu_si256(xb.add(8 + 32 * k) as *const __m256i);
+            let vlo = _mm256_shuffle_epi8(kv, _mm256_and_si256(q, m4)); let vhi = _mm256_shuffle_epi8(kv, _mm256_and_si256(_mm256_srli_epi16(q, 4), m4));
+            let a = _mm256_loadu_si256(yb.add(4 + 64 * k) as *const __m256i); let b = _mm256_loadu_si256(yb.add(4 + 64 * k + 32) as *const __m256i);
+            let (ylo, yhi) = (_mm256_permute2x128_si256(a, b, 0x20), _mm256_permute2x128_si256(a, b, 0x31));
+            let plo = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(vlo), _mm256_sign_epi8(ylo, vlo)), one);
+            let phi = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(vhi), _mm256_sign_epi8(yhi, vhi)), one);
+            _mm256_storeu_si256(s.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(plo, phi));
+            let ls = [(*sl.add(k) as u32 & 0xf) | ((h >> (4 * k) << 4) & 0x30), (*sl.add(k) as u32 >> 4) | ((h >> (4 * k) << 2) & 0x30)];
+            for (j, l) in ls.into_iter().enumerate() { let d = d4d8 * (l as i32 - 32) as f32; sumf += d * (s[4 * j] + s[4 * j + 1] + s[4 * j + 2] + s[4 * j + 3]) as f32; }
+        }
+    }
+    sumf
+}
+
+fn iq4xs_scalar(nb: usize, x: *const u8, y: *const u8) -> f32 {
     let mut sumf = 0f32;
     unsafe {
         for i in 0..nb {
@@ -492,7 +519,12 @@ impl Engine {
         let t1 = std::time::Instant::now(); for _ in 0..reps { std::hint::black_box(rows_n(&w, &x, &[q8k(&x[0])], 0, w.n1, &self.tb)); } let t2 = t1.elapsed().as_secs_f64() / reps as f64;
         let mb = (w.rb * w.n1) as f64 / 1e6; eprintln!("BENCH {name} {mb:.1} MB: mm(4 thr) {:.3} ms = {:.1} GB/s; 1 thr {:.3} ms = {:.1} GB/s", t * 1e3, mb / t / 1e3, t2 * 1e3, mb / t2 / 1e3); }
     /// ENG_BENCHX: one expert repeated (hot) vs all 256 experts once each (cold, > L3), single thread (E1-16)
-    pub fn bench_x(&self, name: &str) { let w = self.m.g(name); let tot = w.rb * w.n1 * 256; let mut v = ABuf::new(tot);
+    pub fn bench_x(&self, name: &str) { let w = self.m.g(name);
+        if w.ty == 23 { let xs: Vec<f32> = (0..w.n0).map(|i| ((i * 7919 % 1000) as f32 / 500.0 - 1.0) * 3.0).collect(); let q = q8k(&xs); let mut bad = 0usize; let mut n = 0usize;
+            for e in 0..256 { let t = w.sub(e); for r in 0..w.n1 { let row = t.row(r); let a = unsafe { iq4xs_avx2(w.n0 / 256, row, q.as_ptr()) }; let b = iq4xs_scalar(w.n0 / 256, row, q.as_ptr()); n += 1; if a.to_bits() != b.to_bits() { bad += 1; } } }
+            let t0 = std::time::Instant::now(); for e in 0..256 { let t = w.sub(e); for r in 0..w.n1 { std::hint::black_box(unsafe { iq4xs_avx2(w.n0 / 256, t.row(r), q.as_ptr()) }); } } let ta = t0.elapsed().as_secs_f64() / 256.0;
+            let t0 = std::time::Instant::now(); for e in 0..256 { let t = w.sub(e); for r in 0..w.n1 { std::hint::black_box(iq4xs_scalar(w.n0 / 256, t.row(r), q.as_ptr())); } } let ts = t0.elapsed().as_secs_f64() / 256.0;
+            eprintln!("IQ4CHECK {name}: rows {n} mismatches {bad}; avx2 {:.3} ms, scalar {:.3} ms per expert", ta * 1e3, ts * 1e3); return; } let tot = w.rb * w.n1 * 256; let mut v = ABuf::new(tot);
         unsafe { std::ptr::copy_nonoverlapping(w.p, v.p, tot); } let wc = T { p: v.p, ..w }; let x = vec![vec![0.01f32; w.n0]]; let q = [q8k(&x[0])];
         let t0 = std::time::Instant::now(); for _ in 0..256 { std::hint::black_box(rows_n(&wc.sub(0), &x, &q, 0, w.n1, &self.tb)); } let th = t0.elapsed().as_secs_f64() / 256.0;
         let t1 = std::time::Instant::now(); for e in 0..256 { std::hint::black_box(rows_n(&wc.sub(e), &x, &q, 0, w.n1, &self.tb)); } let tc = t1.elapsed().as_secs_f64() / 256.0;
@@ -514,33 +546,37 @@ impl Engine {
 
 // ---- E1-7 persistent worker pool: a 4-thread std::thread::scope cost ~0.5 ms under the slice quota (32 us pooled), ~470 scopes per token ----
 type Job = &'static (dyn Fn(usize) + Sync);
-struct Pool { st: std::sync::Mutex<(u64, Option<Job>, usize, usize)>, cv: std::sync::Condvar, next: std::sync::atomic::AtomicUsize,
-    done: std::sync::Mutex<usize>, dcv: std::sync::Condvar, call: std::sync::Mutex<()> }
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Release}};
+/// Pool (E1-18): workers spin on `gen` for ENG_SPIN iterations (default 1<<16) before sleeping on the condvar, like OpenMP's
+/// active wait; the caller spins on the atomic `done` count. `job` = (generation, job, n, active workers holding it).
+struct Pool { gen: AtomicU64, job: std::sync::Mutex<(u64, Option<Job>, usize, usize)>, next: AtomicUsize, done: AtomicUsize,
+    m: std::sync::Mutex<()>, cv: std::sync::Condvar, call: std::sync::Mutex<()>, spin: usize }
 thread_local!(static IN_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 fn pool() -> &'static Pool {
     static P: std::sync::OnceLock<&'static Pool> = std::sync::OnceLock::new();
-    P.get_or_init(|| { let p: &'static Pool = Box::leak(Box::new(Pool { st: std::sync::Mutex::new((0, None, 0, 0)), cv: std::sync::Condvar::new(),
-        next: std::sync::atomic::AtomicUsize::new(0), done: std::sync::Mutex::new(0), dcv: std::sync::Condvar::new(), call: std::sync::Mutex::new(()) }));
-        for _ in 1..nthr() { std::thread::spawn(move || { IN_POOL.with(|c| c.set(true)); let mut seen = 0; loop {
-            let (f, n) = { let mut g = p.st.lock().unwrap(); while g.0 == seen { g = p.cv.wait(g).unwrap(); } seen = g.0; g.3 += 1; (g.1, g.2) };
-            if let Some(f) = f { p.run(f, n); }
-            let mut g = p.st.lock().unwrap(); g.3 -= 1; drop(g); let _d = p.done.lock().unwrap(); p.dcv.notify_all(); } }); }
+    P.get_or_init(|| { let spin = std::env::var("ENG_SPIN").ok().and_then(|s| s.parse().ok()).unwrap_or(1 << 16);
+        let p: &'static Pool = Box::leak(Box::new(Pool { gen: AtomicU64::new(0), job: std::sync::Mutex::new((0, None, 0, 0)), next: AtomicUsize::new(0),
+            done: AtomicUsize::new(0), m: std::sync::Mutex::new(()), cv: std::sync::Condvar::new(), call: std::sync::Mutex::new(()), spin }));
+        for _ in 1..nthr() { std::thread::spawn(move || { IN_POOL.with(|c| c.set(true)); let mut seen = 0u64; loop {
+            let mut k = 0; while p.gen.load(Acquire) == seen { if k < p.spin { k += 1; std::hint::spin_loop(); }
+                else { let g = p.m.lock().unwrap(); if p.gen.load(Acquire) == seen { drop(p.cv.wait(g).unwrap()); } } }
+            let (f, n) = { let mut g = p.job.lock().unwrap(); seen = g.0; if g.1.is_some() { g.3 += 1; } (g.1, g.2) };
+            if let Some(f) = f { p.run(f, n); p.job.lock().unwrap().3 -= 1; } } }); }
         p })
 }
 impl Pool {
-    fn run(&self, f: Job, n: usize) { loop { let i = self.next.fetch_add(1, std::sync::atomic::Ordering::AcqRel); if i >= n { break; } f(i);
-        let mut d = self.done.lock().unwrap(); *d += 1; if *d == n { self.dcv.notify_all(); } } }
+    fn run(&self, f: Job, n: usize) { loop { let i = self.next.fetch_add(1, AcqRel); if i >= n { break; } f(i); self.done.fetch_add(1, AcqRel); } }
 }
 /// f(0..n) on the pool plus the calling thread; returns when all are done. Nested calls (from a pool worker) run inline.
 fn par(n: usize, f: &(dyn Fn(usize) + Sync)) {
     if n <= 1 || IN_POOL.with(|c| c.get()) { for i in 0..n { f(i); } return; }
     let p = pool(); let _c = p.call.lock().unwrap();
-    // SAFETY: f outlives this call; we return only after every item finished and no worker holds the job (active count g.3 == 0).
+    // SAFETY: f outlives this call; we return only after every item finished and no worker holds the job (active count == 0).
     let fj: Job = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), Job>(f) };
-    *p.done.lock().unwrap() = 0; p.next.store(0, std::sync::atomic::Ordering::Release);
-    { let mut g = p.st.lock().unwrap(); g.0 += 1; g.1 = Some(fj); g.2 = n; } p.cv.notify_all();
+    p.done.store(0, Release); p.next.store(0, Release);
+    let g0 = { let mut g = p.job.lock().unwrap(); g.0 += 1; g.1 = Some(fj); g.2 = n; g.0 };
+    p.gen.store(g0, Release); { let _l = p.m.lock().unwrap(); p.cv.notify_all(); }
     p.run(fj, n);
-    let mut d = p.done.lock().unwrap(); while *d < n { d = p.dcv.wait(d).unwrap(); } drop(d);
-    loop { let mut g = p.st.lock().unwrap(); if g.3 == 0 { g.1 = None; g.2 = 0; break; } drop(g);
-        let d = p.done.lock().unwrap(); let _ = p.dcv.wait_timeout(d, std::time::Duration::from_micros(50)).unwrap(); }
+    while p.done.load(Acquire) < n { std::hint::spin_loop(); }
+    loop { let mut g = p.job.lock().unwrap(); if g.3 == 0 { g.1 = None; g.2 = 0; break; } drop(g); std::hint::spin_loop(); }
 }
