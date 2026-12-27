@@ -337,7 +337,7 @@ fn build_mode(a: &[String]) {
     let mut order: Vec<usize> = (0..ts.len()).collect(); order.sort_by_key(|&i| srcoff[i].0); let mut off = 0u64;
     for &i in &order { ts[i].3 = off; off = (off + size(&ts[i].1, ts[i].2)).div_ceil(align) * align; }
     let mut w = BufWriter::with_capacity(1 << 22, std::fs::File::create(dst).unwrap()); let mut f = std::fs::File::open(src).unwrap();
-    w.write_all(b"GGUF").unwrap(); w.write_all(&ver.to_le_bytes()).unwrap(); let rotq = std::env::var("WQ_ROT").as_deref() == Ok("1"); w.write_all(&nt.to_le_bytes()).unwrap(); w.write_all(&(nkv + rotq as u64).to_le_bytes()).unwrap();
+    w.write_all(b"GGUF").unwrap(); w.write_all(&ver.to_le_bytes()).unwrap(); let rotq = std::env::var("WQ_ROT").as_deref() == Ok("1") && layers.len() == 40; if std::env::var("WQ_ROT").as_deref() == Ok("1") && !rotq { eprintln!("WQ_ROT with a layer subset: no KV written, run the engine with ENG_ROT_L={}", layers.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(",")); } w.write_all(&nt.to_le_bytes()).unwrap(); w.write_all(&(nkv + rotq as u64).to_le_bytes()).unwrap();
     let mut kvb = vec![0u8; (kv1 - kv0) as usize]; f.seek(SeekFrom::Start(kv0)).unwrap(); f.read_exact(&mut kvb).unwrap();
     if rotq { let k = b"croc.expert_rot"; kvb.extend((k.len() as u64).to_le_bytes()); kvb.extend(k); kvb.extend(4u32.to_le_bytes()); kvb.extend(1u32.to_le_bytes()); } // E1-36 marker: experts stored as W R (seeds 1/2) w.write_all(&kvb).unwrap();
     let mut pos = 24 + kvb.len() as u64;

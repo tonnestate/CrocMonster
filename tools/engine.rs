@@ -360,7 +360,7 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
     dt_add(5, t0); let t0 = std::time::Instant::now();
     let ecr = ecg.as_deref();
     // E1-36 ENG_ROT=1: Hadamard-rotated expert weights (W R); experts see x' = FWHT(d1.x)/sqrt 2048, down sees a' = FWHT(d2.a)/sqrt 512 (router and shared expert unrotated)
-    let xrot: Cols; let xs_e: &Cols = if erot() { xrot = xs.iter().map(|x| rotv(x, rsign_c(1))).collect(); &xrot } else { xs };
+    let xrot: Cols; let xs_e: &Cols = if erot(il) { xrot = xs.iter().map(|x| rotv(x, rsign_c(1))).collect(); &xrot } else { xs };
     let xq: Vec<Vec<u8>> = xs_e.iter().map(|x| q8k(x)).collect();
     // per (token, slot): expert output; summed in slot order afterwards (same order as the single-token path)
     let rslots: Vec<std::sync::Mutex<Vec<(usize, usize, Vec<f32>)>>> = (0..nthr()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
@@ -375,7 +375,7 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
                 let (g, up, d) = match ecr { Some(c) => { let t = c.get(il, e); (t[0], t[1], t[2]) } None => (gt.sub(e), ut.sub(e), dt.sub(e)) };
                 let gv = rows_n(&g, &cx, &cq, 0, FF, tb); let uv = rows_n(&up, &cx, &cq, 0, FF, tb);
                 let nc = u.len();
-                let hs: Vec<Vec<f32>> = (0..nc).map(|c| (0..FF).map(|r| silu(gv[r * nc + c]) * uv[r * nc + c]).collect()).collect(); let hs: Vec<Vec<f32>> = if erot() { hs.iter().map(|h| rotv(h, rsign_c(2))).collect() } else { hs };
+                let hs: Vec<Vec<f32>> = (0..nc).map(|c| (0..FF).map(|r| silu(gv[r * nc + c]) * uv[r * nc + c]).collect()).collect(); let hs: Vec<Vec<f32>> = if erot(il) { hs.iter().map(|h| rotv(h, rsign_c(2))).collect() } else { hs };
                 let hq: Vec<Vec<u8>> = hs.iter().map(|h| q8k(h)).collect();
                 let o = rows_n(&d, &hs, &hq, 0, D, tb);
                 for (c, &(t, k)) in u.iter().enumerate() { r.push((t, k, (0..D).map(|j| o[j * nc + c]).collect())); }
@@ -630,7 +630,10 @@ pub fn par_overhead(iters: usize, work: usize) -> f64 {
     t0.elapsed().as_secs_f64() / iters as f64
 }
 // ---------------------------------------------------------------- E1-36 Hadamard rotation of the routed experts (must match wq.rs fwht/rsign exactly)
-fn erot() -> bool { gguf::EXPERT_ROT.load(std::sync::atomic::Ordering::Relaxed) || { static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *R.get_or_init(|| std::env::var("ENG_ROT").as_deref() == Ok("1")) } }
+/// rotation for layer il: GGUF croc.expert_rot=1 (all layers), ENG_ROT=1 (all) or ENG_ROT_L=20,21 (listed layers; partial test builds)
+fn erot(il: usize) -> bool { static R: std::sync::OnceLock<(bool, Vec<usize>)> = std::sync::OnceLock::new();
+    let r = R.get_or_init(|| (std::env::var("ENG_ROT").as_deref() == Ok("1"), std::env::var("ENG_ROT_L").map(|s| s.split(',').filter_map(|v| v.parse().ok()).collect()).unwrap_or_default()));
+    gguf::EXPERT_ROT.load(std::sync::atomic::Ordering::Relaxed) || r.0 || r.1.contains(&il) }
 pub fn fwht(v: &mut [f32]) { let n = v.len(); let mut h = 1; while h < n { for i in (0..n).step_by(2 * h) { for j in i..i + h { let (a, b) = (v[j], v[j + h]); v[j] = a + b; v[j + h] = a - b; } } h *= 2; } }
 pub fn rsign(n: usize, seed: u64) -> Vec<f32> { let mut s = 0x9E3779B97F4A7C15u64 ^ seed.wrapping_mul(0xD1B54A32D192ED03); (0..n).map(|_| { s ^= s << 13; s ^= s >> 7; s ^= s << 17; if s & 1 == 1 { -1. } else { 1. } }).collect() }
 fn rsign_c(seed: u64) -> &'static [f32] { static A: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new(); static B: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
