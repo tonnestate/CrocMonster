@@ -50,6 +50,7 @@ pub fn infos(path: &str) -> (R<std::io::BufReader<std::fs::File>>, Vec<Info>, u6
         let t = r.u32();
         let v = r.skip(t);
         if k == "general.alignment" { align = v.unwrap_or(32); }
+        if k == "croc.expert_rot" && v == Some(1) { EXPERT_ROT.store(true, std::sync::atomic::Ordering::Relaxed); }
     }
     let mut v = Vec::new();
     for _ in 0..nt {
@@ -63,3 +64,5 @@ pub fn infos(path: &str) -> (R<std::io::BufReader<std::fs::File>>, Vec<Info>, u6
     let pos = r.0.stream_position().unwrap();
     (r, v, pos.div_ceil(align) * align)
 }
+/// E1-36: set by infos() when the file carries croc.expert_rot = 1 (experts stored as W R)
+pub static EXPERT_ROT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

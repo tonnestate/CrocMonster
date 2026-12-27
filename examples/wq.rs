@@ -295,18 +295,23 @@ fn layer_gptq(hf: &Hf, il: usize, hd: &[f32], down_iq4: bool) -> (Vec<u8>, Vec<u
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| { for _ in 0..nth { s.spawn(|| loop { let e = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); if e >= 256 { break; }
         let mut w: Vec<f32> = bf(&gub[2 * e * 1024 * d..2 * (e + 1) * 1024 * d]); // [gate 512 | up 512] x 2048
-        let mut h = vec![0f64; d * d]; for (x, g) in &toks[e] { let g2 = (g * g) as f64; for i in 0..d { let xi = x[i] as f64 * g2; for j in 0..=i { h[i * d + j] += xi * x[j] as f64; } } }
+        // WQ_ROT=1 (E1-36): store W R, H from x' = R^T x (engine ENG_ROT=1 rotates at runtime with the same seeds)
+        let rotq = std::env::var("WQ_ROT").as_deref() == Ok("1"); let (d1, d2) = (rsign(2048, 1), rsign(512, 2));
+        let rot = |x: &[f32], dd: &[f32]| -> Vec<f32> { let mut v: Vec<f32> = x.iter().zip(dd).map(|(a, b)| a * b).collect(); fwht(&mut v); let s = 1. / (v.len() as f32).sqrt(); v.iter().map(|a| a * s).collect() };
+        let toks_e: Vec<(Vec<f32>, f32)> = if rotq { toks[e].iter().map(|(x, g)| (rot(x, &d1), *g)).collect() } else { toks[e].clone() };
+        if rotq { w = w.chunks(d).flat_map(|row| rot(row, &d1)).collect(); }
+        let mut h = vec![0f64; d * d]; for (x, g) in &toks_e { let g2 = (g * g) as f64; for i in 0..d { let xi = x[i] as f64 * g2; for j in 0..=i { h[i * d + j] += xi * x[j] as f64; } } }
         for i in 0..d { for j in 0..i { h[j * d + i] = h[i * d + j]; } } let imp: Vec<f32> = (0..d).map(|i| h[i * d + i] as f32 + 1e-8).collect();
         let wg0 = w[..512 * d].to_vec(); let wu0 = w[512 * d..].to_vec(); // unmodified for the down inputs
         damp(&mut h, d, 0.01); let u = hinv_upper(&h, d); let rqs: usize = std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let mut pk = if iq3 { gptq3_pack(&mut w, 1024, d, &u, &imp, &lut) } else { gptq_pack(&mut w, 1024, d, &u, &imp) }; if rqs > 0 { let w0: Vec<f32> = wg0.iter().chain(&wu0).cloned().collect(); if iq3 { requant_iq3(&mut pk, &w0, 1024, d, &h, &lut, rqs) } else { requant_iq4(&mut pk, &w0, 1024, d, &h, rqs) } } let half = pk.len() / 2;
         let mut dn = Vec::new();
-        if down_iq4 { let mut wd = bf(&dnb[2 * e * 2048 * 512..2 * (e + 1) * 2048 * 512]); let mut h2 = vec![0f64; 512 * 512];
+        if down_iq4 { let mut wd = bf(&dnb[2 * e * 2048 * 512..2 * (e + 1) * 2048 * 512]); if rotq { wd = wd.chunks(512).flat_map(|row| rot(row, &d2)).collect(); } let mut h2 = vec![0f64; 512 * 512];
             // WQ_ASYM=1 (E1-35b): H from the activations of the quantized gate/up (what down sees at inference), C = sum a~ (a~ - a)^T for the asymmetric ReQuant
             let asy = std::env::var("WQ_ASYM").as_deref() == Ok("1"); let (qgm, qum): (Vec<f32>, Vec<f32>) = if asy { let ty = if iq3 { 21 } else { 23 }; let rb = rowbytes(ty, d); let qq: Vec<f32> = pk.chunks(rb).flat_map(|b| deq_row(ty, b, d)).collect(); (qq[..512 * d].to_vec(), qq[512 * d..].to_vec()) } else { (Vec::new(), Vec::new()) };
             let act = |mg: &[f32], mu: &[f32], x: &[f32]| -> Vec<f32> { (0..512).map(|r| { let gg: f32 = mg[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); let uu: f32 = mu[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); gg / (1. + (-gg).exp()) * uu }).collect() };
             let mut cm = if asy { vec![0f64; 512 * 512] } else { Vec::new() };
-            for (x, g) in &toks[e] { let a0 = act(&wg0, &wu0, x); let a = if asy { act(&qgm, &qum, x) } else { a0.clone() };
+            for (x, g) in &toks_e { let mut a0 = act(&wg0, &wu0, x); let mut a = if asy { act(&qgm, &qum, x) } else { a0.clone() }; if rotq { a0 = rot(&a0, &d2); a = rot(&a, &d2); }
                 let g2 = (g * g) as f64; for i in 0..512 { let xi = a[i] as f64 * g2; for j in 0..=i { h2[i * 512 + j] += xi * a[j] as f64; } if asy { for j in 0..512 { cm[i * 512 + j] += xi * (a[j] - a0[j]) as f64; } } } }
             for i in 0..512 { for j in 0..i { h2[j * 512 + i] = h2[i * 512 + j]; } } let imp2: Vec<f32> = (0..512).map(|i| h2[i * 512 + i] as f32 + 1e-8).collect();
             damp(&mut h2, 512, 0.01); let u2 = hinv_upper(&h2, 512); let wd0 = wd.clone(); dn = gptq_pack(&mut wd, 2048, 512, &u2, &imp2); if rqs > 0 { requant_iq4c(&mut dn, &wd0, 2048, 512, &h2, if asy { Some(&cm) } else { None }, rqs); } }
@@ -332,8 +337,9 @@ fn build_mode(a: &[String]) {
     let mut order: Vec<usize> = (0..ts.len()).collect(); order.sort_by_key(|&i| srcoff[i].0); let mut off = 0u64;
     for &i in &order { ts[i].3 = off; off = (off + size(&ts[i].1, ts[i].2)).div_ceil(align) * align; }
     let mut w = BufWriter::with_capacity(1 << 22, std::fs::File::create(dst).unwrap()); let mut f = std::fs::File::open(src).unwrap();
-    w.write_all(b"GGUF").unwrap(); w.write_all(&ver.to_le_bytes()).unwrap(); w.write_all(&nt.to_le_bytes()).unwrap(); w.write_all(&nkv.to_le_bytes()).unwrap();
-    let mut kvb = vec![0u8; (kv1 - kv0) as usize]; f.seek(SeekFrom::Start(kv0)).unwrap(); f.read_exact(&mut kvb).unwrap(); w.write_all(&kvb).unwrap();
+    w.write_all(b"GGUF").unwrap(); w.write_all(&ver.to_le_bytes()).unwrap(); let rotq = std::env::var("WQ_ROT").as_deref() == Ok("1"); w.write_all(&nt.to_le_bytes()).unwrap(); w.write_all(&(nkv + rotq as u64).to_le_bytes()).unwrap();
+    let mut kvb = vec![0u8; (kv1 - kv0) as usize]; f.seek(SeekFrom::Start(kv0)).unwrap(); f.read_exact(&mut kvb).unwrap();
+    if rotq { let k = b"croc.expert_rot"; kvb.extend((k.len() as u64).to_le_bytes()); kvb.extend(k); kvb.extend(4u32.to_le_bytes()); kvb.extend(1u32.to_le_bytes()); } // E1-36 marker: experts stored as W R (seeds 1/2) w.write_all(&kvb).unwrap();
     let mut pos = 24 + kvb.len() as u64;
     for t in &ts { w.write_all(&(t.0.len() as u64).to_le_bytes()).unwrap(); w.write_all(t.0.as_bytes()).unwrap(); w.write_all(&(t.1.len() as u32).to_le_bytes()).unwrap();
         for d in &t.1 { w.write_all(&d.to_le_bytes()).unwrap(); } w.write_all(&t.2.to_le_bytes()).unwrap(); w.write_all(&t.3.to_le_bytes()).unwrap(); pos += 8 + t.0.len() as u64 + 4 + 8 * t.1.len() as u64 + 12; }

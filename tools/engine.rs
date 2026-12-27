@@ -359,7 +359,9 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
     let ecg = ec.map(|(c, base)| { let mut g = c.lock().unwrap(); g.fetch(il, &work, [gt, ut, dt], base as *const u8, false); g });
     dt_add(5, t0); let t0 = std::time::Instant::now();
     let ecr = ecg.as_deref();
-    let xq: Vec<Vec<u8>> = xs.iter().map(|x| q8k(x)).collect();
+    // E1-36 ENG_ROT=1: Hadamard-rotated expert weights (W R); experts see x' = FWHT(d1.x)/sqrt 2048, down sees a' = FWHT(d2.a)/sqrt 512 (router and shared expert unrotated)
+    let xrot: Cols; let xs_e: &Cols = if erot() { xrot = xs.iter().map(|x| rotv(x, rsign_c(1))).collect(); &xrot } else { xs };
+    let xq: Vec<Vec<u8>> = xs_e.iter().map(|x| q8k(x)).collect();
     // per (token, slot): expert output; summed in slot order afterwards (same order as the single-token path)
     let rslots: Vec<std::sync::Mutex<Vec<(usize, usize, Vec<f32>)>>> = (0..nthr()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
     par(nthr().min(work.len()), &|ti| {
@@ -368,12 +370,12 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
             let mut r = Vec::new();
             for &e in work.iter().skip(ti).step_by(nth) {
                 let u = &users[e];
-                let cx: Vec<Vec<f32>> = u.iter().map(|&(t, _)| xs[t].clone()).collect();
+                let cx: Vec<Vec<f32>> = u.iter().map(|&(t, _)| xs_e[t].clone()).collect();
                 let cq: Vec<Vec<u8>> = u.iter().map(|&(t, _)| xq[t].clone()).collect();
                 let (g, up, d) = match ecr { Some(c) => { let t = c.get(il, e); (t[0], t[1], t[2]) } None => (gt.sub(e), ut.sub(e), dt.sub(e)) };
                 let gv = rows_n(&g, &cx, &cq, 0, FF, tb); let uv = rows_n(&up, &cx, &cq, 0, FF, tb);
                 let nc = u.len();
-                let hs: Vec<Vec<f32>> = (0..nc).map(|c| (0..FF).map(|r| silu(gv[r * nc + c]) * uv[r * nc + c]).collect()).collect();
+                let hs: Vec<Vec<f32>> = (0..nc).map(|c| (0..FF).map(|r| silu(gv[r * nc + c]) * uv[r * nc + c]).collect()).collect(); let hs: Vec<Vec<f32>> = if erot() { hs.iter().map(|h| rotv(h, rsign_c(2))).collect() } else { hs };
                 let hq: Vec<Vec<u8>> = hs.iter().map(|h| q8k(h)).collect();
                 let o = rows_n(&d, &hs, &hq, 0, D, tb);
                 for (c, &(t, k)) in u.iter().enumerate() { r.push((t, k, (0..D).map(|j| o[j * nc + c]).collect())); }
@@ -627,3 +629,10 @@ pub fn par_overhead(iters: usize, work: usize) -> f64 {
     for k in 0..iters { par(nthr(), &f); if k % 64 == 0 { std::thread::sleep(std::time::Duration::from_micros(200)); } }
     t0.elapsed().as_secs_f64() / iters as f64
 }
+// ---------------------------------------------------------------- E1-36 Hadamard rotation of the routed experts (must match wq.rs fwht/rsign exactly)
+fn erot() -> bool { gguf::EXPERT_ROT.load(std::sync::atomic::Ordering::Relaxed) || { static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *R.get_or_init(|| std::env::var("ENG_ROT").as_deref() == Ok("1")) } }
+pub fn fwht(v: &mut [f32]) { let n = v.len(); let mut h = 1; while h < n { for i in (0..n).step_by(2 * h) { for j in i..i + h { let (a, b) = (v[j], v[j + h]); v[j] = a + b; v[j + h] = a - b; } } h *= 2; } }
+pub fn rsign(n: usize, seed: u64) -> Vec<f32> { let mut s = 0x9E3779B97F4A7C15u64 ^ seed.wrapping_mul(0xD1B54A32D192ED03); (0..n).map(|_| { s ^= s << 13; s ^= s >> 7; s ^= s << 17; if s & 1 == 1 { -1. } else { 1. } }).collect() }
+fn rsign_c(seed: u64) -> &'static [f32] { static A: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new(); static B: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    if seed == 1 { A.get_or_init(|| rsign(2048, 1)) } else { B.get_or_init(|| rsign(512, 2)) } }
+fn rotv(x: &[f32], d: &[f32]) -> Vec<f32> { let mut v: Vec<f32> = x.iter().zip(d).map(|(a, b)| a * b).collect(); fwht(&mut v); let s = 1. / (v.len() as f32).sqrt(); for a in v.iter_mut() { *a *= s; } v }
