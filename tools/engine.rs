@@ -580,3 +580,10 @@ fn par(n: usize, f: &(dyn Fn(usize) + Sync)) {
     while p.done.load(Acquire) < n { std::hint::spin_loop(); }
     loop { let mut g = p.job.lock().unwrap(); if g.3 == 0 { g.1 = None; g.2 = 0; break; } drop(g); std::hint::spin_loop(); }
 }
+/// E1-18 probe: mean wall time of one par(nthr(), f) call whose items do `work` spin iterations each (pool overhead incl. wake-up).
+pub fn par_overhead(iters: usize, work: usize) -> f64 {
+    let f = |_: usize| { for _ in 0..work { std::hint::spin_loop(); } };
+    par(nthr(), &f); let t0 = std::time::Instant::now();
+    for k in 0..iters { par(nthr(), &f); if k % 64 == 0 { std::thread::sleep(std::time::Duration::from_micros(200)); } }
+    t0.elapsed().as_secs_f64() / iters as f64
+}
