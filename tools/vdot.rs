@@ -155,3 +155,61 @@ pub unsafe fn iq2s_multi<const NC: usize>(nb: usize, x: *const u8, ys: &[*const 
     for c in 0..NC { out[c] = 0.125 * hsum8(acc[c]); }
 }
 
+
+// ---- E1-28 IQ3_S (ggml type 21): d f16 | qs[64] | qh[8] | signs[32] | scales[4] = 110 B per 256 weights ----
+pub const IQ3SB: usize = 110;
+/// byte j = 0xFF if bit j of the index is set (negative), else 0x01
+pub static SIGN8: [u64; 256] = { let mut t = [0u64; 256]; let mut i = 0; while i < 256 { let mut j = 0; let mut v = 0u64; while j < 8 { v |= (if (i >> j) & 1 == 1 { 0xFFu64 } else { 0x01 }) << (8 * j); j += 1; } t[i] = v; i += 1; } t };
+#[inline(always)]
+fn iq3s_idx(qs: *const u8, qh: u8, k: usize) -> usize { unsafe { *qs.add(k) as usize | ((((qh as u32) << (8 - k)) & 256) as usize) } }
+/// reference = ggml_vec_dot_iq3_s_q8_K generic: exact int block sum, then sumf += d * bsum
+pub fn iq3s_scalar(nb: usize, x: *const u8, y: *const u8, grid: &[u32; 512]) -> f32 {
+    let mut sumf = 0f32;
+    for i in 0..nb { unsafe {
+        let xb = x.add(i * IQ3SB); let yb = y.add(i * Q8KB);
+        let d = f16(u16::from_le_bytes([*xb, *xb.add(1)])) * std::ptr::read_unaligned(yb as *const f32);
+        let (qs, qh, sg, sc) = (xb.add(2), xb.add(66), xb.add(74), xb.add(106)); let q8 = yb.add(4) as *const i8;
+        let mut bsum = 0i32;
+        for b in 0..8 { // 32-weight sub-blocks
+            let ls = 2 * ((*sc.add(b / 2) >> (4 * (b & 1))) & 15) as i32 + 1; let mut sumi = 0i32;
+            for k in 0..8 { let g = grid[iq3s_idx(qs.add(8 * b), *qh.add(b), k)].to_le_bytes(); let s = *sg.add(4 * b + k / 2);
+                for j in 0..4 { let w = g[j] as i32; let neg = (s >> (4 * (k & 1) + j)) & 1 == 1; let q = *q8.add(32 * b + 4 * k + j) as i32; sumi += if neg { -w * q } else { w * q }; } }
+            bsum += sumi * ls;
+        }
+        sumf += d * bsum as f32;
+    } }
+    sumf
+}
+/// IQ3_S x Q8_K, one row x NC columns; same integer block sums and float order as iq3s_scalar (bit-identical).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn iq3s_multi<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC], grid: &[u32; 512]) {
+    use std::arch::x86_64::*;
+    let mut sumf = [0f32; NC];
+    for i in 0..nb {
+        let xb = x.add(i * IQ3SB);
+        let dx = f16(u16::from_le_bytes([*xb, *xb.add(1)]));
+        let (qs, qh, sg, sc) = (xb.add(2), xb.add(66), xb.add(74), xb.add(106));
+        let mut sum = [_mm256_setzero_si256(); NC];
+        for b in 0..8 {
+            let q = qs.add(8 * b); let h = *qh.add(b);
+            let lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64(q as *const __m128i));
+            let hi = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32(h as i32), _mm256_set_epi32(1, 2, 3, 4, 5, 6, 7, 8)), _mm256_set1_epi32(256));
+            let w = _mm256_i32gather_epi32::<4>(grid.as_ptr() as *const i32, _mm256_or_si256(lo, hi));
+            let s4 = sg.add(4 * b);
+            let s = _mm256_set_epi64x(SIGN8[*s4.add(3) as usize] as i64, SIGN8[*s4.add(2) as usize] as i64, SIGN8[*s4.add(1) as usize] as i64, SIGN8[*s4 as usize] as i64);
+            let m = _mm256_set1_epi16((2 * ((*sc.add(b / 2) >> (4 * (b & 1))) & 15) + 1) as i16);
+            for c in 0..NC {
+                let q8 = _mm256_loadu_si256(ys[c].add(i * Q8KB + 4 + 32 * b) as *const __m256i);
+                sum[c] = _mm256_add_epi32(sum[c], _mm256_madd_epi16(_mm256_maddubs_epi16(w, _mm256_sign_epi8(q8, s)), m));
+            }
+        }
+        for c in 0..NC {
+            let v = sum[c]; let r = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+            let r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0x4e)); let r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0xb1));
+            let dy = std::ptr::read_unaligned(ys[c].add(i * Q8KB) as *const f32);
+            sumf[c] += dx * dy * _mm_cvtsi128_si32(r) as f32;
+        }
+    }
+    *out = sumf;
+}

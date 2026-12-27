@@ -25,7 +25,7 @@ fn willneed(p: *const u8, len: usize) { let a = (p as usize) & !4095; unsafe { m
 
 #[derive(Clone, Copy)] struct T { p: *const u8, n0: usize, n1: usize, ty: u32, rb: usize }
 unsafe impl Send for T {} unsafe impl Sync for T {}
-fn rowbytes(ty: u32, n: usize) -> usize { match ty { 0 => 4 * n, 14 => n / 256 * 210, 18 => n / 256 * 98, 22 => n / 256 * 82, 23 => n / 256 * 136, _ => panic!("type {ty}") } }
+fn rowbytes(ty: u32, n: usize) -> usize { match ty { 0 => 4 * n, 14 => n / 256 * 210, 18 => n / 256 * 98, 21 => n / 256 * 110, 22 => n / 256 * 82, 23 => n / 256 * 136, _ => panic!("type {ty}") } }
 impl T {
     fn row(&self, r: usize) -> *const u8 { unsafe { self.p.add(r * self.rb) } }
     fn sub(&self, e: usize) -> T { T { p: unsafe { self.p.add(e * self.n1 * self.rb) }, ..*self } } // expert e of a 3-d tensor
@@ -114,6 +114,7 @@ fn rows(w: &T, xf: &[f32], xq: &[u8], out: &mut [f32], r0: usize, tb: &Tabs) {
                 14 => { vdot::q6k_multi::<1>(nb, row, &ys, &mut v); v[0] }
                 18 => { vdot::iq3_multi::<1>(nb, row, &ys, &mut v, &tb.g3, &tb.sg); v[0] }
                 22 => { vdot::iq2s_multi::<1>(nb, row, &ys, &mut v, &iqtables::IQ2S_GRID); v[0] }
+                21 => { vdot::iq3s_multi::<1>(nb, row, &ys, &mut v, &iqtables::IQ3S_GRID); v[0] }
                 23 => iq4xs_dot(nb, row, xq.as_ptr()),
                 t => panic!("type {t}"),
             };
@@ -209,7 +210,7 @@ fn rows_n(w: &T, xf: &[Vec<f32>], xq: &[Vec<u8>], r0: usize, r1: usize, tb: &Tab
             let take = (nc - c).min(4);
             macro_rules! go { ($n:literal) => {{ let ys: [*const u8; $n] = std::array::from_fn(|k| xq[c + k].as_ptr()); let mut v = [0f32; $n];
                 unsafe { match w.ty { 14 => vdot::q6k_multi::<$n>(nb, row, &ys, &mut v), 18 => vdot::iq3_multi::<$n>(nb, row, &ys, &mut v, &tb.g3, &tb.sg),
-                    22 => vdot::iq2s_multi::<$n>(nb, row, &ys, &mut v, &iqtables::IQ2S_GRID), t => panic!("type {t}") } }
+                    22 => vdot::iq2s_multi::<$n>(nb, row, &ys, &mut v, &iqtables::IQ2S_GRID), 21 => vdot::iq3s_multi::<$n>(nb, row, &ys, &mut v, &iqtables::IQ3S_GRID), t => panic!("type {t}") } }
                 o[c..c + $n].copy_from_slice(&v); }} }
             match take { 4 => go!(4), 3 => go!(3), 2 => go!(2), _ => go!(1) }
             c += take;
@@ -481,12 +482,24 @@ impl Engine {
             if pinning && d.len() < 3 && n != "token_embd.weight" { use std::os::unix::fs::FileExt; let b = ABuf::new(rb * n1);
                 let dst = unsafe { std::slice::from_raw_parts_mut(b.p, rb * n1) }; f.read_exact_at(dst, base + off).expect("pin read"); p = b.p; pin.push(b); }
             t.insert(n, T { p, n0, n1, ty, rb }); }
+        // E1-28 ENG_EXPERTS=<gguf>: routed experts (*_exps) from a second, more precise file; dense weights stay from `path`.
+        // Experts stream from disk via the ECache, so the expert file is not bound by the 8 GB RAM cap.
+        let xpath = std::env::var("ENG_EXPERTS").ok();
+        let mut ebase = mp as usize;
+        if let Some(xp) = &xpath {
+            let (_, xinfos, xb) = gguf::infos(xp);
+            let xf = std::fs::File::open(xp).unwrap(); let xlen = xf.metadata().unwrap().len() as usize;
+            let xm = unsafe { mmap(std::ptr::null_mut(), xlen, 1, 2, xf.as_raw_fd(), 0) }; assert!(xm as isize != -1, "mmap experts");
+            for (n, d, ty, off) in xinfos { if !n.contains("_exps.") { continue; } let n0 = d[0] as usize; let n1 = d.get(1).copied().unwrap_or(1) as usize;
+                t.insert(n, T { p: unsafe { xm.add((xb + off) as usize) } as *const u8, n0, n1, ty, rb: rowbytes(ty, n0) }); }
+            ebase = xm as usize; eprintln!("ENG_EXPERTS {xp}");
+        }
         let n_vocab = t["output.weight"].n1;
         let ks = &iqtables::KSIGNS_IQ2XS;
         let tb = Tabs { g3: iqtables::IQ3XXS_GRID, sg: std::array::from_fn(|k| (0..8).fold(0u64, |a, j| a | (if (ks[k] >> j) & 1 == 1 { 0xFFu64 } else { 0x01 }) << (8 * j))) };
         // CROC_ECACHE_MB=N: own expert cache of N MiB (E1-4); unset/0 = experts read through the mmap page cache
-        let ec = std::env::var("CROC_ECACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).map(|mb| std::sync::Mutex::new(ECache::open(path, mb << 20)));
-        Engine { m: M { t }, tb, n_vocab, base: mp as usize, ec, _pin: pin }
+        let ec = std::env::var("CROC_ECACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).map(|mb| std::sync::Mutex::new(ECache::open(xpath.as_deref().unwrap_or(path), mb << 20)));
+        Engine { m: M { t }, tb, n_vocab, base: ebase, ec, _pin: pin }
     }
     /// tokens at positions st.pos.. in one batch (prompt prefill); returns the logits of the last token; dump(t, il, residual)
     pub fn eval(&self, toks: &[u32], st: &mut State, dump: &mut dyn FnMut(usize, usize, &[f32])) -> Vec<f32> { self.eval_x(toks, st, dump, true) }
@@ -530,6 +543,11 @@ impl Engine {
         let mb = (w.rb * w.n1) as f64 / 1e6; eprintln!("BENCH {name} {mb:.1} MB: mm(4 thr) {:.3} ms = {:.1} GB/s; 1 thr {:.3} ms = {:.1} GB/s", t * 1e3, mb / t / 1e3, t2 * 1e3, mb / t2 / 1e3); }
     /// ENG_BENCHX: one expert repeated (hot) vs all 256 experts once each (cold, > L3), single thread (E1-16)
     pub fn bench_x(&self, name: &str) { let w = self.m.g(name);
+        if w.ty == 21 { let xs: Vec<f32> = (0..w.n0).map(|i| ((i * 7919 % 1000) as f32 / 500.0 - 1.0) * 3.0).collect(); let q = q8k(&xs); let (mut bad, mut n) = (0usize, 0usize);
+            for e in 0..256 { let t = w.sub(e); for r in 0..w.n1 { let mut v = [0f32; 1]; unsafe { vdot::iq3s_multi::<1>(w.n0 / 256, t.row(r), &[q.as_ptr()], &mut v, &iqtables::IQ3S_GRID); }
+                let b = vdot::iq3s_scalar(w.n0 / 256, t.row(r), q.as_ptr(), &iqtables::IQ3S_GRID); n += 1; if v[0].to_bits() != b.to_bits() { bad += 1; } } }
+            let t0 = std::time::Instant::now(); for e in 0..256 { let t = w.sub(e); for r in 0..w.n1 { let mut v = [0f32; 1]; unsafe { vdot::iq3s_multi::<1>(w.n0 / 256, t.row(r), &[q.as_ptr()], &mut v, &iqtables::IQ3S_GRID); } std::hint::black_box(v); } }
+            eprintln!("IQ3SCHECK {name}: rows {n} mismatches {bad}; avx2 {:.3} ms per expert", t0.elapsed().as_secs_f64() / 256.0 * 1e3); return; }
         if w.ty == 23 { let xs: Vec<f32> = (0..w.n0).map(|i| ((i * 7919 % 1000) as f32 / 500.0 - 1.0) * 3.0).collect(); let q = q8k(&xs); let mut bad = 0usize; let mut n = 0usize;
             for e in 0..256 { let t = w.sub(e); for r in 0..w.n1 { let row = t.row(r); let a = unsafe { iq4xs_avx2(w.n0 / 256, row, q.as_ptr()) }; let b = iq4xs_scalar(w.n0 / 256, row, q.as_ptr()); n += 1; if a.to_bits() != b.to_bits() { bad += 1; } } }
             let t0 = std::time::Instant::now(); for e in 0..256 { let t = w.sub(e); for r in 0..w.n1 { std::hint::black_box(unsafe { iq4xs_avx2(w.n0 / 256, t.row(r), q.as_ptr()) }); } } let ta = t0.elapsed().as_secs_f64() / 256.0;
