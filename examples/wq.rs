@@ -150,7 +150,7 @@ fn gptq_mode(a: &[String]) {
         for (x, &g) in rows.iter().zip(ws) { let g2 = (g * g) as f64; for i in 0..n { let xi = x[i] as f64 * g2; for j in 0..=i { h[i * n + j] += xi * x[j] as f64; } } }
         for i in 0..n { for j in 0..i { h[j * n + i] = h[i * n + j]; } } h };
     let (tg, bg) = get(&format!("blk.{il}.ffn_gate_exps.weight")); let (tu, bu) = get(&format!("blk.{il}.ffn_up_exps.weight")); let (tdn, bdn) = get(&format!("blk.{il}.ffn_down_exps.weight"));
-    let mut tot = [[0f64; 6]; 3]; let mut otot = [0f64; 8]; let mut oden = 0f64; let lut = iq3s_lut(); let mut den = [0f64; 3];
+    let mut tot = [[0f64; 7]; 3]; let mut otot = [0f64; 11]; let dmp: f64 = std::env::var("WQ_DAMP").ok().and_then(|v| v.parse().ok()).unwrap_or(0.01); let mut oden = 0f64; let lut = iq3s_lut(); let mut den = [0f64; 3];
     for &e in order.iter().step_by(256 / ne).take(ne) { // spread over the token-count ranking (frequent ... rare experts)
         let (tr, ev): (Vec<_>, Vec<_>) = routed[e].iter().partition(|&&(t, _)| t < ntr);
         let xs = |v: &[&(usize, f32)]| -> (Vec<Vec<f32>>, Vec<f32>) { (v.iter().map(|&&(t, _)| hd[t * d..(t + 1) * d].to_vec()).collect(), v.iter().map(|&&(_, g)| g).collect()) };
@@ -161,35 +161,35 @@ fn gptq_mode(a: &[String]) {
         let act = |x: &[f32]| -> Vec<f32> { (0..512).map(|r| { let g: f32 = wg[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); let u: f32 = wu[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); g / (1. + (-g).exp()) * u }).collect() };
         let atr: Vec<Vec<f32>> = xtr.iter().map(|x| act(x)).collect(); let aev: Vec<Vec<f32>> = xev.iter().map(|x| act(x)).collect();
         let (hdtr, hdev) = (hess(&atr, &gtr, 512), hess(&aev, &gev, 512));
-        let mut line = format!("expert {e} tok {}/{}:", xtr.len(), xev.len()); let mut mats: Vec<[Vec<f32>; 4]> = Vec::new();
+        let mut line = format!("expert {e} tok {}/{}:", xtr.len(), xev.len()); let mut mats: Vec<[Vec<f32>; 7]> = Vec::new();
         for (k, (w, ty, b, n, r, ht, he)) in [(&wg, tg, &bg, d, 512usize, &htr, &hev), (&wu, tu, &bu, d, 512, &htr, &hev), (&wd, tdn, &bdn, 512, 2048, &hdtr, &hdev)].into_iter().enumerate() {
             let rb = rowbytes(ty, n); let bb = b(e, r, rb); let qu: Vec<f32> = (0..r).flat_map(|i| deq_row(ty, &bb[i * rb..(i + 1) * rb], n)).collect();
             let imp: Vec<f32> = (0..n).map(|i| ht[i * n + i] as f32 + 1e-8).collect(); let qr: Vec<f32> = w.chunks(n).flat_map(|x| rtn_iq4(x, &imp)).collect();
-            let mut hh = ht.to_vec(); damp(&mut hh, n, 0.01); let uu = hinv_upper(&hh, n); let mut wc = w.to_vec(); let mut pkg = gptq_pack(&mut wc, r, n, &uu, &imp); let qg: Vec<f32> = pkg.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect(); let trq = std::time::Instant::now(); requant_iq4(&mut pkg, w, r, n, &hh, std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4)); let qrq: Vec<f32> = pkg.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect(); eprintln!("rq {:.1}s", trq.elapsed().as_secs_f64());
-            let (q3, q3rq): (Vec<f32>, Vec<f32>) = if k < 2 { let mut w3 = w.to_vec(); let mut p3 = gptq3_pack(&mut w3, r, n, &uu, &imp, &lut); let a = p3.chunks(rowbytes(21, n)).flat_map(|b| deq_row(21, b, n)).collect(); requant_iq3(&mut p3, w, r, n, &hh, &lut, std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4)); (a, p3.chunks(rowbytes(21, n)).flat_map(|b| deq_row(21, b, n)).collect()) } else { (qg.clone(), qrq.clone()) };
+            let mut hh = ht.to_vec(); damp(&mut hh, n, dmp); let uu = hinv_upper(&hh, n); let mut wc = w.to_vec(); let mut pkg = gptq_pack(&mut wc, r, n, &uu, &imp); let qg: Vec<f32> = pkg.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect(); let trq = std::time::Instant::now(); requant_iq4(&mut pkg, w, r, n, &hh, std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4)); let qrq: Vec<f32> = pkg.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect(); let mut pao = gptq_pack_ao(w, r, n, &hh, &imp); requant_iq4(&mut pao, w, r, n, &hh, std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4)); let qao: Vec<f32> = pao.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect(); eprintln!("rq {:.1}s", trq.elapsed().as_secs_f64());
+            let (q3, q3rq): (Vec<f32>, Vec<f32>) = if k < 2 { let mut w3 = w.to_vec(); let mut p3 = gptq3_pack(&mut w3, r, n, &uu, &imp, &lut); let a = p3.chunks(rowbytes(21, n)).flat_map(|b| deq_row(21, b, n)).collect(); requant_iq3(&mut p3, w, r, n, &hh, &lut, std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4)); (a, p3.chunks(rowbytes(21, n)).flat_map(|b| deq_row(21, b, n)).collect()) } else { (qg.clone(), qrq.clone()) }; let q3ao: Vec<f32> = if k < 2 { let mut p = gptq3_pack_ao(w, r, n, &hh, &imp, &lut); requant_iq3(&mut p, w, r, n, &hh, &lut, std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4)); p.chunks(rowbytes(21, n)).flat_map(|b| deq_row(21, b, n)).collect() } else { qao.clone() };
             let s = relerr(w, w, n, Some(he)).1; den[k] += s;
-            for (j, q) in [&qu, &qr, &qg, &q3, &qrq, &q3rq].into_iter().enumerate() { let v = relerr(w, q, n, Some(he)).0; tot[k][j] += v; line += &format!(" {}", if j == 0 { format!("[{}] u{ty} {:.4}", ["gate", "up", "down"][k], v / s) } else { format!("{:.4}", v / s) }); }
-            mats.push([qu.clone(), qg.clone(), qrq.clone(), q3rq.clone()]);
+            for (j, q) in [&qu, &qr, &qg, &q3, &qrq, &q3rq, &qao].into_iter().enumerate() { let v = relerr(w, q, n, Some(he)).0; tot[k][j] += v; line += &format!(" {}", if j == 0 { format!("[{}] u{ty} {:.4}", ["gate", "up", "down"][k], v / s) } else { format!("{:.4}", v / s) }); }
+            mats.push([qu.clone(), qg.clone(), qrq.clone(), q3rq.clone(), qao.clone(), qr.clone(), q3ao.clone()]);
         }
         println!("{line}");
         // E1-35b: asymmetric down (GPTAQ objective inside the expert): input a~ from the quantized gate/up, target W_d a(BF16)
         let actq = |mg: &[f32], mu: &[f32], x: &[f32]| -> Vec<f32> { (0..512).map(|r| { let g: f32 = mg[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); let u: f32 = mu[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); g / (1. + (-g).exp()) * u }).collect() };
         let asym = |mi: usize| -> Vec<f32> { let aq: Vec<Vec<f32>> = xtr.iter().map(|x| actq(&mats[0][mi], &mats[1][mi], x)).collect(); let mut ht2 = hess(&aq, &gtr, 512); let mut cm = vec![0f64; 512 * 512];
         for ((q, a), &g) in aq.iter().zip(&atr).zip(&gtr) { let g2 = (g * g) as f64; for i in 0..512 { let qi = q[i] as f64 * g2; for j in 0..512 { cm[i * 512 + j] += qi * (q[j] - a[j]) as f64; } } }
-        let imp2: Vec<f32> = (0..512).map(|i| ht2[i * 512 + i] as f32 + 1e-8).collect(); damp(&mut ht2, 512, 0.01); let u2 = hinv_upper(&ht2, 512); let mut wdc = wd.clone(); let mut pa = gptq_pack(&mut wdc, 2048, 512, &u2, &imp2);
+        let imp2: Vec<f32> = (0..512).map(|i| ht2[i * 512 + i] as f32 + 1e-8).collect(); damp(&mut ht2, 512, dmp); let u2 = hinv_upper(&ht2, 512); let mut wdc = wd.clone(); let mut pa = gptq_pack(&mut wdc, 2048, 512, &u2, &imp2);
         requant_iq4c(&mut pa, &wd, 2048, 512, &ht2, Some(&cm), std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4)); pa.chunks(rowbytes(23, 512)).flat_map(|b| deq_row(23, b, 512)).collect() }; let qa = asym(2); let qa3 = asym(3);
         let yout = |mg: &[f32], mu: &[f32], md: &[f32], x: &[f32]| -> Vec<f32> { let a = actq(mg, mu, x); (0..2048).map(|o| md[o * 512..(o + 1) * 512].iter().zip(&a).map(|(p, q)| p * q).sum()).collect() };
-        let cfgs: [(&[f32], &[f32], &[f32]); 5] = [(&mats[0][0], &mats[1][0], &mats[2][0]), (&mats[0][1], &mats[1][1], &mats[2][1]), (&mats[0][2], &mats[1][2], &mats[2][2]), (&mats[0][2], &mats[1][2], &qa), (&mats[0][3], &mats[1][3], &qa3)];
-        let mut oline = format!("expert {e} OUT (unsloth | GPTQ | GPTQ+RQ | GPTQ+RQ+asym-down | IQ3_S GPTQ+RQ+asym-down):"); let mut yden = 0f64; let mut ynum = [0f64; 5];
+        let cfgs: [(&[f32], &[f32], &[f32]); 8] = [(&mats[0][0], &mats[1][0], &mats[2][0]), (&mats[0][1], &mats[1][1], &mats[2][1]), (&mats[0][2], &mats[1][2], &mats[2][2]), (&mats[0][2], &mats[1][2], &qa), (&mats[0][3], &mats[1][3], &qa3), (&mats[0][4], &mats[1][4], &mats[2][4]), (&mats[0][5], &mats[1][5], &mats[2][5]), (&mats[0][6], &mats[1][6], &mats[2][4])];
+        let mut oline = format!("expert {e} OUT (unsloth | GPTQ | GPTQ+RQ | GPTQ+RQ+asym-down | IQ3_S GPTQ+RQ+asym-down | AO+RQ IQ4_XS | RTN IQ4_XS | AO+RQ IQ3_S gate/up):"); let mut yden = 0f64; let mut ynum = [0f64; 8];
         for (x, &g) in xev.iter().zip(&gev) { let g2 = (g * g) as f64; let yr = yout(&wg, &wu, &wd, x); yden += g2 * yr.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
             for (ci, c) in cfgs.iter().enumerate() { let yc = yout(c.0, c.1, c.2, x); ynum[ci] += g2 * yr.iter().zip(&yc).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>(); } }
-        for ci in 0..5 { otot[ci] += ynum[ci]; oline += &format!(" {:.5}", ynum[ci] / yden); } oden += yden; println!("{oline}");
+        for ci in 0..8 { otot[if ci >= 5 { ci + 3 } else { ci }] += ynum[ci]; oline += &format!(" {:.5}", ynum[ci] / yden); } oden += yden; println!("{oline}");
         // E1-36: Hadamard-rotated experts (x' = FWHT(d.x)/sqrt n at runtime, W' = W R stored); GPTQ+RQ in the rotated basis, same output metric
         let (d1, d2) = (rsign(2048, 1), rsign(512, 2)); let rot = |x: &[f32], dd: &[f32]| -> Vec<f32> { let mut v: Vec<f32> = x.iter().zip(dd).map(|(a, b)| a * b).collect(); fwht(&mut v); let s = 1. / (v.len() as f32).sqrt(); v.iter().map(|a| a * s).collect() };
         let rw = |w: &[f32], n: usize, dd: &[f32]| -> Vec<f32> { w.chunks(n).flat_map(|row| rot(row, dd)).collect() };
         let xtr_r: Vec<Vec<f32>> = xtr.iter().map(|x| rot(x, &d1)).collect(); let atr_r: Vec<Vec<f32>> = atr.iter().map(|a| rot(a, &d2)).collect();
         let rq = std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-        let quant = |w: &[f32], r: usize, n: usize, xs: &[Vec<f32>], iq3: bool| -> Vec<f32> { let mut h = hess(xs, &gtr, n); let imp: Vec<f32> = (0..n).map(|i| h[i * n + i] as f32 + 1e-8).collect(); damp(&mut h, n, 0.01); let u = hinv_upper(&h, n); let mut wc = w.to_vec();
+        let quant = |w: &[f32], r: usize, n: usize, xs: &[Vec<f32>], iq3: bool| -> Vec<f32> { let mut h = hess(xs, &gtr, n); let imp: Vec<f32> = (0..n).map(|i| h[i * n + i] as f32 + 1e-8).collect(); damp(&mut h, n, dmp); let u = hinv_upper(&h, n); let mut wc = w.to_vec();
             if iq3 { let mut p = gptq3_pack(&mut wc, r, n, &u, &imp, &lut); requant_iq3(&mut p, w, r, n, &h, &lut, rq); p.chunks(rowbytes(21, n)).flat_map(|b| deq_row(21, b, n)).collect() } else { let mut p = gptq_pack(&mut wc, r, n, &u, &imp); requant_iq4(&mut p, w, r, n, &h, rq); p.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect() } };
         let (wgr, wur, wdr) = (rw(&wg, d, &d1), rw(&wu, d, &d1), rw(&wd, 512, &d2));
         let (gq4, uq4, gq3, uq3, dq4) = (quant(&wgr, 512, d, &xtr_r, false), quant(&wur, 512, d, &xtr_r, false), quant(&wgr, 512, d, &xtr_r, true), quant(&wur, 512, d, &xtr_r, true), quant(&wdr, 2048, 512, &atr_r, false));
@@ -199,8 +199,8 @@ fn gptq_mode(a: &[String]) {
             for (ci, c) in [(&wgr, &wur, &wdr), (&gq4, &uq4, &dq4), (&gq3, &uq3, &dq4)].iter().enumerate() { let yc = yrot(c.0, c.1, c.2, x); rn[ci] += g2 * yr.iter().zip(&yc).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>(); } }
         for ci in 0..3 { otot[5 + ci] += rn[ci]; rline += &format!(" {:.6}", rn[ci] / yden); } println!("{rline}");
     }
-    for k in 0..3 { println!("TOTAL {}: unsloth {:.5} RTN-IQ4_XS {:.5} GPTQ-IQ4_XS {:.5} GPTQ-IQ3_S {:.5} GPTQ+RQ-IQ4_XS {:.5} GPTQ+RQ-IQ3_S {:.5}", ["gate", "up", "down"][k], tot[k][0] / den[k], tot[k][1] / den[k], tot[k][2] / den[k], tot[k][3] / den[k], tot[k][4] / den[k], tot[k][5] / den[k]); }
-    println!("TOTAL OUT: unsloth {:.5} GPTQ {:.5} GPTQ+RQ {:.5} GPTQ+RQ+asym-down {:.5} IQ3_S-GPTQ+RQ+asym {:.5} ROT-check {:.6} ROT-GPTQ+RQ-IQ4_XS {:.5} ROT-GPTQ+RQ-IQ3_S {:.5}", otot[0] / oden, otot[1] / oden, otot[2] / oden, otot[3] / oden, otot[4] / oden, otot[5] / oden, otot[6] / oden, otot[7] / oden);
+    for k in 0..3 { println!("TOTAL {}: unsloth {:.5} RTN-IQ4_XS {:.5} GPTQ-IQ4_XS {:.5} GPTQ-IQ3_S {:.5} GPTQ+RQ-IQ4_XS {:.5} GPTQ+RQ-IQ3_S {:.5} AO+RQ-IQ4_XS {:.5}", ["gate", "up", "down"][k], tot[k][0] / den[k], tot[k][1] / den[k], tot[k][2] / den[k], tot[k][3] / den[k], tot[k][4] / den[k], tot[k][5] / den[k], tot[k][6] / den[k]); }
+    println!("TOTAL OUT: unsloth {:.5} GPTQ {:.5} GPTQ+RQ {:.5} GPTQ+RQ+asym-down {:.5} IQ3_S-GPTQ+RQ+asym {:.5} ROT-check {:.6} ROT-GPTQ+RQ-IQ4_XS {:.5} ROT-GPTQ+RQ-IQ3_S {:.5} AO+RQ-IQ4_XS {:.5} RTN-IQ4_XS {:.5} AO+RQ-IQ3_S {:.5}", otot[0] / oden, otot[1] / oden, otot[2] / oden, otot[3] / oden, otot[4] / oden, otot[5] / oden, otot[6] / oden, otot[7] / oden, otot[8] / oden, otot[9] / oden, otot[10] / oden);
 }
 
 // ---------------------------------------------------------------- E1-33 build: streamed GPTQ requantization into a new GGUF
@@ -371,7 +371,10 @@ fn selftest() { let n = 256; let mut s = 12345u64; let mut rnd = || { s ^= s << 
     let (a1, _) = relerr(&w0, &p3.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect::<Vec<_>>(), n, Some(&hd)); println!("requant: H-err {:.5} -> {:.5} ({:.1}% less, {:.2}s), changed bytes {}", a0 / s0, a1 / s0, 100. * (1. - a1 / a0), t.elapsed().as_secs_f64(), p1.iter().zip(&p3).filter(|(a, b)| a != b).count()); assert!(a1 <= a0 * (1. + 1e-9));
     let lut = iq3s_lut(); let mut w3 = w0.clone(); let p4 = gptq3_pack(&mut w3, 64, n, &u2, &imp, &lut); let mut p5 = p4.clone(); let dq3 = |p: &[u8]| p.chunks(rowbytes(21, n)).flat_map(|b| deq_row(21, b, n)).collect::<Vec<_>>();
     let (b0, s3) = relerr(&w0, &dq3(&p4), n, Some(&hd)); requant_iq3(&mut p5, &w0, 64, n, &hd, &lut, 8); let (b1, _) = relerr(&w0, &dq3(&p5), n, Some(&hd));
-    println!("requant3: H-err {:.5} -> {:.5} ({:.1}% less)", b0 / s3, b1 / s3, 100. * (1. - b1 / b0)); assert!(b1 <= b0 * (1. + 1e-6)); }
+    println!("requant3: H-err {:.5} -> {:.5} ({:.1}% less)", b0 / s3, b1 / s3, 100. * (1. - b1 / b0)); assert!(b1 <= b0 * (1. + 1e-6));
+    let mut pa = gptq_pack_ao(&w0, 64, n, &hd, &imp); let (c0, _) = relerr(&w0, &pa.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect::<Vec<_>>(), n, Some(&hd)); requant_iq4(&mut pa, &w0, 64, n, &hd, 8);
+    let (c1, _) = relerr(&w0, &pa.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect::<Vec<_>>(), n, Some(&hd)); println!("act-order: H-err {:.5} (natural {:.5}), +RQ {:.5} (natural+RQ {:.5})", c0 / s0, a0 / s0, c1 / s0, a1 / s0);
+    let lut2 = iq3s_lut(); let p6 = gptq3_pack_ao(&w0, 64, n, &hd, &imp, &lut2); let (e6, _) = relerr(&w0, &p6.chunks(rowbytes(21, n)).flat_map(|b| deq_row(21, b, n)).collect::<Vec<_>>(), n, Some(&hd)); println!("iq3 act-order: H-err {:.5} (natural {:.5})", e6 / s0, b0 / s3); }
 /// `wq timing`: one expert's GPTQ cost at n = 2048 (H inverse + gate/up 1024 rows) and n = 512 (down 2048 rows)
 fn timing() { for (n, r) in [(2048usize, 1024usize), (512, 2048)] { let mut h = vec![0f64; n * n]; for i in 0..n { h[i * n + i] = 1. + (i % 7) as f64; if i > 0 { h[i * n + i - 1] = 0.3; h[(i - 1) * n + i] = 0.3; } }
     let t = std::time::Instant::now(); let u = hinv_upper(&h, n); let t1 = t.elapsed().as_secs_f64();
@@ -497,3 +500,53 @@ fn rqprof() { let (n, r, k) = (2048usize, 256usize, 3000usize); let mut s = 7u64
 fn fwht(v: &mut [f32]) { let n = v.len(); let mut h = 1; while h < n { for i in (0..n).step_by(2 * h) { for j in i..i + h { let (a, b) = (v[j], v[j + h]); v[j] = a + b; v[j + h] = a - b; } } h *= 2; } }
 /// fixed random +-1 diagonal for the rotation (seeded; the engine must use the same seed)
 fn rsign(n: usize, seed: u64) -> Vec<f32> { let mut s = 0x9E3779B97F4A7C15u64 ^ seed.wrapping_mul(0xD1B54A32D192ED03); (0..n).map(|_| { s ^= s << 13; s ^= s >> 7; s ^= s << 17; if s & 1 == 1 { -1. } else { 1. } }).collect() }
+// ---------------------------------------------------------------- E1-37 act-order GPTQ with static scales (IQ4_XS; format unchanged)
+/// columns processed by descending H_ii (2611.01669: gate/up act-order ~ Hadamard); sub-block scales fixed upfront from the original weights
+fn gptq_pack_ao(w: &[f32], r: usize, n: usize, h: &[f64], imp: &[f32]) -> Vec<u8> { if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") { unsafe { gptq_ao_avx(w, r, n, h, imp) } } else { gptq_ao_g(w, r, n, h, imp) } }
+#[target_feature(enable = "avx2,fma")] unsafe fn gptq_ao_avx(w: &[f32], r: usize, n: usize, h: &[f64], imp: &[f32]) -> Vec<u8> { gptq_ao_g(w, r, n, h, imp) }
+#[inline(always)] fn gptq_ao_g(w: &[f32], r: usize, n: usize, h: &[f64], imp: &[f32]) -> Vec<u8> {
+    let mut perm: Vec<usize> = (0..n).collect(); perm.sort_by(|&a, &b| h[b * n + b].partial_cmp(&h[a * n + a]).unwrap());
+    let hp: Vec<f64> = (0..n * n).map(|k| h[perm[k / n] * n + perm[k % n]]).collect(); let u = hinv_upper(&hp, n); let uf: Vec<f32> = u.iter().map(|&v| v as f32).collect();
+    let (mut dd, mut ll, mut dl) = (vec![0f32; r * n / 256], vec![0i32; r * n / 32], vec![0f32; r * n / 32]);
+    for row in 0..r { for sb in 0..n / 256 { let x = &w[row * n + sb * 256..row * n + sb * 256 + 256]; let mut s = [0f32; 8];
+        for ib in 0..8 { s[ib] = best_scale(&x[ib * 32..ib * 32 + 32], &imp[sb * 256 + ib * 32..sb * 256 + ib * 32 + 32]); }
+        let (d, l) = sb_scales(&s); dd[row * n / 256 + sb] = d; for ib in 0..8 { ll[row * n / 32 + sb * 8 + ib] = l[ib]; dl[row * n / 32 + sb * 8 + ib] = d * l[ib] as f32; } } }
+    let mut wp: Vec<f32> = (0..r * n).map(|k| w[(k / n) * n + perm[k % n]]).collect(); let mut ix = vec![0u8; r * n];
+    const B: usize = 128; let mut eb = vec![0f32; r * B];
+    for c0 in (0..n).step_by(B) { let c1 = (c0 + B).min(n);
+        for c in c0..c1 { let ucc = u[c * n + c]; let urow = &uf[c * n + c + 1..c * n + c1]; let oc = perm[c];
+            for row in 0..r { let x = wp[row * n + c]; let s = dl[row * n / 32 + oc / 32]; let k = if s != 0. { near(x / s) } else { 8 }; let qv = if s != 0. { s * KV[k] } else { 0. };
+                ix[row * n + oc] = k as u8; let e = ((x - qv) as f64 / ucc) as f32; eb[row * B + c - c0] = e;
+                for (wj, &uj) in wp[row * n + c + 1..row * n + c1].iter_mut().zip(urow) { *wj -= e * uj; } } }
+        if c1 < n { for row in 0..r { let wr = &mut wp[row * n + c1..(row + 1) * n]; for k in 0..c1 - c0 { let e = eb[row * B + k]; if e == 0. { continue; }
+            for (wj, &uj) in wr.iter_mut().zip(&uf[(c0 + k) * n + c1..(c0 + k + 1) * n]) { *wj -= e * uj; } } } } }
+    pack_iq4(r, n, &dd, &ll, &ix) }
+/// IQ3_S act-order: groups of 4 columns ordered by sum H_ii, static sub-block scales from the original weights (format unchanged)
+fn gptq3_pack_ao(w: &[f32], r: usize, n: usize, h: &[f64], imp: &[f32], lut: &[u16]) -> Vec<u8> { if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") { unsafe { gptq3_ao_avx(w, r, n, h, imp, lut) } } else { gptq3_ao_g(w, r, n, h, imp, lut) } }
+#[target_feature(enable = "avx2,fma")] unsafe fn gptq3_ao_avx(w: &[f32], r: usize, n: usize, h: &[f64], imp: &[f32], lut: &[u16]) -> Vec<u8> { gptq3_ao_g(w, r, n, h, imp, lut) }
+#[inline(always)] fn gptq3_ao_g(w: &[f32], r: usize, n: usize, h: &[f64], imp: &[f32], lut: &[u16]) -> Vec<u8> {
+    let ng = n / 4; let mut go: Vec<usize> = (0..ng).collect(); let gw = |g: usize| (0..4).map(|j| h[(4 * g + j) * n + 4 * g + j]).sum::<f64>(); go.sort_by(|&a, &b| gw(b).partial_cmp(&gw(a)).unwrap());
+    let perm: Vec<usize> = go.iter().flat_map(|&g| (0..4).map(move |j| 4 * g + j)).collect();
+    let hp: Vec<f64> = (0..n * n).map(|k| h[perm[k / n] * n + perm[k % n]]).collect(); let u = hinv_upper(&hp, n); let uf: Vec<f32> = u.iter().map(|&v| v as f32).collect();
+    let nsb = n / 256; let (mut dd, mut sc, mut gi, mut sg, mut db) = (vec![0f32; r * nsb], vec![0u8; r * n / 32], vec![0u16; r * ng], vec![0u8; r * ng], vec![0f32; r * n / 32]);
+    for row in 0..r { for sb in 0..nsb { let x = &w[row * n + sb * 256..row * n + sb * 256 + 256]; let mut s = [0f32; 8];
+        for ib in 0..8 { s[ib] = best_scale3(&x[ib * 32..ib * 32 + 32], &imp[sb * 256 + ib * 32..sb * 256 + ib * 32 + 32], lut); }
+        let m = s.iter().fold(0f32, |a, &b| a.max(b)); let d = f16(f2h(m / 31.)); dd[row * nsb + sb] = d;
+        for ib in 0..8 { let k = if d > 0. { ((s[ib] / d - 1.) * 0.5).round().clamp(0., 15.) as u8 } else { 0 }; sc[row * n / 32 + sb * 8 + ib] = k; db[row * n / 32 + sb * 8 + ib] = d * (1 + 2 * k as i32) as f32; } } }
+    let mut wp: Vec<f32> = (0..r * n).map(|k| w[(k / n) * n + perm[k % n]]).collect();
+    const B: usize = 128; let mut eb = vec![0f32; r * B];
+    for c0 in (0..n).step_by(B) { let c1 = (c0 + B).min(n);
+        for c in (c0..c1).step_by(4) { let og = perm[c] / 4;
+            for row in 0..r { let x: [f32; 4] = wp[row * n + c..row * n + c + 4].try_into().unwrap(); let s = db[row * n / 32 + og / 8];
+                let (g, sgn, q) = q3grp(&x, s, lut); gi[row * ng + og] = g; sg[row * ng + og] = sgn;
+                for j in 0..4 { let e = ((x[j] - q[j]) as f64 / u[(c + j) * n + c + j]) as f32; eb[row * B + c + j - c0] = e;
+                    if c + 4 < c1 { for (wj, &uj) in wp[row * n + c + 4..row * n + c1].iter_mut().zip(&uf[(c + j) * n + c + 4..(c + j) * n + c1]) { *wj -= e * uj; } } } } }
+        if c1 < n { for row in 0..r { let wr = &mut wp[row * n + c1..(row + 1) * n]; for k in 0..c1 - c0 { let e = eb[row * B + k]; if e == 0. { continue; }
+            for (wj, &uj) in wr.iter_mut().zip(&uf[(c0 + k) * n + c1..(c0 + k + 1) * n]) { *wj -= e * uj; } } } } }
+    let mut o = Vec::with_capacity(r * nsb * 110);
+    for row in 0..r { for sb in 0..nsb { let g0 = row * ng + sb * 64; o.extend(f2h(dd[row * nsb + sb]).to_le_bytes());
+        for k in 0..64 { o.push((gi[g0 + k] & 255) as u8); }
+        for ib in 0..8 { let mut hh = 0u8; for k in 0..8 { if gi[g0 + ib * 8 + k] & 256 != 0 { hh |= 1 << k; } } o.push(hh); }
+        for ib in 0..8 { for l in 0..4 { o.push(sg[g0 + ib * 8 + 2 * l] | (sg[g0 + ib * 8 + 2 * l + 1] << 4)); } }
+        for k in 0..4 { o.push(sc[row * n / 32 + sb * 8 + 2 * k] | (sc[row * n / 32 + sb * 8 + 2 * k + 1] << 4)); } } }
+    o }
