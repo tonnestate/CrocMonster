@@ -254,8 +254,8 @@ fn damp(h: &mut [f64], n: usize, frac: f64) { let m = (0..n).map(|i| h[i * n + i
 struct Hf { dir: String, idx: String }
 impl Hf {
     const U: &'static str = "https://huggingface.co/Qwen/Qwen3.6-35B-A3B/resolve/345d467b117d1fd5eda9b879a5988de9ae5f47a7/";
-    fn curl(&self, url: &str, range: Option<(u64, u64)>, out: &str) { let mut c = std::process::Command::new("curl"); c.args(["-sfL", "--retry", "5", "-o", out, url]);
-        if let Some((a, b)) = range { c.args(["-r", &format!("{a}-{b}")]); } assert!(c.status().unwrap().success(), "curl {url}"); }
+    fn curl(&self, url: &str, range: Option<(u64, u64)>, out: &str) { let mut c = std::process::Command::new("curl"); c.args(["-sfL", "--retry", "8", "--retry-all-errors", "--retry-delay", "5", "-o", out, url]);
+        if let Some((a, b)) = range { c.args(["-r", &format!("{a}-{b}")]); } for k in 0..4 { if c.status().unwrap().success() { return; } eprintln!("curl retry {k} {url}"); std::thread::sleep(std::time::Duration::from_secs(30)); } panic!("curl {url}"); }
     fn new(dir: &str) -> Hf { let p = format!("{dir}/index.json"); if !std::path::Path::new(&p).exists() { Hf { dir: dir.into(), idx: String::new() }.curl(&format!("{}model.safetensors.index.json", Self::U), None, &p); }
         Hf { dir: dir.into(), idx: std::fs::read_to_string(p).unwrap() } }
     fn get(&self, name: &str) -> Vec<u8> {
