@@ -29,7 +29,22 @@ impl Srv {
         let t1 = t0.elapsed().as_secs_f64();
         let (mut out, mut probs, mut stype, mut shown) = (Vec::new(), Vec::new(), "limit", 0usize);
         let mut text = String::new();
+        // E1-26c DEER (arXiv 2504.15895, adapted): while thinking, at each new paragraph (>= 32 tokens after the last probe) probe a trial
+        // answer; if its confidence (geometric mean of max softmax) > λ, end thinking there. CROC_DEER=λ (default 0.95), 0 = off.
+        let lam: f64 = std::env::var("CROC_DEER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.95);
+        let te = self.t.id("</think>"); let mut lastp = 0usize;
+        let gr = |l: &[f32]| l.iter().enumerate().fold((0, f32::NEG_INFINITY), |a, (i, &v)| if v > a.1 { (i, v) } else { a }).0;
+        let pm = |l: &[f32]| { let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max); 1.0 / l.iter().map(|&v| ((v - m) as f64).exp()).sum::<f64>() };
         for _ in 0..n_predict {
+            if lam > 0.0 && budget.is_some() && te.map_or(false, |t| !out.contains(&t)) && out.len() >= lastp + 32 && text.ends_with("\n\n") {
+                lastp = out.len(); let snap = engine::Snap::of(&self.st);
+                let mut l2 = self.e.eval(&self.t.encode("\n\n**Final Answer**\n\\boxed{"), &mut self.st, &mut |_, _, _| {});
+                let (mut lp, mut k) = (0f64, 0usize);
+                for _ in 0..12 { let y = gr(&l2) as u32; if self.stops.contains(&y) || String::from_utf8_lossy(&self.t.decode(&[y])).contains('}') { break; }
+                    lp += pm(&l2).ln(); k += 1; l2 = self.e.step(y, &mut self.st, &mut |_, _| {}); }
+                snap.restore(&mut self.st);
+                if k > 0 && (lp / k as f64).exp() > lam { let f = self.t.encode("\n</think>\n\n"); lg = self.e.eval(&f, &mut self.st, &mut |_, _, _| {}); self.hist.extend(&f); out.extend(&f); }
+            }
             // thinking budget (E1-20, s1 budget forcing): after `budget` tokens without </think>, force the Qwen3 early-stop sentence + </think>
             if let (Some(b), Some(te)) = (budget, self.t.id("</think>")) { if out.len() == b && !out.contains(&te) {
                 let f = self.t.encode("\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n");
