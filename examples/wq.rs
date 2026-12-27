@@ -148,7 +148,7 @@ fn gptq_mode(a: &[String]) {
         for (x, &g) in rows.iter().zip(ws) { let g2 = (g * g) as f64; for i in 0..n { let xi = x[i] as f64 * g2; for j in 0..=i { h[i * n + j] += xi * x[j] as f64; } } }
         for i in 0..n { for j in 0..i { h[j * n + i] = h[i * n + j]; } } h };
     let (tg, bg) = get(&format!("blk.{il}.ffn_gate_exps.weight")); let (tu, bu) = get(&format!("blk.{il}.ffn_up_exps.weight")); let (tdn, bdn) = get(&format!("blk.{il}.ffn_down_exps.weight"));
-    let mut tot = [[0f64; 5]; 3]; let lut = iq3s_lut(); let mut den = [0f64; 3];
+    let mut tot = [[0f64; 5]; 3]; let mut otot = [0f64; 4]; let mut oden = 0f64; let lut = iq3s_lut(); let mut den = [0f64; 3];
     for &e in order.iter().step_by(256 / ne).take(ne) { // spread over the token-count ranking (frequent ... rare experts)
         let (tr, ev): (Vec<_>, Vec<_>) = routed[e].iter().partition(|&&(t, _)| t < ntr);
         let xs = |v: &[&(usize, f32)]| -> (Vec<Vec<f32>>, Vec<f32>) { (v.iter().map(|&&(t, _)| hd[t * d..(t + 1) * d].to_vec()).collect(), v.iter().map(|&&(_, g)| g).collect()) };
@@ -159,7 +159,7 @@ fn gptq_mode(a: &[String]) {
         let act = |x: &[f32]| -> Vec<f32> { (0..512).map(|r| { let g: f32 = wg[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); let u: f32 = wu[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); g / (1. + (-g).exp()) * u }).collect() };
         let atr: Vec<Vec<f32>> = xtr.iter().map(|x| act(x)).collect(); let aev: Vec<Vec<f32>> = xev.iter().map(|x| act(x)).collect();
         let (hdtr, hdev) = (hess(&atr, &gtr, 512), hess(&aev, &gev, 512));
-        let mut line = format!("expert {e} tok {}/{}:", xtr.len(), xev.len());
+        let mut line = format!("expert {e} tok {}/{}:", xtr.len(), xev.len()); let mut mats: Vec<[Vec<f32>; 3]> = Vec::new();
         for (k, (w, ty, b, n, r, ht, he)) in [(&wg, tg, &bg, d, 512usize, &htr, &hev), (&wu, tu, &bu, d, 512, &htr, &hev), (&wd, tdn, &bdn, 512, 2048, &hdtr, &hdev)].into_iter().enumerate() {
             let rb = rowbytes(ty, n); let bb = b(e, r, rb); let qu: Vec<f32> = (0..r).flat_map(|i| deq_row(ty, &bb[i * rb..(i + 1) * rb], n)).collect();
             let imp: Vec<f32> = (0..n).map(|i| ht[i * n + i] as f32 + 1e-8).collect(); let qr: Vec<f32> = w.chunks(n).flat_map(|x| rtn_iq4(x, &imp)).collect();
@@ -167,10 +167,24 @@ fn gptq_mode(a: &[String]) {
             let q3: Vec<f32> = if k < 2 { let mut w3 = w.to_vec(); gptq3_pack(&mut w3, r, n, &uu, &imp, &lut).chunks(rowbytes(21, n)).flat_map(|b| deq_row(21, b, n)).collect() } else { qg.clone() };
             let s = relerr(w, w, n, Some(he)).1; den[k] += s;
             for (j, q) in [&qu, &qr, &qg, &q3, &qrq].into_iter().enumerate() { let v = relerr(w, q, n, Some(he)).0; tot[k][j] += v; line += &format!(" {}", if j == 0 { format!("[{}] u{ty} {:.4}", ["gate", "up", "down"][k], v / s) } else { format!("{:.4}", v / s) }); }
+            mats.push([qu.clone(), qg.clone(), qrq.clone()]);
         }
         println!("{line}");
+        // E1-35b: asymmetric down (GPTAQ objective inside the expert): input a~ from the quantized gate/up, target W_d a(BF16)
+        let actq = |mg: &[f32], mu: &[f32], x: &[f32]| -> Vec<f32> { (0..512).map(|r| { let g: f32 = mg[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); let u: f32 = mu[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); g / (1. + (-g).exp()) * u }).collect() };
+        let aq: Vec<Vec<f32>> = xtr.iter().map(|x| actq(&mats[0][2], &mats[1][2], x)).collect(); let mut ht2 = hess(&aq, &gtr, 512); let mut cm = vec![0f64; 512 * 512];
+        for ((q, a), &g) in aq.iter().zip(&atr).zip(&gtr) { let g2 = (g * g) as f64; for i in 0..512 { let qi = q[i] as f64 * g2; for j in 0..512 { cm[i * 512 + j] += qi * (q[j] - a[j]) as f64; } } }
+        let imp2: Vec<f32> = (0..512).map(|i| ht2[i * 512 + i] as f32 + 1e-8).collect(); damp(&mut ht2, 512, 0.01); let u2 = hinv_upper(&ht2, 512); let mut wdc = wd.clone(); let mut pa = gptq_pack(&mut wdc, 2048, 512, &u2, &imp2);
+        requant_iq4c(&mut pa, &wd, 2048, 512, &ht2, Some(&cm), std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4)); let qa: Vec<f32> = pa.chunks(rowbytes(23, 512)).flat_map(|b| deq_row(23, b, 512)).collect();
+        let yout = |mg: &[f32], mu: &[f32], md: &[f32], x: &[f32]| -> Vec<f32> { let a = actq(mg, mu, x); (0..2048).map(|o| md[o * 512..(o + 1) * 512].iter().zip(&a).map(|(p, q)| p * q).sum()).collect() };
+        let cfgs: [(&[f32], &[f32], &[f32]); 4] = [(&mats[0][0], &mats[1][0], &mats[2][0]), (&mats[0][1], &mats[1][1], &mats[2][1]), (&mats[0][2], &mats[1][2], &mats[2][2]), (&mats[0][2], &mats[1][2], &qa)];
+        let mut oline = format!("expert {e} OUT (unsloth | GPTQ | GPTQ+RQ | GPTQ+RQ+asym-down):"); let mut yden = 0f64; let mut ynum = [0f64; 4];
+        for (x, &g) in xev.iter().zip(&gev) { let g2 = (g * g) as f64; let yr = yout(&wg, &wu, &wd, x); yden += g2 * yr.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+            for (ci, c) in cfgs.iter().enumerate() { let yc = yout(c.0, c.1, c.2, x); ynum[ci] += g2 * yr.iter().zip(&yc).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>(); } }
+        for ci in 0..4 { otot[ci] += ynum[ci]; oline += &format!(" {:.5}", ynum[ci] / yden); } oden += yden; println!("{oline}");
     }
     for k in 0..3 { println!("TOTAL {}: unsloth {:.5} RTN-IQ4_XS {:.5} GPTQ-IQ4_XS {:.5} GPTQ-IQ3_S {:.5} GPTQ+RQ-IQ4_XS {:.5}", ["gate", "up", "down"][k], tot[k][0] / den[k], tot[k][1] / den[k], tot[k][2] / den[k], tot[k][3] / den[k], tot[k][4] / den[k]); }
+    println!("TOTAL OUT: unsloth {:.5} GPTQ {:.5} GPTQ+RQ {:.5} GPTQ+RQ+asym-down {:.5}", otot[0] / oden, otot[1] / oden, otot[2] / oden, otot[3] / oden);
 }
 
 // ---------------------------------------------------------------- E1-33 build: streamed GPTQ requantization into a new GGUF
@@ -258,13 +272,14 @@ fn layer_gptq(hf: &Hf, il: usize, hd: &[f32], down_iq4: bool) -> (Vec<u8>, Vec<u
         let mut h = vec![0f64; d * d]; for (x, g) in &toks[e] { let g2 = (g * g) as f64; for i in 0..d { let xi = x[i] as f64 * g2; for j in 0..=i { h[i * d + j] += xi * x[j] as f64; } } }
         for i in 0..d { for j in 0..i { h[j * d + i] = h[i * d + j]; } } let imp: Vec<f32> = (0..d).map(|i| h[i * d + i] as f32 + 1e-8).collect();
         let wg0 = w[..512 * d].to_vec(); let wu0 = w[512 * d..].to_vec(); // unmodified for the down inputs
-        damp(&mut h, d, 0.01); let u = hinv_upper(&h, d); let pk = if iq3 { gptq3_pack(&mut w, 1024, d, &u, &imp, &lut) } else { gptq_pack(&mut w, 1024, d, &u, &imp) }; let half = pk.len() / 2;
+        damp(&mut h, d, 0.01); let u = hinv_upper(&h, d); let rqs: usize = std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut pk = if iq3 { gptq3_pack(&mut w, 1024, d, &u, &imp, &lut) } else { gptq_pack(&mut w, 1024, d, &u, &imp) }; if rqs > 0 && !iq3 { let w0: Vec<f32> = wg0.iter().chain(&wu0).cloned().collect(); requant_iq4(&mut pk, &w0, 1024, d, &h, rqs); } let half = pk.len() / 2;
         let mut dn = Vec::new();
         if down_iq4 { let mut wd = bf(&dnb[2 * e * 2048 * 512..2 * (e + 1) * 2048 * 512]); let mut h2 = vec![0f64; 512 * 512];
             for (x, g) in &toks[e] { let a: Vec<f32> = (0..512).map(|r| { let gg: f32 = wg0[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); let uu: f32 = wu0[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); gg / (1. + (-gg).exp()) * uu }).collect();
                 let g2 = (g * g) as f64; for i in 0..512 { let xi = a[i] as f64 * g2; for j in 0..=i { h2[i * 512 + j] += xi * a[j] as f64; } } }
             for i in 0..512 { for j in 0..i { h2[j * 512 + i] = h2[i * 512 + j]; } } let imp2: Vec<f32> = (0..512).map(|i| h2[i * 512 + i] as f32 + 1e-8).collect();
-            damp(&mut h2, 512, 0.01); let u2 = hinv_upper(&h2, 512); dn = gptq_pack(&mut wd, 2048, 512, &u2, &imp2); }
+            damp(&mut h2, 512, 0.01); let u2 = hinv_upper(&h2, 512); let wd0 = wd.clone(); dn = gptq_pack(&mut wd, 2048, 512, &u2, &imp2); if rqs > 0 { requant_iq4(&mut dn, &wd0, 2048, 512, &h2, rqs); } }
         *out[e].lock().unwrap() = (pk[..half].to_vec(), pk[half..].to_vec(), dn); }); } });
     let (mut g, mut u, mut dn) = (Vec::new(), Vec::new(), Vec::new()); for o in out { let (a, b, c) = o.into_inner().unwrap(); g.extend(a); u.extend(b); dn.extend(c); }
     eprintln!("L{il}: gptq done {:.0}s", t0.elapsed().as_secs_f64()); (g, u, if down_iq4 { Some(dn) } else { None }) }
@@ -322,7 +337,7 @@ fn selftest() { let n = 256; let mut s = 12345u64; let mut rnd = || { s ^= s << 
 fn timing() { for (n, r) in [(2048usize, 1024usize), (512, 2048)] { let mut h = vec![0f64; n * n]; for i in 0..n { h[i * n + i] = 1. + (i % 7) as f64; if i > 0 { h[i * n + i - 1] = 0.3; h[(i - 1) * n + i] = 0.3; } }
     let t = std::time::Instant::now(); let u = hinv_upper(&h, n); let t1 = t.elapsed().as_secs_f64();
     let mut w: Vec<f32> = (0..r * n).map(|i| ((i * 2654435761usize) % 1000) as f32 * 1e-5 - 5e-3).collect(); let imp = vec![1f32; n];
-    let t = std::time::Instant::now(); let p = gptq_pack(&mut w, r, n, &u, &imp); println!("n {n} r {r}: hinv {t1:.2}s gptq {:.2}s ({} bytes)", t.elapsed().as_secs_f64(), p.len()); } }
+    let w0 = w.clone(); let t = std::time::Instant::now(); let p = gptq_pack(&mut w, r, n, &u, &imp); let t2 = t.elapsed().as_secs_f64(); let mut p = p; let t = std::time::Instant::now(); requant_iq4(&mut p, &w0, r, n, &h, 4); println!("n {n} r {r}: hinv {t1:.2}s gptq {t2:.2}s requant(4) {:.2}s ({} bytes)", t.elapsed().as_secs_f64(), p.len()); } }
 
 // ---------------------------------------------------------------- E1-34: GPTQ into IQ3_S (same 3.44 bpw as unsloth's gate/up; no size or speed change)
 /// nearest IQ3_S grid entry for every tuple of odd levels (1,3,..,15)^4, Euclidean
@@ -369,12 +384,15 @@ fn gptq3_pack(w: &mut [f32], r: usize, n: usize, u: &[f64], imp: &[f32], lut: &[
     o }
 // ---------------------------------------------------------------- E1-35 ReQuant (2608.07019) on IQ4_XS: fixed-grid coordinate descent on codes + sub-block scales
 /// minimizes (w-q) H (w-q)^T per row on the packed IQ4_XS bytes; codes +-1,+-2 and the 6-bit sub-block scales ls +-1; H = damped train Hessian
-fn requant_iq4(pk: &mut [u8], w: &[f32], r: usize, n: usize, h: &[f64], sweeps: usize) { if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") { unsafe { rq_avx(pk, w, r, n, h, sweeps) } } else { rq_g(pk, w, r, n, h, sweeps) } }
-#[target_feature(enable = "avx2,fma")] unsafe fn rq_avx(pk: &mut [u8], w: &[f32], r: usize, n: usize, h: &[f64], sweeps: usize) { rq_g(pk, w, r, n, h, sweeps) }
-#[inline(always)] fn rq_g(pk: &mut [u8], w: &[f32], r: usize, n: usize, h: &[f64], sweeps: usize) {
+fn requant_iq4(pk: &mut [u8], w: &[f32], r: usize, n: usize, h: &[f64], sweeps: usize) { requant_iq4c(pk, w, r, n, h, None, sweeps) }
+/// asymmetric (GPTAQ objective ||W X - Q X~||): c = sum X~ (X~ - X)^T, loss = e H~ e^T - 2 e C w^T, so g = H~ e - C w
+fn requant_iq4c(pk: &mut [u8], w: &[f32], r: usize, n: usize, h: &[f64], c: Option<&[f64]>, sweeps: usize) { if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") { unsafe { rq_avx(pk, w, r, n, h, c, sweeps) } } else { rq_g(pk, w, r, n, h, c, sweeps) } }
+#[target_feature(enable = "avx2,fma")] unsafe fn rq_avx(pk: &mut [u8], w: &[f32], r: usize, n: usize, h: &[f64], c: Option<&[f64]>, sweeps: usize) { rq_g(pk, w, r, n, h, c, sweeps) }
+#[inline(always)] fn rq_g(pk: &mut [u8], w: &[f32], r: usize, n: usize, h: &[f64], c: Option<&[f64]>, sweeps: usize) {
     let rb = n / 256 * 136; let pos = |c: usize| -> (usize, u32) { let (blk, i) = (c / 256, c % 256); let (ib, j) = (i / 32, i % 32); (blk * 136 + 8 + ib * 16 + j % 16, if j < 16 { 0 } else { 4 }) };
     for row in 0..r { let b = &mut pk[row * rb..(row + 1) * rb]; let q = deq_row(23, b, n);
         let e: Vec<f64> = (0..n).map(|c| (w[row * n + c] - q[c]) as f64).collect(); let mut g: Vec<f64> = (0..n).map(|i| dot64(&h[i * n..(i + 1) * n], &e)).collect(); // g = H e
+        if let Some(c) = c { let wr: Vec<f64> = w[row * n..(row + 1) * n].iter().map(|&v| v as f64).collect(); for i in 0..n { g[i] -= dot64(&c[i * n..(i + 1) * n], &wr); } }
         let ls = |b: &[u8], blk: usize, ib: usize| -> i32 { let sh = u16::from_le_bytes([b[blk * 136 + 2], b[blk * 136 + 3]]); ((b[blk * 136 + 4 + ib / 2] >> (4 * (ib % 2))) & 15) as i32 | ((((sh >> (2 * ib)) & 3) as i32) << 4) };
         for _ in 0..sweeps { let mut acc = 0usize;
             for c in 0..n { let (blk, ib) = (c / 256, (c % 256) / 32); let s = f16(u16::from_le_bytes([b[blk * 136], b[blk * 136 + 1]])) as f64 * (ls(b, blk, ib) - 32) as f64; if s == 0. { continue; }
