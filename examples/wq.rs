@@ -98,7 +98,7 @@ impl Rd { fn open(p: &str) -> Rd { Rd(std::fs::File::open(p).unwrap()) }
     fn bf(&self, i: usize, j: usize) -> Vec<f32> { bf(&self.bytes(2 * i as u64, 2 * (j - i))) } }
 /// GGUF tensor by name: (type, absolute offset); expert e of a [n, r, 256] tensor = bytes off + e*r*rowbytes .. + r*rowbytes
 fn tensor(path: &str, nm: &str) -> (u32, u64) { let (_r, inf, base) = gguf::infos(path); let t = inf.iter().find(|t| t.0 == nm).unwrap_or_else(|| panic!("{nm}")); (t.2, base + t.3) }
-fn main() { if std::env::args().nth(1).as_deref() == Some("timing") { return timing(); }
+fn main() { if std::env::args().nth(1).as_deref() == Some("timing") { return timing(); } if std::env::args().nth(1).as_deref() == Some("rqprof") { return rqprof(); }
     if std::env::args().nth(1).as_deref() == Some("types") { let p = std::env::args().nth(2).unwrap(); let (_r, inf, _b) = gguf::infos(&p); let mut m: std::collections::BTreeMap<String, std::collections::BTreeMap<u32, usize>> = Default::default();
         for t in &inf { let k: String = t.0.split('.').filter(|s| s.parse::<usize>().is_err()).collect::<Vec<_>>().join("."); *m.entry(k).or_default().entry(t.2).or_default() += 1; } for (k, v) in m { println!("{k}: {v:?}"); } return; }
     if std::env::args().nth(1).as_deref() == Some("selftest") { return selftest(); }
@@ -150,7 +150,7 @@ fn gptq_mode(a: &[String]) {
         for (x, &g) in rows.iter().zip(ws) { let g2 = (g * g) as f64; for i in 0..n { let xi = x[i] as f64 * g2; for j in 0..=i { h[i * n + j] += xi * x[j] as f64; } } }
         for i in 0..n { for j in 0..i { h[j * n + i] = h[i * n + j]; } } h };
     let (tg, bg) = get(&format!("blk.{il}.ffn_gate_exps.weight")); let (tu, bu) = get(&format!("blk.{il}.ffn_up_exps.weight")); let (tdn, bdn) = get(&format!("blk.{il}.ffn_down_exps.weight"));
-    let mut tot = [[0f64; 6]; 3]; let mut otot = [0f64; 5]; let mut oden = 0f64; let lut = iq3s_lut(); let mut den = [0f64; 3];
+    let mut tot = [[0f64; 6]; 3]; let mut otot = [0f64; 8]; let mut oden = 0f64; let lut = iq3s_lut(); let mut den = [0f64; 3];
     for &e in order.iter().step_by(256 / ne).take(ne) { // spread over the token-count ranking (frequent ... rare experts)
         let (tr, ev): (Vec<_>, Vec<_>) = routed[e].iter().partition(|&&(t, _)| t < ntr);
         let xs = |v: &[&(usize, f32)]| -> (Vec<Vec<f32>>, Vec<f32>) { (v.iter().map(|&&(t, _)| hd[t * d..(t + 1) * d].to_vec()).collect(), v.iter().map(|&&(_, g)| g).collect()) };
@@ -184,13 +184,37 @@ fn gptq_mode(a: &[String]) {
         for (x, &g) in xev.iter().zip(&gev) { let g2 = (g * g) as f64; let yr = yout(&wg, &wu, &wd, x); yden += g2 * yr.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
             for (ci, c) in cfgs.iter().enumerate() { let yc = yout(c.0, c.1, c.2, x); ynum[ci] += g2 * yr.iter().zip(&yc).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>(); } }
         for ci in 0..5 { otot[ci] += ynum[ci]; oline += &format!(" {:.5}", ynum[ci] / yden); } oden += yden; println!("{oline}");
+        // E1-36: Hadamard-rotated experts (x' = FWHT(d.x)/sqrt n at runtime, W' = W R stored); GPTQ+RQ in the rotated basis, same output metric
+        let (d1, d2) = (rsign(2048, 1), rsign(512, 2)); let rot = |x: &[f32], dd: &[f32]| -> Vec<f32> { let mut v: Vec<f32> = x.iter().zip(dd).map(|(a, b)| a * b).collect(); fwht(&mut v); let s = 1. / (v.len() as f32).sqrt(); v.iter().map(|a| a * s).collect() };
+        let rw = |w: &[f32], n: usize, dd: &[f32]| -> Vec<f32> { w.chunks(n).flat_map(|row| rot(row, dd)).collect() };
+        let xtr_r: Vec<Vec<f32>> = xtr.iter().map(|x| rot(x, &d1)).collect(); let atr_r: Vec<Vec<f32>> = atr.iter().map(|a| rot(a, &d2)).collect();
+        let rq = std::env::var("WQ_RQ").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        let quant = |w: &[f32], r: usize, n: usize, xs: &[Vec<f32>], iq3: bool| -> Vec<f32> { let mut h = hess(xs, &gtr, n); let imp: Vec<f32> = (0..n).map(|i| h[i * n + i] as f32 + 1e-8).collect(); damp(&mut h, n, 0.01); let u = hinv_upper(&h, n); let mut wc = w.to_vec();
+            if iq3 { let mut p = gptq3_pack(&mut wc, r, n, &u, &imp, &lut); requant_iq3(&mut p, w, r, n, &h, &lut, rq); p.chunks(rowbytes(21, n)).flat_map(|b| deq_row(21, b, n)).collect() } else { let mut p = gptq_pack(&mut wc, r, n, &u, &imp); requant_iq4(&mut p, w, r, n, &h, rq); p.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect() } };
+        let (wgr, wur, wdr) = (rw(&wg, d, &d1), rw(&wu, d, &d1), rw(&wd, 512, &d2));
+        let (gq4, uq4, gq3, uq3, dq4) = (quant(&wgr, 512, d, &xtr_r, false), quant(&wur, 512, d, &xtr_r, false), quant(&wgr, 512, d, &xtr_r, true), quant(&wur, 512, d, &xtr_r, true), quant(&wdr, 2048, 512, &atr_r, false));
+        let yrot = |mg: &[f32], mu: &[f32], md: &[f32], x: &[f32]| -> Vec<f32> { let xr = rot(x, &d1); let a = actq(mg, mu, &xr); let ar = rot(&a, &d2); (0..2048).map(|o| md[o * 512..(o + 1) * 512].iter().zip(&ar).map(|(p, q)| p * q).sum()).collect() };
+        let mut rline = format!("expert {e} ROT-OUT (BF16-rot check | ROT GPTQ+RQ IQ4_XS | ROT GPTQ+RQ IQ3_S gate/up):"); let mut rn = [0f64; 3];
+        for (x, &g) in xev.iter().zip(&gev) { let g2 = (g * g) as f64; let yr = yout(&wg, &wu, &wd, x);
+            for (ci, c) in [(&wgr, &wur, &wdr), (&gq4, &uq4, &dq4), (&gq3, &uq3, &dq4)].iter().enumerate() { let yc = yrot(c.0, c.1, c.2, x); rn[ci] += g2 * yr.iter().zip(&yc).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>(); } }
+        for ci in 0..3 { otot[5 + ci] += rn[ci]; rline += &format!(" {:.6}", rn[ci] / yden); } println!("{rline}");
     }
     for k in 0..3 { println!("TOTAL {}: unsloth {:.5} RTN-IQ4_XS {:.5} GPTQ-IQ4_XS {:.5} GPTQ-IQ3_S {:.5} GPTQ+RQ-IQ4_XS {:.5} GPTQ+RQ-IQ3_S {:.5}", ["gate", "up", "down"][k], tot[k][0] / den[k], tot[k][1] / den[k], tot[k][2] / den[k], tot[k][3] / den[k], tot[k][4] / den[k], tot[k][5] / den[k]); }
-    println!("TOTAL OUT: unsloth {:.5} GPTQ {:.5} GPTQ+RQ {:.5} GPTQ+RQ+asym-down {:.5} IQ3_S-GPTQ+RQ+asym {:.5}", otot[0] / oden, otot[1] / oden, otot[2] / oden, otot[3] / oden, otot[4] / oden);
+    println!("TOTAL OUT: unsloth {:.5} GPTQ {:.5} GPTQ+RQ {:.5} GPTQ+RQ+asym-down {:.5} IQ3_S-GPTQ+RQ+asym {:.5} ROT-check {:.6} ROT-GPTQ+RQ-IQ4_XS {:.5} ROT-GPTQ+RQ-IQ3_S {:.5}", otot[0] / oden, otot[1] / oden, otot[2] / oden, otot[3] / oden, otot[4] / oden, otot[5] / oden, otot[6] / oden, otot[7] / oden);
 }
 
 // ---------------------------------------------------------------- E1-33 build: streamed GPTQ requantization into a new GGUF
-#[inline(always)] fn dot64(a: &[f64], b: &[f64]) -> f64 { let mut s = [0f64; 4]; let (ca, cb) = (a.chunks_exact(4), b.chunks_exact(4));
+#[inline(always)] fn dot64(a: &[f64], b: &[f64]) -> f64 { if std::is_x86_feature_detected!("fma") { unsafe { dot64_avx(a, b) } } else { dot64_g(a, b) } }
+#[target_feature(enable = "avx2,fma")] unsafe fn dot64_avx(a: &[f64], b: &[f64]) -> f64 { use std::arch::x86_64::*; let n = a.len().min(b.len()); let (pa, pb) = (a.as_ptr(), b.as_ptr());
+    let (mut s0, mut s1, mut s2, mut s3) = (_mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd()); let mut i = 0;
+    while i + 16 <= n { s0 = _mm256_fmadd_pd(_mm256_loadu_pd(pa.add(i)), _mm256_loadu_pd(pb.add(i)), s0); s1 = _mm256_fmadd_pd(_mm256_loadu_pd(pa.add(i + 4)), _mm256_loadu_pd(pb.add(i + 4)), s1);
+        s2 = _mm256_fmadd_pd(_mm256_loadu_pd(pa.add(i + 8)), _mm256_loadu_pd(pb.add(i + 8)), s2); s3 = _mm256_fmadd_pd(_mm256_loadu_pd(pa.add(i + 12)), _mm256_loadu_pd(pb.add(i + 12)), s3); i += 16; }
+    let s = _mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3)); let mut v = [0f64; 4]; _mm256_storeu_pd(v.as_mut_ptr(), s); let mut t = v[0] + v[1] + v[2] + v[3]; while i < n { t += a[i] * b[i]; i += 1; } t }
+/// y -= a * x (AVX2)
+#[inline(always)] fn axpy64(y: &mut [f64], a: f64, x: &[f64]) { if std::is_x86_feature_detected!("fma") { unsafe { axpy64_avx(y, a, x) } } else { for (yi, &xi) in y.iter_mut().zip(x) { *yi -= a * xi; } } }
+#[target_feature(enable = "avx2,fma")] unsafe fn axpy64_avx(y: &mut [f64], a: f64, x: &[f64]) { use std::arch::x86_64::*; let n = y.len().min(x.len()); let (py, px) = (y.as_mut_ptr(), x.as_ptr()); let va = _mm256_set1_pd(-a); let mut i = 0;
+    while i + 4 <= n { _mm256_storeu_pd(py.add(i), _mm256_fmadd_pd(va, _mm256_loadu_pd(px.add(i)), _mm256_loadu_pd(py.add(i)))); i += 4; } while i < n { *py.add(i) -= a * *px.add(i); i += 1; } }
+#[inline(always)] fn dot64_g(a: &[f64], b: &[f64]) -> f64 { let mut s = [0f64; 4]; let (ca, cb) = (a.chunks_exact(4), b.chunks_exact(4));
     let (ra, rb) = (ca.remainder(), cb.remainder()); for (x, y) in ca.zip(cb) { for k in 0..4 { s[k] += x[k] * y[k]; } }
     s[0] + s[1] + s[2] + s[3] + ra.iter().zip(rb).map(|(x, y)| x * y).sum::<f64>() }
 /// U upper with H^-1 = U^T U, via reversed Cholesky: chol(P H P) = L', V = P L' P upper with H = V V^T, U = V^-1
@@ -399,21 +423,20 @@ fn requant_iq4c(pk: &mut [u8], w: &[f32], r: usize, n: usize, h: &[f64], c: Opti
 #[target_feature(enable = "avx2,fma")] unsafe fn rq_avx(pk: &mut [u8], w: &[f32], r: usize, n: usize, h: &[f64], c: Option<&[f64]>, sweeps: usize) { rq_g(pk, w, r, n, h, c, sweeps) }
 #[inline(always)] fn rq_g(pk: &mut [u8], w: &[f32], r: usize, n: usize, h: &[f64], c: Option<&[f64]>, sweeps: usize) {
     let rb = n / 256 * 136; let pos = |c: usize| -> (usize, u32) { let (blk, i) = (c / 256, c % 256); let (ib, j) = (i / 32, i % 32); (blk * 136 + 8 + ib * 16 + j % 16, if j < 16 { 0 } else { 4 }) };
-    for row in 0..r { let b = &mut pk[row * rb..(row + 1) * rb]; let q = deq_row(23, b, n);
-        let e: Vec<f64> = (0..n).map(|c| (w[row * n + c] - q[c]) as f64).collect(); let mut g: Vec<f64> = (0..n).map(|i| dot64(&h[i * n..(i + 1) * n], &e)).collect(); // g = H e
-        if let Some(c) = c { let wr: Vec<f64> = w[row * n..(row + 1) * n].iter().map(|&v| v as f64).collect(); for i in 0..n { g[i] -= dot64(&c[i * n..(i + 1) * n], &wr); } }
+    let gall = rq_init(pk, w, r, n, h, c, 23);
+    for row in 0..r { let b = &mut pk[row * rb..(row + 1) * rb]; let mut g = gall[row * n..(row + 1) * n].to_vec();
         let ls = |b: &[u8], blk: usize, ib: usize| -> i32 { let sh = u16::from_le_bytes([b[blk * 136 + 2], b[blk * 136 + 3]]); ((b[blk * 136 + 4 + ib / 2] >> (4 * (ib % 2))) & 15) as i32 | ((((sh >> (2 * ib)) & 3) as i32) << 4) };
         for _ in 0..sweeps { let mut acc = 0usize;
             for c in 0..n { let (blk, ib) = (c / 256, (c % 256) / 32); let s = f16(u16::from_le_bytes([b[blk * 136], b[blk * 136 + 1]])) as f64 * (ls(b, blk, ib) - 32) as f64; if s == 0. { continue; }
                 let (p, sh) = pos(c); let k = ((b[p] >> sh) & 15) as i32; let hjj = h[c * n + c]; let (mut best, mut bk) = (0f64, k);
                 for kk in [k - 2, k - 1, k + 1, k + 2] { if !(0..16).contains(&kk) { continue; } let dq = s * (KV[kk as usize] - KV[k as usize]) as f64; let dl = -2. * dq * g[c] + dq * dq * hjj; if dl < best { best = dl; bk = kk; } }
-                if bk != k { let dq = s * (KV[bk as usize] - KV[k as usize]) as f64; b[p] = (b[p] & !(15 << sh)) | ((bk as u8) << sh); for (gi, &hi) in g.iter_mut().zip(&h[c * n..(c + 1) * n]) { *gi -= dq * hi; } acc += 1; } }
+                if bk != k { let dq = s * (KV[bk as usize] - KV[k as usize]) as f64; b[p] = (b[p] & !(15 << sh)) | ((bk as u8) << sh); axpy64(&mut g, dq, &h[c * n..(c + 1) * n]); acc += 1; } }
             for blk in 0..n / 256 { let d = f16(u16::from_le_bytes([b[blk * 136], b[blk * 136 + 1]])) as f64; if d == 0. { continue; }
                 for ib in 0..8 { let l = ls(b, blk, ib); let c0 = blk * 256 + ib * 32; let kv: Vec<f64> = (0..32).map(|i| { let (p, sh) = pos(c0 + i); KV[((b[p] >> sh) & 15) as usize] as f64 }).collect();
                     let (mut best, mut bl) = (0f64, l);
                     for nl in [l - 1, l + 1] { if !(0..64).contains(&nl) { continue; } let dq: Vec<f64> = kv.iter().map(|v| d * (nl - l) as f64 * v).collect();
                         let mut dl = 0f64; for i in 0..32 { dl -= 2. * dq[i] * g[c0 + i]; for j in 0..32 { dl += dq[i] * dq[j] * h[(c0 + i) * n + c0 + j]; } } if dl < best { best = dl; bl = nl; } }
-                    if bl != l { for i in 0..32 { let dq = d * (bl - l) as f64 * kv[i]; for (gi, &hi) in g.iter_mut().zip(&h[(c0 + i) * n..(c0 + i + 1) * n]) { *gi -= dq * hi; } }
+                    if bl != l { for i in 0..32 { let dq = d * (bl - l) as f64 * kv[i]; axpy64(&mut g, dq, &h[(c0 + i) * n..(c0 + i + 1) * n]); }
                         let o = blk * 136; b[o + 4 + ib / 2] = (b[o + 4 + ib / 2] & !(15 << (4 * (ib % 2)))) | (((bl & 15) as u8) << (4 * (ib % 2)));
                         let mut shv = u16::from_le_bytes([b[o + 2], b[o + 3]]); shv = (shv & !(3 << (2 * ib))) | ((((bl >> 4) & 3) as u16) << (2 * ib)); b[o + 2..o + 4].copy_from_slice(&shv.to_le_bytes()); acc += 1; } } }
             if acc == 0 { break; } } } }
@@ -423,10 +446,10 @@ fn requant_iq3(pk: &mut [u8], w: &[f32], r: usize, n: usize, h: &[f64], lut: &[u
 #[target_feature(enable = "avx2,fma")] unsafe fn rq3_avx(pk: &mut [u8], w: &[f32], r: usize, n: usize, h: &[f64], lut: &[u16], sweeps: usize) { rq3_g(pk, w, r, n, h, lut, sweeps) }
 #[inline(always)] fn rq3_g(pk: &mut [u8], w: &[f32], r: usize, n: usize, h: &[f64], lut: &[u16], sweeps: usize) {
     let rb = n / 256 * 110;
-    for row in 0..r { let b = &mut pk[row * rb..(row + 1) * rb]; let mut q: Vec<f64> = deq_row(21, b, n).iter().map(|&v| v as f64).collect();
-        let e: Vec<f64> = (0..n).map(|c| w[row * n + c] as f64 - q[c]).collect(); let mut g: Vec<f64> = (0..n).map(|i| dot64(&h[i * n..(i + 1) * n], &e)).collect();
+    let gall = rq_init(pk, w, r, n, h, None, 21);
+    for row in 0..r { let b = &mut pk[row * rb..(row + 1) * rb]; let mut q: Vec<f64> = deq_row(21, b, n).iter().map(|&v| v as f64).collect(); let mut g = gall[row * n..(row + 1) * n].to_vec();
         let quad = |g: &[f64], c0: usize, dq: &[f64]| -> f64 { let mut l = 0.; for i in 0..dq.len() { if dq[i] == 0. { continue; } l -= 2. * dq[i] * g[c0 + i]; for j in 0..dq.len() { l += dq[i] * dq[j] * h[(c0 + i) * n + c0 + j]; } } l };
-        let apply = |g: &mut [f64], c0: usize, dq: &[f64]| { for i in 0..dq.len() { if dq[i] == 0. { continue; } for (gi, &hi) in g.iter_mut().zip(&h[(c0 + i) * n..(c0 + i + 1) * n]) { *gi -= dq[i] * hi; } } };
+        let apply = |g: &mut [f64], c0: usize, dq: &[f64]| { for i in 0..dq.len() { if dq[i] == 0. { continue; } axpy64(g, dq[i], &h[(c0 + i) * n..(c0 + i + 1) * n]); } };
         for _ in 0..sweeps { let mut acc = 0usize;
             for blk in 0..n / 256 { let o = blk * 110; let d = f16(u16::from_le_bytes([b[o], b[o + 1]])) as f64; if d == 0. { continue; }
                 for ib in 0..8 { let scv = (b[o + 106 + ib / 2] >> (4 * (ib % 2))) & 15; let db = d * (1 + 2 * scv as i32) as f64;
@@ -446,3 +469,25 @@ fn requant_iq3(pk: &mut [u8], w: &[f32], r: usize, n: usize, h: &[f64], lut: &[u
                     if bs != scv as i32 { let f = (1 + 2 * bs) as f64 / (1 + 2 * scv as i32) as f64; let dq: Vec<f64> = (0..32).map(|i| q[c0 + i] * (f - 1.)).collect(); apply(&mut g, c0, &dq); for i in 0..32 { q[c0 + i] *= f; }
                         b[o + 106 + ib / 2] = (b[o + 106 + ib / 2] & !(15 << (4 * (ib % 2)))) | ((bs as u8) << (4 * (ib % 2))); acc += 1; } } }
             if acc == 0 { break; } } } }
+/// `wq rqprof`: ReQuant cost split on a correlated H (n 2048, r 256): init g vs sweeps, accepted moves per sweep
+fn rqprof() { let (n, r, k) = (2048usize, 256usize, 3000usize); let mut s = 7u64; let mut rnd = || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; (s % 20001) as f32 / 10000. - 1. };
+    let mut x = vec![0f32; k * n]; for t in 0..k { let c = rnd(); for i in 0..n { x[t * n + i] = rnd() + 0.7 * c * ((i % 13) as f32 / 13.); } }
+    let mut h = vec![0f64; n * n]; for t in 0..k { let xt = &x[t * n..(t + 1) * n]; for i in 0..n { let xi = xt[i] as f64; for j in 0..=i { h[i * n + j] += xi * xt[j] as f64; } } } for i in 0..n { for j in 0..i { h[j * n + i] = h[i * n + j]; } }
+    damp(&mut h, n, 0.01); let imp: Vec<f32> = (0..n).map(|i| h[i * n + i] as f32).collect(); let u = hinv_upper(&h, n);
+    let w0: Vec<f32> = (0..r * n).map(|_| rnd() * 0.02).collect(); let mut w = w0.clone(); let p = gptq_pack(&mut w, r, n, &u, &imp);
+    let dq = |p: &[u8]| p.chunks(rowbytes(23, n)).flat_map(|b| deq_row(23, b, n)).collect::<Vec<_>>(); let (a0, s0) = relerr(&w0, &dq(&p), n, Some(&h));
+    for sw in [0usize, 1, 2, 4, 8] { let mut pp = p.clone(); let t = std::time::Instant::now(); requant_iq4(&mut pp, &w0, r, n, &h, sw); let (a1, _) = relerr(&w0, &dq(&pp), n, Some(&h));
+        println!("sweeps {sw}: {:.2}s  H-err {:.5} -> {:.5} ({:.1}% less)", t.elapsed().as_secs_f64(), a0 / s0, a1 / s0, 100. * (1. - a1 / a0)); } }
+/// G = E H (- W C^T) for all rows, blocked: each H row is streamed once per 32 weight rows (H is 32 MB at n 2048, so per-row streaming was memory bound)
+#[inline(always)] fn rq_init(pk: &[u8], w: &[f32], r: usize, n: usize, h: &[f64], c: Option<&[f64]>, ty: u32) -> Vec<f64> {
+    let rb = rowbytes(ty, n); let mut g = vec![0f64; r * n]; const RB: usize = 32;
+    for r0 in (0..r).step_by(RB) { let r1 = (r0 + RB).min(r);
+        let e: Vec<Vec<f64>> = (r0..r1).map(|row| { let q = deq_row(ty, &pk[row * rb..(row + 1) * rb], n); (0..n).map(|k| (w[row * n + k] - q[k]) as f64).collect() }).collect();
+        let wr: Vec<Vec<f64>> = if c.is_some() { (r0..r1).map(|row| w[row * n..(row + 1) * n].iter().map(|&v| v as f64).collect()).collect() } else { Vec::new() };
+        for i in 0..n { let hi = &h[i * n..(i + 1) * n]; for (k, ek) in e.iter().enumerate() { g[(r0 + k) * n + i] = dot64(hi, ek); }
+            if let Some(c) = c { let ci = &c[i * n..(i + 1) * n]; for (k, wk) in wr.iter().enumerate() { g[(r0 + k) * n + i] -= dot64(ci, wk); } } } }
+    g }
+/// in-place unnormalized Walsh-Hadamard transform (length power of two)
+fn fwht(v: &mut [f32]) { let n = v.len(); let mut h = 1; while h < n { for i in (0..n).step_by(2 * h) { for j in i..i + h { let (a, b) = (v[j], v[j + h]); v[j] = a + b; v[j + h] = a - b; } } h *= 2; } }
+/// fixed random +-1 diagonal for the rotation (seeded; the engine must use the same seed)
+fn rsign(n: usize, seed: u64) -> Vec<f32> { let mut s = 0x9E3779B97F4A7C15u64 ^ seed.wrapping_mul(0xD1B54A32D192ED03); (0..n).map(|_| { s ^= s << 13; s ^= s >> 7; s ^= s << 17; if s & 1 == 1 { -1. } else { 1. } }).collect() }
