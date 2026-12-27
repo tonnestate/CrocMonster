@@ -105,6 +105,7 @@ fn main() { if std::env::args().nth(1).as_deref() == Some("timing") { return tim
     if std::env::args().nth(1).as_deref() == Some("build") { return build_mode(&std::env::args().collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("usage") { return usage_mode(&std::env::args().collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("fixkv") { return fixkv_mode(&std::env::args().collect::<Vec<_>>()); }
+    if std::env::args().nth(1).as_deref() == Some("hicmp") { return hicmp_mode(&std::env::args().collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("gptq") { return gptq_mode(&std::env::args().collect::<Vec<_>>()); }
     let a: Vec<String> = std::env::args().collect();
     let (path, il) = (&a[2], a[3].parse::<usize>().unwrap());
@@ -260,6 +261,20 @@ fn syr(h: &mut [f64], x: &[f32], g2: f64, d: usize) { if is_x86_feature_detected
         for (j0, wc) in (0..n - c1).step_by(32).zip(wr.chunks_exact_mut(32)) { let mut acc: [f32; 32] = (&*wc).try_into().unwrap();
             for k in 0..nb { let e = er[k]; if e == 0. { continue; } let ur: &[f32; 32] = uf[(c0 + k) * n + c1 + j0..(c0 + k) * n + c1 + j0 + 32].try_into().unwrap(); for i in 0..32 { acc[i] -= e * ur[i]; } }
             wc.copy_from_slice(&acc); } } }
+/// `wq hicmp model.gguf layer gateup.bf16 hdump.f32`: per hot expert (ffn_exp_map >= 0) H-weighted rel. error of base gate/up vs hi gate/up against BF16 (H = X^T X over all hdump tokens; E1-43 encoding check)
+fn hicmp_mode(a: &[String]) { let (path, il) = (&a[2], a[3].parse::<usize>().unwrap()); let gf = Rd::open(path); let d = 2048usize;
+    let wf = Rd::open(&a[4]); let hd: Vec<f32> = std::fs::read(&a[5]).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let mut h = vec![0f64; d * d]; for x in hd.chunks_exact(d).take(2048) { syr(&mut h, x, 1., d); } for i in 0..d { for j in 0..i { h[j * d + i] = h[i * d + j]; } }
+    let (mty, moff) = tensor(path, &format!("blk.{il}.ffn_exp_map.weight")); assert_eq!(mty, 0); let mp: Vec<i32> = gf.bytes(moff, 1024).chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i32).collect();
+    let (bty, boff) = tensor(path, &format!("blk.{il}.ffn_gate_exps.weight")); let (_, buoff) = tensor(path, &format!("blk.{il}.ffn_up_exps.weight"));
+    let (hty, hoff) = tensor(path, &format!("blk.{il}.ffn_gate_exps_hi.weight")); let (_, huoff) = tensor(path, &format!("blk.{il}.ffn_up_exps_hi.weight"));
+    let (brb, hrb) = (rowbytes(bty, d), rowbytes(hty, d)); let (mut sb, mut sh, mut nw) = (0f64, 0f64, 0usize);
+    for e in 0..256 { let k = mp[e]; if k < 0 { continue; } let k = k as usize;
+        let w: Vec<f32> = bf(&wf.bytes((2 * e * 1024 * d) as u64, 2 * 1024 * d));
+        let dq = |off: u64, idx: usize, rb: usize, ty: u32| -> Vec<f32> { gf.bytes(off + (idx * 512 * rb) as u64, 512 * rb).chunks(rb).flat_map(|b| deq_row(ty, b, d)).collect() };
+        let qb: Vec<f32> = dq(boff, e, brb, bty).into_iter().chain(dq(buoff, e, brb, bty)).collect(); let qh: Vec<f32> = dq(hoff, k, hrb, hty).into_iter().chain(dq(huoff, k, hrb, hty)).collect();
+        let (eb, s) = relerr(&w, &qb, d, Some(&h)); let (eh, _) = relerr(&w, &qh, d, Some(&h)); sb += eb / s; sh += eh / s; nw += 1; if eh >= eb { nw += 1000; println!("expert {e} (hi {k}): base {:.5} hi {:.5}  WORSE", eb / s, eh / s); } }
+    println!("hot experts {}: mean H-relerr base(ty {bty}) {:.5}  hi(ty {hty}) {:.5}  worse-count {}", nw % 1000, sb / (nw % 1000) as f64, sh / (nw % 1000) as f64, nw / 1000); }
 fn damp(h: &mut [f64], n: usize, frac: f64) { let m = (0..n).map(|i| h[i * n + i]).sum::<f64>() / n as f64; let m = if m > 0. { m } else { 1. }; for i in 0..n { h[i * n + i] += frac * m; } }
 /// HF tensor fetch by HTTP range (index + shard headers cached in dir)
 struct Hf { dir: String, idx: String }
