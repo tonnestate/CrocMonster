@@ -247,14 +247,19 @@ fn gptq_pack(w: &mut [f32], r: usize, n: usize, u: &[f64], imp: &[f32]) -> Vec<u
             ix[row * n + c] = k as u8; let e = ((x - qv) as f64 / ucc) as f32;
             eb[row * B + c - c0] = e; for (wj, &uj) in w[row * n + c + 1..row * n + c1].iter_mut().zip(urow) { *wj -= e * uj; } }
     }
-    if c1 < n { for rb in (0..r).step_by(16) { let re = (rb + 16).min(r); for k in 0..c1 - c0 { let ur = &uf[(c0 + k) * n + c1..(c0 + k + 1) * n]; for row in rb..re { let e = eb[row * B + k]; if e == 0. { continue; }
-        for (wj, &uj) in w[row * n + c1..(row + 1) * n].iter_mut().zip(ur) { *wj -= e * uj; } } } } }
+    if c1 < n { assert!((n - c1) % 32 == 0); tail_upd(w, &eb, &uf, r, n, c0, c1, B); }
     }
     pack_iq4(r, n, &dd, &ll, &ix) }
 /// h[i][j] += g2 x_i x_j for j <= i (lower triangle), AVX2 build of the same scalar ops (bit-identical)
 fn syr(h: &mut [f64], x: &[f32], g2: f64, d: usize) { if is_x86_feature_detected!("avx2") { unsafe { syr_avx(h, x, g2, d) } } else { syr_g(h, x, g2, d) } }
 #[target_feature(enable = "avx2,fma")] unsafe fn syr_avx(h: &mut [f64], x: &[f32], g2: f64, d: usize) { syr_g(h, x, g2, d) }
 #[inline(always)] fn syr_g(h: &mut [f64], x: &[f32], g2: f64, d: usize) { for i in 0..d { let xi = x[i] as f64 * g2; for (hj, &xj) in h[i * d..i * d + i + 1].iter_mut().zip(&x[..=i]) { *hj += xi * xj as f64; } } }
+/// lazy-batch tail W[:, c1..] -= E[:, block] U[block, c1..]: loop-interchanged so each 32-column chunk stays in registers across the block (same op order per element, bit-identical; was L2-streaming 128x)
+#[inline(always)] fn tail_upd(w: &mut [f32], eb: &[f32], uf: &[f32], r: usize, n: usize, c0: usize, c1: usize, bs: usize) {
+    let nb = c1 - c0; for row in 0..r { let er = &eb[row * bs..row * bs + nb]; let wr = &mut w[row * n + c1..(row + 1) * n];
+        for (j0, wc) in (0..n - c1).step_by(32).zip(wr.chunks_exact_mut(32)) { let mut acc: [f32; 32] = (&*wc).try_into().unwrap();
+            for k in 0..nb { let e = er[k]; if e == 0. { continue; } let ur: &[f32; 32] = uf[(c0 + k) * n + c1 + j0..(c0 + k) * n + c1 + j0 + 32].try_into().unwrap(); for i in 0..32 { acc[i] -= e * ur[i]; } }
+            wc.copy_from_slice(&acc); } } }
 fn damp(h: &mut [f64], n: usize, frac: f64) { let m = (0..n).map(|i| h[i * n + i]).sum::<f64>() / n as f64; let m = if m > 0. { m } else { 1. }; for i in 0..n { h[i * n + i] += frac * m; } }
 /// HF tensor fetch by HTTP range (index + shard headers cached in dir)
 struct Hf { dir: String, idx: String }
@@ -426,8 +431,7 @@ fn gptq3_pack(w: &mut [f32], r: usize, n: usize, u: &[f64], imp: &[f32], lut: &[
                 for j in 0..4 { let e = ((x[j] - q[j]) as f64 / u[(c + j) * n + c + j]) as f32; eb[row * B + c + j - c0] = e;
                     if c + 4 < c1 { for (wj, &uj) in w[row * n + c + 4..row * n + c1].iter_mut().zip(&uf[(c + j) * n + c + 4..(c + j) * n + c1]) { *wj -= e * uj; } } } }
         }
-        if c1 < n { for rb in (0..r).step_by(16) { let re = (rb + 16).min(r); for k in 0..c1 - c0 { let ur = &uf[(c0 + k) * n + c1..(c0 + k + 1) * n]; for row in rb..re { let e = eb[row * B + k]; if e == 0. { continue; }
-            for (wj, &uj) in w[row * n + c1..(row + 1) * n].iter_mut().zip(ur) { *wj -= e * uj; } } } } }
+        if c1 < n { assert!((n - c1) % 32 == 0); tail_upd(w, &eb, &uf, r, n, c0, c1, B); }
     }
     // pack: d f16 | qs[64] | qh[8] | signs[32] | scales[4]
     let mut o = Vec::with_capacity(r * nsb * 110);
