@@ -289,14 +289,14 @@ fn layer_gptq(hf: &Hf, il: usize, hd: &[f32], down_iq4: bool) -> (Vec<u8>, Vec<u
         let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max); let pp: Vec<f32> = lg.iter().map(|v| (v - mx).exp()).collect();
         let mut idx: Vec<usize> = (0..256).collect(); idx.sort_by(|&i, &j| pp[j].partial_cmp(&pp[i]).unwrap()); let ws: f32 = idx[..8].iter().map(|&i| pp[i]).sum();
         idx[..8].iter().map(|&e| (e, pp[e] / ws)).collect() };
-    let mut toks: Vec<Vec<(Vec<f32>, f32)>> = vec![Vec::new(); 256];
-    for t in 0..nt { let x = &hd[t * d..(t + 1) * d]; for (e, g) in route(x) { toks[e].push((x.to_vec(), g)); } }
+    let mut toks: Vec<Vec<(std::sync::Arc<[f32]>, f32)>> = vec![Vec::new(); 256]; // shared token vectors (were copied per routed expert: OOM at 4G in L4)
+    for t in 0..nt { let x = &hd[t * d..(t + 1) * d]; let xa: std::sync::Arc<[f32]> = x.into(); for (e, g) in route(x) { toks[e].push((xa.clone(), g)); } }
     let tau: usize = std::env::var("WQ_TAU").ok().and_then(|v| v.parse().ok()).unwrap_or(64); let mut nfeed = 0usize;
     if tau > 0 { // FEED (2612.29854): v_ij = RMSNorm(w_i - w_j) * gain, kept for the experts the router selects; added to experts with < tau real tokens
         let starved: Vec<bool> = (0..256).map(|e| toks[e].len() < tau).collect();
         if starved.iter().any(|&s| s) { for i in 0..256 { for j in 0..256 { if i == j { continue; }
             let dv: Vec<f32> = (0..d).map(|k| rt[i * d + k] - rt[j * d + k]).collect(); let rms = (dv.iter().map(|v| v * v).sum::<f32>() / d as f32 + 1e-6).sqrt();
-            let v: Vec<f32> = dv.iter().zip(&gain).map(|(a, g)| a / rms * g).collect(); let r = route(&v);
+            let v: Vec<f32> = dv.iter().zip(&gain).map(|(a, g)| a / rms * g).collect(); let r = route(&v); let v: std::sync::Arc<[f32]> = v.into();
             if !r.iter().any(|&(e, _)| e == i) { continue; } for (e, g) in r { if starved[e] { toks[e].push((v.clone(), g)); nfeed += 1; } } } } } }
     let cnt: Vec<usize> = toks.iter().map(|v| v.len()).collect(); let mut sc = cnt.clone(); sc.sort();
     eprintln!("L{il}: {nt} tok, per expert min {} median {} max {}, feed {nfeed}, fetch+route {:.0}s", sc[0], sc[128], sc[255], t0.elapsed().as_secs_f64());
@@ -312,7 +312,7 @@ fn layer_gptq(hf: &Hf, il: usize, hd: &[f32], down_iq4: bool) -> (Vec<u8>, Vec<u
         // WQ_ROT=1 (E1-36): store W R, H from x' = R^T x (engine ENG_ROT=1 rotates at runtime with the same seeds)
         let rotq = std::env::var("WQ_ROT").as_deref() == Ok("1"); let (d1, d2) = (rsign(2048, 1), rsign(512, 2));
         let rot = |x: &[f32], dd: &[f32]| -> Vec<f32> { let mut v: Vec<f32> = x.iter().zip(dd).map(|(a, b)| a * b).collect(); fwht(&mut v); let s = 1. / (v.len() as f32).sqrt(); v.iter().map(|a| a * s).collect() };
-        let toks_e: Vec<(Vec<f32>, f32)> = if rotq { toks[e].iter().map(|(x, g)| (rot(x, &d1), *g)).collect() } else { toks[e].clone() };
+        let toks_e: Vec<(std::sync::Arc<[f32]>, f32)> = if rotq { toks[e].iter().map(|(x, g)| (rot(x, &d1).into(), *g)).collect() } else { toks[e].clone() };
         if rotq { w = w.chunks(d).flat_map(|row| rot(row, &d1)).collect(); }
         let mut h = vec![0f64; d * d]; for (x, g) in &toks_e { syr(&mut h, x, (g * g) as f64, d); }
         for i in 0..d { for j in 0..i { h[j * d + i] = h[i * d + j]; } } let imp: Vec<f32> = (0..d).map(|i| h[i * d + i] as f32 + 1e-8).collect();
