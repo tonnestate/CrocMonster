@@ -25,7 +25,7 @@ fn willneed(p: *const u8, len: usize) { let a = (p as usize) & !4095; unsafe { m
 
 #[derive(Clone, Copy)] struct T { p: *const u8, n0: usize, n1: usize, ty: u32, rb: usize }
 unsafe impl Send for T {} unsafe impl Sync for T {}
-fn rowbytes(ty: u32, n: usize) -> usize { match ty { 0 => 4 * n, 14 => n / 256 * 210, 18 => n / 256 * 98, 21 => n / 256 * 110, 22 => n / 256 * 82, 23 => n / 256 * 136, _ => panic!("type {ty}") } }
+fn rowbytes(ty: u32, n: usize) -> usize { match ty { 0 => 4 * n, 8 => n / 32 * 34, 14 => n / 256 * 210, 18 => n / 256 * 98, 21 => n / 256 * 110, 22 => n / 256 * 82, 23 => n / 256 * 136, _ => panic!("type {ty}") } }
 impl T {
     fn row(&self, r: usize) -> *const u8 { unsafe { self.p.add(r * self.rb) } }
     fn sub(&self, e: usize) -> T { T { p: unsafe { self.p.add(e * self.n1 * self.rb) }, ..*self } } // expert e of a 3-d tensor
@@ -35,6 +35,8 @@ impl T {
 struct Tabs { g3: [u32; 256], sg: [u64; 128] }
 
 // ---- Q8_K activation (quantize_row_q8_K_ref) ----
+/// activation format for weight type ty: Q8_0 for Q8_0 weights (E1-29), else Q8_K
+fn qact(ty: u32, x: &[f32]) -> Vec<u8> { if ty == 8 { vdot::q80(x) } else { q8k(x) } }
 fn q8k(x: &[f32]) -> Vec<u8> {
     let mut out = vec![0u8; x.len() / 256 * vdot::Q8KB];
     for (b, o) in x.chunks(256).zip(out.chunks_mut(vdot::Q8KB)) {
@@ -115,6 +117,7 @@ fn rows(w: &T, xf: &[f32], xq: &[u8], out: &mut [f32], r0: usize, tb: &Tabs) {
                 18 => { vdot::iq3_multi::<1>(nb, row, &ys, &mut v, &tb.g3, &tb.sg); v[0] }
                 22 => { vdot::iq2s_multi::<1>(nb, row, &ys, &mut v, &iqtables::IQ2S_GRID); v[0] }
                 21 => { vdot::iq3s_multi::<1>(nb, row, &ys, &mut v, &iqtables::IQ3S_GRID); v[0] }
+                8 => { vdot::q80_multi::<1>(w.n0 / 32, row, &ys, &mut v); v[0] }
                 23 => iq4xs_dot(nb, row, xq.as_ptr()),
                 t => panic!("type {t}"),
             };
@@ -123,7 +126,7 @@ fn rows(w: &T, xf: &[f32], xq: &[u8], out: &mut [f32], r0: usize, tb: &Tabs) {
 }
 fn mv(w: &T, x: &[f32], tb: &Tabs) -> Vec<f32> {
     assert_eq!(x.len(), w.n0);
-    let xq = if w.ty == 0 { Vec::new() } else { q8k(x) };
+    let xq = if w.ty == 0 { Vec::new() } else { qact(w.ty, x) };
     let mut out = vec![0f32; w.n1];
     if w.n1 < 1024 { rows(w, x, &xq, &mut out, 0, tb); return out; }
     let ch = w.n1.div_ceil(nthr());
@@ -210,7 +213,7 @@ fn rows_n(w: &T, xf: &[Vec<f32>], xq: &[Vec<u8>], r0: usize, r1: usize, tb: &Tab
             let take = (nc - c).min(4);
             macro_rules! go { ($n:literal) => {{ let ys: [*const u8; $n] = std::array::from_fn(|k| xq[c + k].as_ptr()); let mut v = [0f32; $n];
                 unsafe { match w.ty { 14 => vdot::q6k_multi::<$n>(nb, row, &ys, &mut v), 18 => vdot::iq3_multi::<$n>(nb, row, &ys, &mut v, &tb.g3, &tb.sg),
-                    22 => vdot::iq2s_multi::<$n>(nb, row, &ys, &mut v, &iqtables::IQ2S_GRID), 21 => vdot::iq3s_multi::<$n>(nb, row, &ys, &mut v, &iqtables::IQ3S_GRID), t => panic!("type {t}") } }
+                    22 => vdot::iq2s_multi::<$n>(nb, row, &ys, &mut v, &iqtables::IQ2S_GRID), 21 => vdot::iq3s_multi::<$n>(nb, row, &ys, &mut v, &iqtables::IQ3S_GRID), 8 => vdot::q80_multi::<$n>(w.n0 / 32, row, &ys, &mut v), t => panic!("type {t}") } }
                 o[c..c + $n].copy_from_slice(&v); }} }
             match take { 4 => go!(4), 3 => go!(3), 2 => go!(2), _ => go!(1) }
             c += take;
@@ -221,7 +224,7 @@ fn rows_n(w: &T, xf: &[Vec<f32>], xq: &[Vec<u8>], r0: usize, r1: usize, tb: &Tab
 /// W times every column (threads over rows); returns one output vector per column
 fn mm(w: &T, xs: &[Vec<f32>], tb: &Tabs) -> Cols {
     let nc = xs.len();
-    let xq: Vec<Vec<u8>> = if w.ty == 0 { Vec::new() } else { xs.iter().map(|x| q8k(x)).collect() };
+    let xq: Vec<Vec<u8>> = if w.ty == 0 { Vec::new() } else { xs.iter().map(|x| qact(w.ty, x)).collect() };
     let nt = if w.n1 * nc < 128 { 1 } else { nthr() }; // E1-14: was 1024 (router 256 rows, shexp 512 rows ran serial)
     let ch = w.n1.div_ceil(nt);
     let slots: Vec<std::sync::Mutex<Vec<f32>>> = (0..nt).map(|_| std::sync::Mutex::new(Vec::new())).collect();
@@ -508,7 +511,8 @@ impl Engine {
         let (m, tb, pos) = (&self.m, &self.tb, st.pos);
         let emb = m.g("token_embd.weight");
         let mut xs: Cols = toks.iter().map(|&tok| { let mut x = vec![0f32; D];
-            for b in 0..D / 256 { deq_q6k(unsafe { emb.row(tok as usize).add(b * 210) }, &mut x[b * 256..(b + 1) * 256]); } x }).collect();
+            if emb.ty == 8 { let r = emb.row(tok as usize); for b in 0..D / 32 { let p = unsafe { r.add(b * 34) }; let d = vdot::f16(unsafe { u16::from_le_bytes([*p, *p.add(1)]) }); for j in 0..32 { x[b * 32 + j] = d * unsafe { *p.add(2 + j) } as i8 as f32; } } }
+            else { for b in 0..D / 256 { deq_q6k(unsafe { emb.row(tok as usize).add(b * 210) }, &mut x[b * 256..(b + 1) * 256]); } } x }).collect();
         let prof = std::env::var("ENG_PROF").is_ok(); let (mut ta, mut tm, mut tw) = (0f64, 0f64, 0f64);
         let pfk: usize = if toks.len() == 1 && self.ec.is_some() { std::env::var("ENG_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(12) } else { 0 }; // E1-24: 12 beat 16 and 8 (0.358/0.381 vs 0.516/0.405 and 0.371/0.432 s/tok)
         std::thread::scope(|sc| { let mut pfh: Option<std::thread::ScopedJoinHandle<()>> = None;
@@ -543,6 +547,9 @@ impl Engine {
         let mb = (w.rb * w.n1) as f64 / 1e6; eprintln!("BENCH {name} {mb:.1} MB: mm(4 thr) {:.3} ms = {:.1} GB/s; 1 thr {:.3} ms = {:.1} GB/s", t * 1e3, mb / t / 1e3, t2 * 1e3, mb / t2 / 1e3); }
     /// ENG_BENCHX: one expert repeated (hot) vs all 256 experts once each (cold, > L3), single thread (E1-16)
     pub fn bench_x(&self, name: &str) { let w = self.m.g(name);
+        if w.ty == 8 { let xs: Vec<f32> = (0..w.n0).map(|i| ((i * 7919 % 1000) as f32 / 500.0 - 1.0) * 3.0).collect(); let q = vdot::q80(&xs); let mut bad = 0usize;
+            for r in 0..w.n1 { let mut v = [0f32; 1]; unsafe { vdot::q80_multi::<1>(w.n0 / 32, w.row(r), &[q.as_ptr()], &mut v); } if v[0].to_bits() != vdot::q80_scalar(w.n0 / 32, w.row(r), q.as_ptr()).to_bits() { bad += 1; } }
+            eprintln!("Q80CHECK {name}: rows {} mismatches {bad}", w.n1); return; }
         if w.ty == 21 { let xs: Vec<f32> = (0..w.n0).map(|i| ((i * 7919 % 1000) as f32 / 500.0 - 1.0) * 3.0).collect(); let q = q8k(&xs); let (mut bad, mut n) = (0usize, 0usize);
             for e in 0..256 { let t = w.sub(e); for r in 0..w.n1 { let mut v = [0f32; 1]; unsafe { vdot::iq3s_multi::<1>(w.n0 / 256, t.row(r), &[q.as_ptr()], &mut v, &iqtables::IQ3S_GRID); }
                 let b = vdot::iq3s_scalar(w.n0 / 256, t.row(r), q.as_ptr(), &iqtables::IQ3S_GRID); n += 1; if v[0].to_bits() != b.to_bits() { bad += 1; } } }

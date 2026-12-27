@@ -213,3 +213,50 @@ pub unsafe fn iq3s_multi<const NC: usize>(nb: usize, x: *const u8, ys: &[*const 
     }
     *out = sumf;
 }
+
+// ---- E1-29 Q8_0 (ggml type 8): f16 d | 32 x i8 = 34 B per 32 weights; activation also Q8_0 (vec_dot_type of q8_0) ----
+pub const Q80B: usize = 34;
+/// quantize_row_q8_0_ref: d = amax/127 stored as f16 (F16C, round-to-nearest-even like GGML_FP32_TO_FP16), q = roundf(x/d)
+#[cfg(target_arch = "x86_64")]
+pub fn q80(x: &[f32]) -> Vec<u8> {
+    let mut out = vec![0u8; x.len() / 32 * Q80B];
+    for (b, o) in x.chunks(32).zip(out.chunks_mut(Q80B)) {
+        let amax = b.iter().fold(0f32, |a, v| a.max(v.abs()));
+        let d = amax / 127.0; let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let h: u16 = unsafe { use std::arch::x86_64::*; _mm_extract_epi16::<0>(_mm_cvtps_ph::<0>(_mm_set_ss(d))) as u16 };
+        o[..2].copy_from_slice(&h.to_le_bytes());
+        for j in 0..32 { o[2 + j] = ((b[j] * id).round() as i32) as i8 as u8; }
+    }
+    out
+}
+/// ggml_vec_dot_q8_0_q8_0 generic: sumf += sumi * (dx * dy)
+pub fn q80_scalar(nb: usize, x: *const u8, y: *const u8) -> f32 {
+    let mut sumf = 0f32;
+    for i in 0..nb { unsafe {
+        let (xb, yb) = (x.add(i * Q80B), y.add(i * Q80B)); let mut s = 0i32;
+        for j in 0..32 { s += (*xb.add(2 + j) as i8 as i32) * (*yb.add(2 + j) as i8 as i32); }
+        sumf += s as f32 * (f16(u16::from_le_bytes([*xb, *xb.add(1)])) * f16(u16::from_le_bytes([*yb, *yb.add(1)])));
+    } }
+    sumf
+}
+/// same integer sums and float order as q80_scalar (bit-identical), AVX2 integer part
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn q80_multi<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC]) {
+    use std::arch::x86_64::*;
+    let mut sumf = [0f32; NC];
+    let ones = _mm256_set1_epi16(1);
+    for i in 0..nb {
+        let xb = x.add(i * Q80B); let dx = f16(u16::from_le_bytes([*xb, *xb.add(1)]));
+        let w = _mm256_loadu_si256(xb.add(2) as *const __m256i); let aw = _mm256_sign_epi8(w, w);
+        for c in 0..NC {
+            let yb = ys[c].add(i * Q80B);
+            let q = _mm256_sign_epi8(_mm256_loadu_si256(yb.add(2) as *const __m256i), w);
+            let v = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, q), ones);
+            let r = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+            let r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0x4e)); let r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0xb1));
+            sumf[c] += _mm_cvtsi128_si32(r) as f32 * (dx * f16(u16::from_le_bytes([*yb, *yb.add(1)])));
+        }
+    }
+    *out = sumf;
+}
