@@ -103,6 +103,8 @@ fn main() { if std::env::args().nth(1).as_deref() == Some("timing") { return tim
         for t in &inf { let k: String = t.0.split('.').filter(|s| s.parse::<usize>().is_err()).collect::<Vec<_>>().join("."); *m.entry(k).or_default().entry(t.2).or_default() += 1; } for (k, v) in m { println!("{k}: {v:?}"); } return; }
     if std::env::args().nth(1).as_deref() == Some("selftest") { return selftest(); }
     if std::env::args().nth(1).as_deref() == Some("build") { return build_mode(&std::env::args().collect::<Vec<_>>()); }
+    if std::env::args().nth(1).as_deref() == Some("usage") { return usage_mode(&std::env::args().collect::<Vec<_>>()); }
+    if std::env::args().nth(1).as_deref() == Some("fixkv") { return fixkv_mode(&std::env::args().collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("gptq") { return gptq_mode(&std::env::args().collect::<Vec<_>>()); }
     let a: Vec<String> = std::env::args().collect();
     let (path, il) = (&a[2], a[3].parse::<usize>().unwrap());
@@ -339,7 +341,7 @@ fn build_mode(a: &[String]) {
     let mut w = BufWriter::with_capacity(1 << 22, std::fs::File::create(dst).unwrap()); let mut f = std::fs::File::open(src).unwrap();
     w.write_all(b"GGUF").unwrap(); w.write_all(&ver.to_le_bytes()).unwrap(); let rotq = std::env::var("WQ_ROT").as_deref() == Ok("1") && layers.len() == 40; if std::env::var("WQ_ROT").as_deref() == Ok("1") && !rotq { eprintln!("WQ_ROT with a layer subset: no KV written, run the engine with ENG_ROT_L={}", layers.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(",")); } w.write_all(&nt.to_le_bytes()).unwrap(); w.write_all(&(nkv + rotq as u64).to_le_bytes()).unwrap();
     let mut kvb = vec![0u8; (kv1 - kv0) as usize]; f.seek(SeekFrom::Start(kv0)).unwrap(); f.read_exact(&mut kvb).unwrap();
-    if rotq { let k = b"croc.expert_rot"; kvb.extend((k.len() as u64).to_le_bytes()); kvb.extend(k); kvb.extend(4u32.to_le_bytes()); kvb.extend(1u32.to_le_bytes()); } // E1-36 marker: experts stored as W R (seeds 1/2) w.write_all(&kvb).unwrap();
+    if rotq { let k = b"croc.expert_rot"; kvb.extend((k.len() as u64).to_le_bytes()); kvb.extend(k); kvb.extend(4u32.to_le_bytes()); kvb.extend(1u32.to_le_bytes()); } w.write_all(&kvb).unwrap(); // E1-36 marker: experts stored as W R (seeds 1/2)
     let mut pos = 24 + kvb.len() as u64;
     for t in &ts { w.write_all(&(t.0.len() as u64).to_le_bytes()).unwrap(); w.write_all(t.0.as_bytes()).unwrap(); w.write_all(&(t.1.len() as u32).to_le_bytes()).unwrap();
         for d in &t.1 { w.write_all(&d.to_le_bytes()).unwrap(); } w.write_all(&t.2.to_le_bytes()).unwrap(); w.write_all(&t.3.to_le_bytes()).unwrap(); pos += 8 + t.0.len() as u64 + 4 + 8 * t.1.len() as u64 + 12; }
@@ -559,3 +561,24 @@ fn lw_damp(xs: &[Vec<f32>], gs: &[f32], h: &[f64], n: usize) -> f64 {
     let s2 = h.iter().map(|v| (v / t) * (v / t)).sum::<f64>(); let d2 = (s2 - n as f64 * mu * mu).max(1e-30);
     let w4: f64 = xs.iter().zip(gs).map(|(x, &g)| { let nx: f64 = x.iter().map(|v| (*v as f64).powi(2)).sum(); ((g * g) as f64 * nx).powi(2) }).sum();
     let b2 = ((w4 - t * s2) / (t * t)).max(0.); let rho = (b2 / d2).min(0.999); rho / (1. - rho) }
+/// `wq usage hdir`: per layer, routed gate mass per expert over the hdump tokens (E1-40: how skewed is expert use?)
+fn usage_mode(a: &[String]) { let hf = Hf::new(&a[2]); let d = 2048;
+    for il in 0..40 { let p = format!("{}/hdump.{il}.f32", a[2]); let raw = std::fs::read(&p).unwrap(); let hd: Vec<f32> = raw.chunks(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let rt = bf(&hf.get(&format!("model.language_model.layers.{il}.mlp.gate.weight"))); let nt = hd.len() / d; let mut m = vec![0f64; 256];
+        for t in 0..nt { let x = &hd[t * d..(t + 1) * d]; let lg: Vec<f32> = (0..256).map(|e| rt[e * d..(e + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum()).collect();
+            let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max); let pp: Vec<f32> = lg.iter().map(|v| (v - mx).exp()).collect();
+            let mut idx: Vec<usize> = (0..256).collect(); idx.sort_by(|&i, &j| pp[j].partial_cmp(&pp[i]).unwrap()); let ws: f32 = idx[..8].iter().map(|&i| pp[i]).sum();
+            for &e in &idx[..8] { m[e] += ((pp[e] / ws) as f64).powi(2); } }
+        let tot: f64 = m.iter().sum(); let mut s = m.clone(); s.sort_by(|x, y| y.partial_cmp(x).unwrap());
+        let share = |k: usize| s[..k].iter().sum::<f64>() / tot; println!("L{il} g2-mass share top16 {:.3} top32 {:.3} top64 {:.3} top128 {:.3}", share(16), share(32), share(64), share(128)); } }
+/// `wq fixkv src.gguf broken.gguf out.gguf`: repair builds made between 14fd101 and the fix (KV block was not written): insert src's KV block, keep tensor infos + data
+fn fixkv_mode(a: &[String]) { use std::io::{BufReader, BufWriter, Write};
+    let mut r = gguf::R(BufReader::new(std::fs::File::open(&a[2]).unwrap())); assert_eq!(&r.b::<4>(), b"GGUF"); let _ = r.u32(); let (_, nkv) = (r.u64(), r.u64());
+    let kv0 = r.0.stream_position().unwrap(); let mut align = 32u64; for _ in 0..nkv { let k = r.s(); let t = r.u32(); let v = r.skip(t); if k == "general.alignment" { align = v.unwrap_or(32); } } let kv1 = r.0.stream_position().unwrap();
+    let mut kvb = vec![0u8; (kv1 - kv0) as usize]; r.0.seek(SeekFrom::Start(kv0)).unwrap(); r.0.read_exact(&mut kvb).unwrap();
+    let mut b = gguf::R(BufReader::new(std::fs::File::open(&a[3]).unwrap())); assert_eq!(&b.b::<4>(), b"GGUF"); let ver = b.u32(); let (nt, nkv2) = (b.u64(), b.u64()); assert_eq!(nkv2, nkv, "rotated build: KV count differs, not handled");
+    let ti0 = b.0.stream_position().unwrap(); for _ in 0..nt { let _ = b.s(); let nd = b.u32(); for _ in 0..nd { let _ = b.u64(); } let _ = b.u32(); let _ = b.u64(); } let ti1 = b.0.stream_position().unwrap();
+    let mut tib = vec![0u8; (ti1 - ti0) as usize]; b.0.seek(SeekFrom::Start(ti0)).unwrap(); b.0.read_exact(&mut tib).unwrap(); let d0 = ti1.div_ceil(align) * align;
+    let mut w = BufWriter::with_capacity(1 << 22, std::fs::File::create(&a[4]).unwrap()); w.write_all(b"GGUF").unwrap(); w.write_all(&ver.to_le_bytes()).unwrap(); w.write_all(&nt.to_le_bytes()).unwrap(); w.write_all(&nkv.to_le_bytes()).unwrap();
+    w.write_all(&kvb).unwrap(); w.write_all(&tib).unwrap(); let pos = 24 + kvb.len() as u64 + tib.len() as u64; w.write_all(&vec![0u8; (pos.div_ceil(align) * align - pos) as usize]).unwrap();
+    let mut f = std::fs::File::open(&a[3]).unwrap(); f.seek(SeekFrom::Start(d0)).unwrap(); let n = std::io::copy(&mut f, &mut w).unwrap(); w.flush().unwrap(); eprintln!("fixkv: {} data bytes copied -> {}", n, a[4]); }

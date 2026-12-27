@@ -190,10 +190,12 @@ fn deq_q6k(blk: *const u8, y: &mut [f32]) {
     }
 }
 
-struct M { t: HashMap<String, T> }
+struct M { t: HashMap<String, T>, hi: Vec<Option<([T; 2], Vec<i32>)>> }
 impl M {
     fn g(&self, n: &str) -> T { *self.t.get(n).unwrap_or_else(|| panic!("missing {n}")) }
     fn l(&self, il: usize, n: &str) -> T { self.g(&format!("blk.{il}.{n}")) }
+    /// E1-40 mixed precision: expert e of layer il, gate/up from the hi tensors (ffn_{gate,up}_exps_hi) when ffn_exp_map[e] >= 0, else from the base tensors
+    fn xe(&self, il: usize, ts: [T; 3], e: usize) -> [T; 3] { if let Some((h, mp)) = &self.hi[il] { let k = mp[e]; if k >= 0 { return [h[0].sub(k as usize), h[1].sub(k as usize), ts[2].sub(e)]; } } ts.map(|t| t.sub(e)) }
 }
 pub struct State { pub pos: usize, conv: Vec<Vec<f32>>, ssm: Vec<Vec<f32>>, k: Vec<Vec<f32>>, v: Vec<Vec<f32>> }
 
@@ -328,7 +330,7 @@ fn predict(m: &M, il: usize, xs: &Cols, k: usize) -> Vec<usize> {
 fn ets(m: &M, il: usize) -> [T; 3] { [m.l(il, "ffn_gate_exps.weight"), m.l(il, "ffn_up_exps.weight"), m.l(il, "ffn_down_exps.weight")] }
 fn pregate(m: &M, il: usize, xs: &Cols) {
     let ts = ets(m, il);
-    for e in predict(m, il, xs, 16) { for w in ts { let s = w.sub(e); willneed(s.p, s.n1 * s.rb); } }
+    for e in predict(m, il, xs, 16) { for s in m.xe(il, ts, e) { willneed(s.p, s.n1 * s.rb); } }
 }
 
 fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECache>, usize)>) -> Cols {
@@ -356,7 +358,7 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
     let work: Vec<usize> = (0..NE).filter(|&e| !users[e].is_empty()).collect();
     let (gt, ut, dt) = (m.l(il, "ffn_gate_exps.weight"), m.l(il, "ffn_up_exps.weight"), m.l(il, "ffn_down_exps.weight"));
     dt_add(4, t0); let t0 = std::time::Instant::now();
-    let ecg = ec.map(|(c, base)| { let mut g = c.lock().unwrap(); g.fetch(il, &work, [gt, ut, dt], base as *const u8, false); g });
+    let ecg = ec.map(|(c, base)| { let mut g = c.lock().unwrap(); g.fetch(il, &work, &|e| m.xe(il, [gt, ut, dt], e), base as *const u8, false); g });
     dt_add(5, t0); let t0 = std::time::Instant::now();
     let ecr = ecg.as_deref();
     // E1-36 ENG_ROT=1: Hadamard-rotated expert weights (W R); experts see x' = FWHT(d1.x)/sqrt 2048, down sees a' = FWHT(d2.a)/sqrt 512 (router and shared expert unrotated)
@@ -372,7 +374,7 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
                 let u = &users[e];
                 let cx: Vec<Vec<f32>> = u.iter().map(|&(t, _)| xs_e[t].clone()).collect();
                 let cq: Vec<Vec<u8>> = u.iter().map(|&(t, _)| xq[t].clone()).collect();
-                let (g, up, d) = match ecr { Some(c) => { let t = c.get(il, e); (t[0], t[1], t[2]) } None => (gt.sub(e), ut.sub(e), dt.sub(e)) };
+                let (g, up, d) = match ecr { Some(c) => { let t = c.get(il, e); (t[0], t[1], t[2]) } None => { let t = m.xe(il, [gt, ut, dt], e); (t[0], t[1], t[2]) } };
                 let gv = rows_n(&g, &cx, &cq, 0, FF, tb); let uv = rows_n(&up, &cx, &cq, 0, FF, tb);
                 let nc = u.len();
                 let hs: Vec<Vec<f32>> = (0..nc).map(|c| (0..FF).map(|r| silu(gv[r * nc + c]) * uv[r * nc + c]).collect()).collect(); let hs: Vec<Vec<f32>> = if erot(il) { hs.iter().map(|h| rotv(h, rsign_c(2))).collect() } else { hs };
@@ -418,7 +420,7 @@ impl ECache {
     }
     /// make experts `es` of layer il resident; ts = [gate, up, down] tensors (mmap views), base = mmap start
     /// pf = speculative prefetch (pre-gate prediction, runs while the next layer's mixer computes): own counters, no hit/miss stats
-    fn fetch(&mut self, il: usize, es: &[usize], ts: [T; 3], base: *const u8, pf: bool) {
+    fn fetch(&mut self, il: usize, es: &[usize], sub: &(dyn Fn(usize) -> [T; 3] + Sync), base: *const u8, pf: bool) {
         self.clock += 1;
         let mut miss = Vec::new();
         for &e in es { match self.map.get_mut(&(il, e)) { Some(en) => { en.last = self.clock; if !pf { self.hits += 1; } } None => miss.push(e) } }
@@ -426,7 +428,7 @@ impl ECache {
         if pf { self.pf += miss.len() as u64; } else { self.misses += miss.len() as u64; }
         let t0 = std::time::Instant::now();
         let base = base as usize;
-        let ranges = move |e: usize| ts.map(|t| { let s = t.sub(e); let off = s.p as usize - base; let a = off & !4095; (a, off - a, (off + s.n1 * s.rb + 4095 & !4095) - a, s) });
+        let ranges = move |e: usize| sub(e).map(|s| { let off = s.p as usize - base; let a = off & !4095; (a, off - a, (off + s.n1 * s.rb + 4095 & !4095) - a, s) });
         let need: usize = miss.iter().map(|&e| ranges(e).iter().map(|r| r.2).sum::<usize>()).sum();
         while self.used + need > self.cap && !self.map.is_empty() { // evict least recently used (never the current layer's set: they carry clock now)
             let (&k, _) = self.map.iter().filter(|(_, v)| v.last < self.clock).min_by_key(|(_, v)| v.last).unwrap_or_else(|| self.map.iter().next().unwrap());
@@ -504,7 +506,8 @@ impl Engine {
         let tb = Tabs { g3: iqtables::IQ3XXS_GRID, sg: std::array::from_fn(|k| (0..8).fold(0u64, |a, j| a | (if (ks[k] >> j) & 1 == 1 { 0xFFu64 } else { 0x01 }) << (8 * j))) };
         // CROC_ECACHE_MB=N: own expert cache of N MiB (E1-4); unset/0 = experts read through the mmap page cache
         let ec = std::env::var("CROC_ECACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).map(|mb| std::sync::Mutex::new(ECache::open(xpath.as_deref().unwrap_or(path), mb << 20)));
-        Engine { m: M { t }, tb, n_vocab, base: ebase, ec, _pin: pin }
+        let hi = (0..NL).map(|il| { let g = |n: &str| t.get(&format!("blk.{il}.{n}")).copied(); match (g("ffn_gate_exps_hi.weight"), g("ffn_up_exps_hi.weight"), g("ffn_exp_map.weight")) { (Some(a), Some(b), Some(mp)) => Some(([a, b], mp.f32s().iter().map(|v| *v as i32).collect())), _ => None } }).collect();
+        Engine { m: M { t, hi }, tb, n_vocab, base: ebase, ec, _pin: pin }
     }
     /// tokens at positions st.pos.. in one batch (prompt prefill); returns the logits of the last token; dump(t, il, residual)
     pub fn eval(&self, toks: &[u32], st: &mut State, dump: &mut dyn FnMut(usize, usize, &[f32])) -> Vec<f32> { self.eval_x(toks, st, dump, true) }
@@ -537,7 +540,7 @@ impl Engine {
             if il + 1 < NL && std::env::var("ENG_PREGATE").is_ok() { pregate(m, il + 1, &xs); } // opt-in: with 32-token batches it read 8 GB vs 3.6 GB (cache thrash, E1-3)
             if pfk > 0 && il + 1 < NL { // E1-5: speculative expert prefetch for layer il+1, overlaps its mixer compute; numerics unchanged
                 let (xc, c, base) = (xs.clone(), self.ec.as_ref().unwrap(), self.base);
-                pfh = Some(sc.spawn(move || { let es = predict(m, il + 1, &xc, pfk); c.lock().unwrap().fetch(il + 1, &es, ets(m, il + 1), base as *const u8, true); }));
+                pfh = Some(sc.spawn(move || { let es = predict(m, il + 1, &xc, pfk); { let ts = ets(m, il + 1); c.lock().unwrap().fetch(il + 1, &es, &|e| m.xe(il + 1, ts, e), base as *const u8, true) }; }));
             }
         }
         });
