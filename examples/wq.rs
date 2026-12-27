@@ -278,10 +278,14 @@ fn layer_gptq(hf: &Hf, il: usize, hd: &[f32], down_iq4: bool) -> (Vec<u8>, Vec<u
         let mut pk = if iq3 { gptq3_pack(&mut w, 1024, d, &u, &imp, &lut) } else { gptq_pack(&mut w, 1024, d, &u, &imp) }; if rqs > 0 { let w0: Vec<f32> = wg0.iter().chain(&wu0).cloned().collect(); if iq3 { requant_iq3(&mut pk, &w0, 1024, d, &h, &lut, rqs) } else { requant_iq4(&mut pk, &w0, 1024, d, &h, rqs) } } let half = pk.len() / 2;
         let mut dn = Vec::new();
         if down_iq4 { let mut wd = bf(&dnb[2 * e * 2048 * 512..2 * (e + 1) * 2048 * 512]); let mut h2 = vec![0f64; 512 * 512];
-            for (x, g) in &toks[e] { let a: Vec<f32> = (0..512).map(|r| { let gg: f32 = wg0[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); let uu: f32 = wu0[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); gg / (1. + (-gg).exp()) * uu }).collect();
-                let g2 = (g * g) as f64; for i in 0..512 { let xi = a[i] as f64 * g2; for j in 0..=i { h2[i * 512 + j] += xi * a[j] as f64; } } }
+            // WQ_ASYM=1 (E1-35b): H from the activations of the quantized gate/up (what down sees at inference), C = sum a~ (a~ - a)^T for the asymmetric ReQuant
+            let asy = std::env::var("WQ_ASYM").as_deref() == Ok("1"); let (qgm, qum): (Vec<f32>, Vec<f32>) = if asy { let ty = if iq3 { 21 } else { 23 }; let rb = rowbytes(ty, d); let qq: Vec<f32> = pk.chunks(rb).flat_map(|b| deq_row(ty, b, d)).collect(); (qq[..512 * d].to_vec(), qq[512 * d..].to_vec()) } else { (Vec::new(), Vec::new()) };
+            let act = |mg: &[f32], mu: &[f32], x: &[f32]| -> Vec<f32> { (0..512).map(|r| { let gg: f32 = mg[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); let uu: f32 = mu[r * d..(r + 1) * d].iter().zip(x).map(|(a, b)| a * b).sum(); gg / (1. + (-gg).exp()) * uu }).collect() };
+            let mut cm = if asy { vec![0f64; 512 * 512] } else { Vec::new() };
+            for (x, g) in &toks[e] { let a0 = act(&wg0, &wu0, x); let a = if asy { act(&qgm, &qum, x) } else { a0.clone() };
+                let g2 = (g * g) as f64; for i in 0..512 { let xi = a[i] as f64 * g2; for j in 0..=i { h2[i * 512 + j] += xi * a[j] as f64; } if asy { for j in 0..512 { cm[i * 512 + j] += xi * (a[j] - a0[j]) as f64; } } } }
             for i in 0..512 { for j in 0..i { h2[j * 512 + i] = h2[i * 512 + j]; } } let imp2: Vec<f32> = (0..512).map(|i| h2[i * 512 + i] as f32 + 1e-8).collect();
-            damp(&mut h2, 512, 0.01); let u2 = hinv_upper(&h2, 512); let wd0 = wd.clone(); dn = gptq_pack(&mut wd, 2048, 512, &u2, &imp2); if rqs > 0 { requant_iq4(&mut dn, &wd0, 2048, 512, &h2, rqs); } }
+            damp(&mut h2, 512, 0.01); let u2 = hinv_upper(&h2, 512); let wd0 = wd.clone(); dn = gptq_pack(&mut wd, 2048, 512, &u2, &imp2); if rqs > 0 { requant_iq4c(&mut dn, &wd0, 2048, 512, &h2, if asy { Some(&cm) } else { None }, rqs); } }
         *out[e].lock().unwrap() = (pk[..half].to_vec(), pk[half..].to_vec(), dn); }); } });
     let (mut g, mut u, mut dn) = (Vec::new(), Vec::new(), Vec::new()); for o in out { let (a, b, c) = o.into_inner().unwrap(); g.extend(a); u.extend(b); dn.extend(c); }
     eprintln!("L{il}: gptq done {:.0}s", t0.elapsed().as_secs_f64()); (g, u, if down_iq4 { Some(dn) } else { None }) }
