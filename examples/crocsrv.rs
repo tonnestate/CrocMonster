@@ -1,7 +1,7 @@
 //! E1 server: own engine (tools/engine.rs) + tokenizer (tools/tok.rs) behind a small llama-server compatible HTTP API.
 //!   crocsrv model.gguf [port=8097]
 //! GET /health; POST /tokenize {content}; /detokenize {tokens}; /completion {prompt: str|[ids], n_predict, temperature, top_k, top_p, seed, n_probs, stop,
-//! repeat_penalty, stream}; POST /v1/chat/completions {messages, max_tokens, temperature, stream} (Qwen chat format, thinking off).
+//! repeat_penalty, stream}; POST /v1/chat/completions {messages, max_tokens, temperature, stream} (Qwen chat format; enable_thinking, thinking_budget = forced </think> after N tokens).
 //! stream=true answers with server-sent events (llama-server "data: {content}" / OpenAI chat.completion.chunk, then [DONE]).
 //! Prompt cache: the recurrent state of the previous request is reused when the new prompt extends its token history.
 // ponytail: one request at a time; add a worker queue when several clients must be served concurrently.
@@ -23,13 +23,17 @@ impl Srv {
         lg
     }
     /// generation loop; on_piece gets each newly completed UTF-8 text piece
-    fn complete(&mut self, prompt: Vec<u32>, n_predict: usize, sm: &mut sample::Sampler, n_probs: usize, stop: &[String], on_piece: &mut dyn FnMut(&str)) -> Value {
+    fn complete(&mut self, prompt: Vec<u32>, n_predict: usize, budget: Option<usize>, sm: &mut sample::Sampler, n_probs: usize, stop: &[String], on_piece: &mut dyn FnMut(&str)) -> Value {
         let t0 = std::time::Instant::now();
         let mut lg = self.feed(&prompt);
         let t1 = t0.elapsed().as_secs_f64();
         let (mut out, mut probs, mut stype, mut shown) = (Vec::new(), Vec::new(), "limit", 0usize);
         let mut text = String::new();
         for _ in 0..n_predict {
+            // thinking budget (E1-20, s1 budget forcing): after `budget` tokens without </think>, force the Qwen3 early-stop sentence + </think>
+            if let (Some(b), Some(te)) = (budget, self.t.id("</think>")) { if out.len() == b && !out.contains(&te) {
+                let f = self.t.encode("\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n");
+                lg = self.e.eval(&f, &mut self.st, &mut |_, _, _| {}); self.hist.extend(&f); out.extend(&f); } }
             let pick = sm.pick(&lg, &self.hist);
             if n_probs > 0 { let lp = sample::logsm(&lg);
                 probs.push(json!({"id": pick, "logprob": lp[pick], "top_logprobs": sample::topk(&lp, n_probs).iter().map(|&i| json!({"id": i, "token": String::from_utf8_lossy(&self.t.decode(&[i as u32])), "logprob": lp[i]})).collect::<Vec<_>>()})); }
@@ -75,7 +79,7 @@ impl Srv {
                 let mut emit = |p: &str| if stream {
                     let ev = if chat { json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": p}, "finish_reason": null}]}) } else { json!({"content": p, "stop": false}) };
                     let _ = write!(cc, "data: {ev}\n\n"); let _ = cc.flush(); };
-                let r = self.complete(prompt, n, &mut sm, body["n_probs"].as_u64().unwrap_or(0) as usize, &stop, &mut emit);
+                let r = self.complete(prompt, n, if think { body["thinking_budget"].as_u64().map(|v| v as usize) } else { None }, &mut sm, body["n_probs"].as_u64().unwrap_or(0) as usize, &stop, &mut emit);
                 let fin = if r["stop_type"] == "limit" { "length" } else { "stop" };
                 let msg = { let t = r["content"].as_str().unwrap_or("").to_string(); match (think, t.split_once("</think>")) {
                     (true, Some((rs, ct))) => json!({"role": "assistant", "reasoning_content": rs.trim(), "content": ct.trim_start()}), _ => json!({"role": "assistant", "content": t}) } };

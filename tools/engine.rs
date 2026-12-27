@@ -458,6 +458,14 @@ impl State {
     /// rewind to n tokens: only possible to 0 (recurrent state), or keep as is
     pub fn reset(&mut self) { *self = State::new(); }
 }
+/// E1-22: recurrent-state checkpoint for draft verification (conv + ssm copied, KV cache truncated on restore: it is append-only).
+pub struct Snap { pos: usize, conv: Vec<Vec<f32>>, ssm: Vec<Vec<f32>> }
+impl Snap {
+    pub fn of(st: &State) -> Snap { Snap { pos: st.pos, conv: st.conv.clone(), ssm: st.ssm.clone() } }
+    pub fn save(&mut self, st: &State) { self.pos = st.pos; for (a, b) in self.conv.iter_mut().zip(&st.conv) { a.copy_from_slice(b); } for (a, b) in self.ssm.iter_mut().zip(&st.ssm) { a.copy_from_slice(b); } }
+    pub fn restore(&self, st: &mut State) { st.pos = self.pos; for (a, b) in st.conv.iter_mut().zip(&self.conv) { a.copy_from_slice(b); } for (a, b) in st.ssm.iter_mut().zip(&self.ssm) { a.copy_from_slice(b); }
+        for kv in st.k.iter_mut().chain(st.v.iter_mut()) { kv.truncate(self.pos * NKV * HD); } }
+}
 impl Engine {
     pub fn load(path: &str) -> Engine {
         let (_, infos, base) = gguf::infos(path);
@@ -481,7 +489,9 @@ impl Engine {
         Engine { m: M { t }, tb, n_vocab, base: mp as usize, ec, _pin: pin }
     }
     /// tokens at positions st.pos.. in one batch (prompt prefill); returns the logits of the last token; dump(t, il, residual)
-    pub fn eval(&self, toks: &[u32], st: &mut State, dump: &mut dyn FnMut(usize, usize, &[f32])) -> Vec<f32> {
+    pub fn eval(&self, toks: &[u32], st: &mut State, dump: &mut dyn FnMut(usize, usize, &[f32])) -> Vec<f32> { self.eval_x(toks, st, dump, true) }
+    /// logits = false: skip the output head (eval_all computes it for every position itself)
+    fn eval_x(&self, toks: &[u32], st: &mut State, dump: &mut dyn FnMut(usize, usize, &[f32]), logits: bool) -> Vec<f32> {
         let (m, tb, pos) = (&self.m, &self.tb, st.pos);
         let emb = m.g("token_embd.weight");
         let mut xs: Cols = toks.iter().map(|&tok| { let mut x = vec![0f32; D];
@@ -509,7 +519,7 @@ impl Engine {
         });
         st.pos += toks.len();
         let t0 = std::time::Instant::now();
-        let lo = mv(&m.g("output.weight"), &rms(xs.last().unwrap(), m.g("output_norm.weight").f32s()), tb);
+        let lo = if logits { mv(&m.g("output.weight"), &rms(xs.last().unwrap(), m.g("output_norm.weight").f32s()), tb) } else { Vec::new() };
         if prof { eprintln!("PROF mix {:.3} moe {:.3} out {:.3} pfwait {:.3}", ta, tm, t0.elapsed().as_secs_f64(), tw); let d: Vec<f64> = DT.iter().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9).collect(); eprintln!("PROFD inmm {:.3} recur {:.3} outmm {:.3} attn {:.3} router {:.3} fetch {:.3} experts {:.3} shexp {:.3} itembusy {:.3}", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8]); }
         lo
     }
@@ -536,7 +546,7 @@ impl Engine {
     /// logits at every position of the batch (quality gauge: perplexity, examples/ppl.rs)
     pub fn eval_all(&self, toks: &[u32], st: &mut State) -> Vec<Vec<f32>> {
         let mut last: Cols = vec![Vec::new(); toks.len()];
-        self.eval(toks, st, &mut |t, il, x| if il == NL - 1 { last[t] = x.to_vec(); });
+        self.eval_x(toks, st, &mut |t, il, x| if il == NL - 1 { last[t] = x.to_vec(); }, false);
         let on = self.m.g("output_norm.weight");
         let hs: Cols = last.iter().map(|x| rms(x, on.f32s())).collect();
         mm(&self.m.g("output.weight"), &hs, &self.tb)
