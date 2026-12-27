@@ -22,13 +22,18 @@ fn main() {
         let mut st = engine::State::new();
         let pre = if think { "<think>\n" } else { "<think>\n\n</think>\n\n" };
         let mut lg = e.eval(&t.encode(&format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n{pre}")), &mut st, &mut |_, _, _| {});
-        let mut out = Vec::new(); let mut ended = false; let (mut probes, mut exited) = (0usize, false);
+        let mut out = Vec::new(); let mut ended = false; let (mut probes, mut exited, mut lastp) = (0usize, false, 0usize);
         let mut snap = deer.map(|_| engine::Snap::of(&st));
         for _ in 0..(if think { tb.unwrap_or(mx) } else { mx }) {
             let nx = greedy(&lg); if Some(nx) == eos { ended = true; break; }
             if let (Some(lam), Some(sn)) = (deer, snap.as_mut()) {
-                if think && !out.contains(&tend.unwrap_or(u32::MAX)) && txt(&[nx]).trim() == "Wait" {
-                    probes += 1; sn.save(&st);
+                // E1-26b: Qwen3.6 thinks in numbered steps ("\n\n4.  **Verify..."), never "Wait" (0 probes in E1-26) -> transition point
+                // = a new step header with number >= 3 after a blank line (DEER's transition-point idea, adapted to this model's format)
+                let nt = txt(&[nx]); let tail = txt(&out[out.len().saturating_sub(3)..]);
+                // E1-26c: prose thinking ("But let's double-check", "Thus final answer") -> any new paragraph, >= 32 tokens after the last probe
+                let step = tail.ends_with("\n\n") && out.len() >= lastp + 32 && (std::env::var("QA_DEERPARA").is_ok() || nt.trim_start().parse::<u32>().map_or(false, |k| k >= 3));
+                if think && !out.contains(&tend.unwrap_or(u32::MAX)) && (nt.trim() == "Wait" || step) {
+                    probes += 1; lastp = out.len(); sn.save(&st);
                     let mut l2 = e.eval(&t.encode("\n\n**Final Answer**\n\\boxed{"), &mut st, &mut |_, _, _| {});
                     let (mut lp, mut k) = (0f64, 0usize);
                     for _ in 0..12 { let y = greedy(&l2); if txt(&[y]).contains('}') || Some(y) == eos { break; } lp += pmax(&l2).ln(); k += 1; l2 = e.step(y, &mut st, &mut |_, _| {}); }
