@@ -497,7 +497,7 @@ impl Engine {
         let mut xs: Cols = toks.iter().map(|&tok| { let mut x = vec![0f32; D];
             for b in 0..D / 256 { deq_q6k(unsafe { emb.row(tok as usize).add(b * 210) }, &mut x[b * 256..(b + 1) * 256]); } x }).collect();
         let prof = std::env::var("ENG_PROF").is_ok(); let (mut ta, mut tm, mut tw) = (0f64, 0f64, 0f64);
-        let pfk: usize = if toks.len() == 1 && self.ec.is_some() { std::env::var("ENG_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(16) } else { 0 };
+        let pfk: usize = if toks.len() == 1 && self.ec.is_some() { std::env::var("ENG_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(12) } else { 0 }; // E1-24: 12 beat 16 and 8 (0.358/0.381 vs 0.516/0.405 and 0.371/0.432 s/tok)
         std::thread::scope(|sc| { let mut pfh: Option<std::thread::ScopedJoinHandle<()>> = None;
         for il in 0..NL {
             let an = m.l(il, "attn_norm.weight"); let hs: Cols = xs.iter().map(|x| rms(x, an.f32s())).collect();
