@@ -272,7 +272,7 @@ impl Hf {
         let b = std::fs::read(&tmp).unwrap(); std::fs::remove_file(&tmp).ok(); assert_eq!(b.len() as u64, o[1] - o[0]); b }
 }
 /// GPTQ the 256 experts of one layer: returns packed (gate, up, down) tensors in GGUF expert order; down only if down_iq4
-fn layer_gptq(hf: &Hf, il: usize, hd: &[f32], down_iq4: bool) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
+fn layer_gptq(hf: &Hf, il: usize, hd: &[f32], down_iq4: bool) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<(Vec<u8>, Vec<u8>, Vec<u8>)>) {
     let p = format!("model.language_model.layers.{il}.mlp."); let t0 = std::time::Instant::now();
     let gub = hf.get(&format!("{p}experts.gate_up_proj")); let dnb = hf.get(&format!("{p}experts.down_proj")); let rt = bf(&hf.get(&format!("{p}gate.weight")));
     let gain = bf(&hf.get(&format!("model.language_model.layers.{il}.post_attention_layernorm.weight")));
@@ -292,8 +292,11 @@ fn layer_gptq(hf: &Hf, il: usize, hd: &[f32], down_iq4: bool) -> (Vec<u8>, Vec<u
     let cnt: Vec<usize> = toks.iter().map(|v| v.len()).collect(); let mut sc = cnt.clone(); sc.sort();
     eprintln!("L{il}: {nt} tok, per expert min {} median {} max {}, feed {nfeed}, fetch+route {:.0}s", sc[0], sc[128], sc[255], t0.elapsed().as_secs_f64());
     let iq3 = std::env::var("WQ_FMT").as_deref() == Ok("iq3s"); let lut = iq3s_lut();
+    // E1-40 WQ_HI=K (with WQ_FMT=iq3s): the K experts with the largest routed g^2 mass also get IQ4_XS gate/up (tensors *_exps_hi, map ffn_exp_map)
+    let khi = envf("WQ_HI", 0.) as usize; let mut mapv = vec![-1i32; 256]; let mut hot: Vec<usize> = Vec::new();
+    if khi > 0 && iq3 { let mass: Vec<f64> = toks.iter().map(|v| v.iter().map(|(_, g)| (g * g) as f64).sum()).collect(); let mut idx: Vec<usize> = (0..256).collect(); idx.sort_by(|&i, &j| mass[j].partial_cmp(&mass[i]).unwrap()); hot = idx[..khi.min(256)].to_vec(); hot.sort(); for (k, &e) in hot.iter().enumerate() { mapv[e] = k as i32; } }
     let nth: usize = std::env::var("WQ_NTH").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-    let out: Vec<std::sync::Mutex<(Vec<u8>, Vec<u8>, Vec<u8>)>> = (0..256).map(|_| std::sync::Mutex::new(Default::default())).collect();
+    let out: Vec<std::sync::Mutex<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)>> = (0..256).map(|_| std::sync::Mutex::new(Default::default())).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| { for _ in 0..nth { s.spawn(|| loop { let e = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); if e >= 256 { break; }
         let mut w: Vec<f32> = bf(&gub[2 * e * 1024 * d..2 * (e + 1) * 1024 * d]); // [gate 512 | up 512] x 2048
@@ -317,9 +320,10 @@ fn layer_gptq(hf: &Hf, il: usize, hd: &[f32], down_iq4: bool) -> (Vec<u8>, Vec<u
                 let g2 = (g * g) as f64; for i in 0..512 { let xi = a[i] as f64 * g2; for j in 0..=i { h2[i * 512 + j] += xi * a[j] as f64; } if asy { for j in 0..512 { cm[i * 512 + j] += xi * (a[j] - a0[j]) as f64; } } } }
             for i in 0..512 { for j in 0..i { h2[j * 512 + i] = h2[i * 512 + j]; } } let imp2: Vec<f32> = (0..512).map(|i| h2[i * 512 + i] as f32 + 1e-8).collect();
             shrink(&mut h2, 512, envf("WQ_SHRINK", 0.)); damp(&mut h2, 512, envf("WQ_DAMP", 1.0)); let u2 = hinv_upper(&h2, 512); let wd0 = wd.clone(); dn = gptq_pack(&mut wd, 2048, 512, &u2, &imp2); if rqs > 0 { requant_iq4c(&mut dn, &wd0, 2048, 512, &h2, if asy { Some(&cm) } else { None }, rqs); } }
-        *out[e].lock().unwrap() = (pk[..half].to_vec(), pk[half..].to_vec(), dn); }); } });
-    let (mut g, mut u, mut dn) = (Vec::new(), Vec::new(), Vec::new()); for o in out { let (a, b, c) = o.into_inner().unwrap(); g.extend(a); u.extend(b); dn.extend(c); }
-    eprintln!("L{il}: gptq done {:.0}s", t0.elapsed().as_secs_f64()); (g, u, if down_iq4 { Some(dn) } else { None }) }
+        let phi = if mapv[e] >= 0 { let mut w2: Vec<f32> = wg0.iter().chain(&wu0).cloned().collect(); let w0 = w2.clone(); let mut p = gptq_pack(&mut w2, 1024, d, &u, &imp); if rqs > 0 { requant_iq4(&mut p, &w0, 1024, d, &h, rqs); } p } else { Vec::new() };
+        *out[e].lock().unwrap() = (pk[..half].to_vec(), pk[half..].to_vec(), dn, phi); }); } });
+    let (mut g, mut u, mut dn, mut gh, mut uh) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()); for o in out { let (a, b, c, p) = o.into_inner().unwrap(); g.extend(a); u.extend(b); dn.extend(c); if !p.is_empty() { let hh = p.len() / 2; gh.extend_from_slice(&p[..hh]); uh.extend_from_slice(&p[hh..]); } }
+    eprintln!("L{il}: gptq done {:.0}s", t0.elapsed().as_secs_f64()); let hi = if hot.is_empty() { None } else { Some((gh, uh, mapv.iter().flat_map(|&v| (v as f32).to_le_bytes()).collect())) }; (g, u, if down_iq4 { Some(dn) } else { None }, hi) }
 /// `wq build src.gguf out.gguf hdir`: copy src, expert tensors of layers WQ_LAYERS (default all) replaced by GPTQ-IQ4_XS from BF16 + hdir/hdump.{il}.f32
 fn build_mode(a: &[String]) {
     let (src, dst, hdir) = (&a[2], &a[3], &a[4]); use std::io::{BufReader, BufWriter, Write};
@@ -331,27 +335,29 @@ fn build_mode(a: &[String]) {
     let base = r.0.stream_position().unwrap().div_ceil(align) * align;
     let layers: Vec<usize> = match std::env::var("WQ_LAYERS").ok() { Some(s) if s != "all" => s.split(',').map(|v| v.parse().unwrap()).collect(), _ => (0..40).collect() };
     let lyr = |nm: &str| -> Option<(usize, usize)> { let p = nm.strip_prefix("blk.")?; let (l, rest) = p.split_once('.')?; let l: usize = l.parse().ok()?;
-        let k = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter().position(|s| *s == rest)?; if layers.contains(&l) { Some((l, k)) } else { None } };
+        let k = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_exps_hi.weight", "ffn_up_exps_hi.weight", "ffn_exp_map.weight"].iter().position(|s| *s == rest)?; if layers.contains(&l) { Some((l, k)) } else { None } };
     let size = |dims: &[u64], ty: u32| -> u64 { let rest: u64 = dims[1..].iter().product(); (match ty { 0 => 4 * dims[0], 8 => dims[0] / 32 * 34, 14 => dims[0] / 256 * 210, 18 => dims[0] / 256 * 98, 21 => dims[0] / 256 * 110, 22 => dims[0] / 256 * 82, 23 => dims[0] / 256 * 136, 30 => 2 * dims[0], 1 => 2 * dims[0], _ => panic!("size type {ty}") }) * rest };
     let srcoff: Vec<(u64, u64)> = ts.iter().map(|t| (t.3, size(&t.1, t.2))).collect();
     let mut down_iq4 = vec![false; 40]; for t in &ts { if let Some((l, 2)) = lyr(&t.0) { down_iq4[l] = t.2 == 23; } }
-    let iq3 = std::env::var("WQ_FMT").as_deref() == Ok("iq3s"); for t in ts.iter_mut() { if let Some((l, k)) = lyr(&t.0) { if k < 2 { t.2 = if iq3 { 21 } else { 23 }; } else if down_iq4[l] { t.2 = 23; } } }
-    let mut order: Vec<usize> = (0..ts.len()).collect(); order.sort_by_key(|&i| srcoff[i].0); let mut off = 0u64;
+    let iq3 = std::env::var("WQ_FMT").as_deref() == Ok("iq3s"); for t in ts.iter_mut() { if let Some((l, k)) = lyr(&t.0) { if k < 2 { t.2 = if iq3 { 21 } else { 23 }; } else if k == 2 && down_iq4[l] { t.2 = 23; } } }
+    let mut order: Vec<usize> = (0..ts.len()).collect(); order.sort_by_key(|&i| srcoff[i].0);
+    let khi = envf("WQ_HI", 0.) as usize; if khi > 0 && iq3 { for &l in &layers { let n0 = ts.len(); ts.push((format!("blk.{l}.ffn_gate_exps_hi.weight"), vec![2048, 512, khi as u64], 23, 0)); ts.push((format!("blk.{l}.ffn_up_exps_hi.weight"), vec![2048, 512, khi as u64], 23, 0)); ts.push((format!("blk.{l}.ffn_exp_map.weight"), vec![256], 0, 0));
+        let last = order.iter().rposition(|&i| i < n0 && lyr(&ts[i].0).map(|x| x.0) == Some(l)).expect("layer experts"); for j in 0..3 { order.insert(last + 1 + j, n0 + j); } } } let mut off = 0u64;
     for &i in &order { ts[i].3 = off; off = (off + size(&ts[i].1, ts[i].2)).div_ceil(align) * align; }
     let mut w = BufWriter::with_capacity(1 << 22, std::fs::File::create(dst).unwrap()); let mut f = std::fs::File::open(src).unwrap();
-    w.write_all(b"GGUF").unwrap(); w.write_all(&ver.to_le_bytes()).unwrap(); let rotq = std::env::var("WQ_ROT").as_deref() == Ok("1") && layers.len() == 40; if std::env::var("WQ_ROT").as_deref() == Ok("1") && !rotq { eprintln!("WQ_ROT with a layer subset: no KV written, run the engine with ENG_ROT_L={}", layers.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(",")); } w.write_all(&nt.to_le_bytes()).unwrap(); w.write_all(&(nkv + rotq as u64).to_le_bytes()).unwrap();
+    w.write_all(b"GGUF").unwrap(); w.write_all(&ver.to_le_bytes()).unwrap(); let rotq = std::env::var("WQ_ROT").as_deref() == Ok("1") && layers.len() == 40; if std::env::var("WQ_ROT").as_deref() == Ok("1") && !rotq { eprintln!("WQ_ROT with a layer subset: no KV written, run the engine with ENG_ROT_L={}", layers.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(",")); } w.write_all(&(ts.len() as u64).to_le_bytes()).unwrap(); let _ = nt; w.write_all(&(nkv + rotq as u64).to_le_bytes()).unwrap();
     let mut kvb = vec![0u8; (kv1 - kv0) as usize]; f.seek(SeekFrom::Start(kv0)).unwrap(); f.read_exact(&mut kvb).unwrap();
     if rotq { let k = b"croc.expert_rot"; kvb.extend((k.len() as u64).to_le_bytes()); kvb.extend(k); kvb.extend(4u32.to_le_bytes()); kvb.extend(1u32.to_le_bytes()); } w.write_all(&kvb).unwrap(); // E1-36 marker: experts stored as W R (seeds 1/2)
     let mut pos = 24 + kvb.len() as u64;
     for t in &ts { w.write_all(&(t.0.len() as u64).to_le_bytes()).unwrap(); w.write_all(t.0.as_bytes()).unwrap(); w.write_all(&(t.1.len() as u32).to_le_bytes()).unwrap();
         for d in &t.1 { w.write_all(&d.to_le_bytes()).unwrap(); } w.write_all(&t.2.to_le_bytes()).unwrap(); w.write_all(&t.3.to_le_bytes()).unwrap(); pos += 8 + t.0.len() as u64 + 4 + 8 * t.1.len() as u64 + 12; }
     let nb = pos.div_ceil(align) * align; w.write_all(&vec![0u8; (nb - pos) as usize]).unwrap();
-    let hf = Hf::new(hdir); let mut cur: Option<(usize, (Vec<u8>, Vec<u8>, Option<Vec<u8>>))> = None; let mut wpos = 0u64;
+    let hf = Hf::new(hdir); let mut cur: Option<(usize, (Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<(Vec<u8>, Vec<u8>, Vec<u8>)>))> = None; let mut wpos = 0u64;
     for &i in &order { let t = &ts[i]; assert_eq!(wpos, t.3); let sz = size(&t.1, t.2);
-        let data = if let Some((l, k)) = lyr(&t.0).filter(|&(l, k)| k < 2 || down_iq4[l]) {
+        let data = if let Some((l, k)) = lyr(&t.0).filter(|&(l, k)| k != 2 || down_iq4[l]) {
             if cur.as_ref().map(|c| c.0) != Some(l) { cur = None; let hd: Vec<f32> = std::fs::read(format!("{hdir}/hdump.{l}.f32")).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
                 cur = Some((l, layer_gptq(&hf, l, &hd, down_iq4[l]))); }
-            let c = &cur.as_ref().unwrap().1; match k { 0 => c.0.clone(), 1 => c.1.clone(), _ => c.2.clone().unwrap() } }
+            let c = &cur.as_ref().unwrap().1; match k { 0 => c.0.clone(), 1 => c.1.clone(), 2 => c.2.clone().unwrap(), 3 => c.3.as_ref().unwrap().0.clone(), 4 => c.3.as_ref().unwrap().1.clone(), _ => c.3.as_ref().unwrap().2.clone() } }
         else { let mut b = vec![0u8; srcoff[i].1 as usize]; f.seek(SeekFrom::Start(base + srcoff[i].0)).unwrap(); f.read_exact(&mut b).unwrap(); b };
         assert_eq!(data.len() as u64, sz, "{}", t.0); w.write_all(&data).unwrap(); wpos += sz; let p2 = wpos.div_ceil(align) * align; w.write_all(&vec![0u8; (p2 - wpos) as usize]).unwrap(); wpos = p2; }
     w.flush().unwrap(); eprintln!("wrote {dst}");

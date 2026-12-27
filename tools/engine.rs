@@ -506,7 +506,7 @@ impl Engine {
         let tb = Tabs { g3: iqtables::IQ3XXS_GRID, sg: std::array::from_fn(|k| (0..8).fold(0u64, |a, j| a | (if (ks[k] >> j) & 1 == 1 { 0xFFu64 } else { 0x01 }) << (8 * j))) };
         // CROC_ECACHE_MB=N: own expert cache of N MiB (E1-4); unset/0 = experts read through the mmap page cache
         let ec = std::env::var("CROC_ECACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).map(|mb| std::sync::Mutex::new(ECache::open(xpath.as_deref().unwrap_or(path), mb << 20)));
-        let hi = (0..NL).map(|il| { let g = |n: &str| t.get(&format!("blk.{il}.{n}")).copied(); match (g("ffn_gate_exps_hi.weight"), g("ffn_up_exps_hi.weight"), g("ffn_exp_map.weight")) { (Some(a), Some(b), Some(mp)) => Some(([a, b], mp.f32s().iter().map(|v| *v as i32).collect())), _ => None } }).collect();
+        let nohi = std::env::var("ENG_NOHI").as_deref() == Ok("1"); let hi = (0..NL).map(|il| { if nohi { return None; } let g = |n: &str| t.get(&format!("blk.{il}.{n}")).copied(); match (g("ffn_gate_exps_hi.weight"), g("ffn_up_exps_hi.weight"), g("ffn_exp_map.weight")) { (Some(a), Some(b), Some(mp)) => Some(([a, b], mp.f32s().iter().map(|v| *v as i32).collect())), _ => None } }).collect();
         Engine { m: M { t, hi }, tb, n_vocab, base: ebase, ec, _pin: pin }
     }
     /// tokens at positions st.pos.. in one batch (prompt prefill); returns the logits of the last token; dump(t, il, residual)
