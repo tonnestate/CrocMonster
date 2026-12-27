@@ -62,7 +62,7 @@ impl Srv {
                                json!({"content": String::from_utf8_lossy(&self.t.decode(&ids))}) }
             "/completion" | "/v1/chat/completions" => {
                 let chat = path != "/completion";
-                let think = body["enable_thinking"].as_bool().or(body["chat_template_kwargs"]["enable_thinking"].as_bool()).unwrap_or(false);
+                let think = body["enable_thinking"].as_bool().or(body["chat_template_kwargs"]["enable_thinking"].as_bool()).unwrap_or(chat && std::env::var("CROC_THINK").map(|v| v != "0").unwrap_or(true)); // E1-23: thinking on by default for chat (29/30 vs 25/30, E1-17); CROC_THINK=0 restores off
                 let prompt: Vec<u32> = if chat {
                     let mut s = String::new();
                     for m in body["messages"].as_array().cloned().unwrap_or_default() { s += &format!("<|im_start|>{}\n{}<|im_end|>\n", m["role"].as_str().unwrap_or("user"), m["content"].as_str().unwrap_or("")); }
@@ -70,7 +70,7 @@ impl Srv {
                     s += if think { "<|im_start|>assistant\n<think>\n" } else { "<|im_start|>assistant\n<think>\n\n</think>\n\n" }; self.t.encode(&s)
                 } else if let Some(a) = body["prompt"].as_array() { a.iter().filter_map(|v| v.as_u64()).map(|v| v as u32).collect() } else { self.t.encode(body["prompt"].as_str().unwrap_or("")) };
                 let g = |k: &str, d: f64| body[k].as_f64().unwrap_or(d);
-                let n = body["n_predict"].as_u64().or(body["max_tokens"].as_u64()).unwrap_or(128) as usize;
+                let n = body["n_predict"].as_u64().or(body["max_tokens"].as_u64()).unwrap_or(if think { 1024 } else { 128 }) as usize;
                 let stop: Vec<String> = match &body["stop"] { Value::String(s) => vec![s.clone()], Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(), _ => vec![] };
                 let mut sm = sample::Sampler { temp: g("temperature", 0.8) as f32, top_k: g("top_k", 40.0) as usize, top_p: g("top_p", 0.95) as f32, rep: g("repeat_penalty", 1.0) as f32, rep_n: 64, rng: g("seed", 42.0) as u64 | 1 };
                 let stream = body["stream"].as_bool().unwrap_or(false);
@@ -79,7 +79,7 @@ impl Srv {
                 let mut emit = |p: &str| if stream {
                     let ev = if chat { json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": p}, "finish_reason": null}]}) } else { json!({"content": p, "stop": false}) };
                     let _ = write!(cc, "data: {ev}\n\n"); let _ = cc.flush(); };
-                let r = self.complete(prompt, n, if think { body["thinking_budget"].as_u64().map(|v| v as usize) } else { None }, &mut sm, body["n_probs"].as_u64().unwrap_or(0) as usize, &stop, &mut emit);
+                let r = self.complete(prompt, n, if think { Some(body["thinking_budget"].as_u64().map(|v| v as usize).unwrap_or(n.saturating_sub(96))) } else { None }, &mut sm, body["n_probs"].as_u64().unwrap_or(0) as usize, &stop, &mut emit);
                 let fin = if r["stop_type"] == "limit" { "length" } else { "stop" };
                 let msg = { let t = r["content"].as_str().unwrap_or("").to_string(); match (think, t.split_once("</think>")) {
                     (true, Some((rs, ct))) => json!({"role": "assistant", "reasoning_content": rs.trim(), "content": ct.trim_start()}), _ => json!({"role": "assistant", "content": t}) } };
