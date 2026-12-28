@@ -33,7 +33,7 @@ impl Srv {
         // E1-26c DEER (arXiv 2504.15895, adapted): while thinking, at each new paragraph (>= 32 tokens after the last probe) probe a trial
         // answer; if its confidence (geometric mean of max softmax) > λ, end thinking there. CROC_DEER=λ (default 0.95), 0 = off.
         let lam: f64 = std::env::var("CROC_DEER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.95);
-        let te = self.t.id("</think>"); let mut lastp = 0usize;
+        let te = self.t.id("</think>"); let mut lastp = 0usize; let mut clp = 0f64;
         let gr = |l: &[f32]| l.iter().enumerate().fold((0, f32::NEG_INFINITY), |a, (i, &v)| if v > a.1 { (i, v) } else { a }).0;
         let pm = |l: &[f32]| { let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max); 1.0 / l.iter().map(|&v| ((v - m) as f64).exp()).sum::<f64>() };
         for _ in 0..n_predict {
@@ -50,6 +50,7 @@ impl Srv {
             if let (Some(b), Some(te)) = (budget, self.t.id("</think>")) { if out.len() == b && !out.contains(&te) {
                 let f = self.t.encode("\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n");
                 lg = self.e.eval(&f, &mut self.st, &mut |_, _, _| {}); self.hist.extend(&f); out.extend(&f); } }
+            clp += pm(&lg).ln(); // E1-56 answer confidence (geometric mean of max softmax over generated tokens)
             let pick = sm.pick(&lg, &self.hist);
             if n_probs > 0 { let lp = sample::logsm(&lg);
                 probs.push(json!({"id": pick, "logprob": lp[pick], "top_logprobs": sample::topk(&lp, n_probs).iter().map(|&i| json!({"id": i, "token": String::from_utf8_lossy(&self.t.decode(&[i as u32])), "logprob": lp[i]})).collect::<Vec<_>>()})); }
@@ -68,7 +69,7 @@ impl Srv {
         if stype == "limit" && text.len() > shown { on_piece(&text[shown..], out.len(), t1, t0.elapsed().as_secs_f64() - t1); }
         let t2 = t0.elapsed().as_secs_f64() - t1;
         json!({"content": text, "tokens": out, "tokens_predicted": out.len(), "tokens_evaluated": prompt.len(), "stop": true, "stop_type": stype,
-               "completion_probabilities": probs, "timings": {"prompt_n": prompt.len(), "prompt_ms": t1 * 1e3, "predicted_n": out.len(), "predicted_ms": t2 * 1e3,
+               "completion_probabilities": probs, "conf": (clp / (out.len() + usize::from(stype == "eos")).max(1) as f64).exp(), "timings": {"prompt_n": prompt.len(), "prompt_ms": t1 * 1e3, "predicted_n": out.len(), "predicted_ms": t2 * 1e3,
                "predicted_per_second": out.len() as f64 / t2.max(1e-9), "ttft_ms": ttft * 1e3, "total_ms": (t1 + t2) * 1e3, "n_ctx": 32768}})
     }
     fn handle(&mut self, path: &str, body: &Value, c: &mut std::net::TcpStream) -> Option<Value> {
@@ -107,12 +108,16 @@ impl Srv {
                             (None, src) => ("Keine geprüfte Lösung: die unabhängigen Formalisierungen stimmen nicht überein. Ich antworte deshalb nicht mit einer ungeprüften Zahl.".into(), format!("{src:?} · {ntok} Modell-Token · {s:.1} s")) }) } else { None };
                     self.cap = Some(sv); r }) };
                 let think = body["enable_thinking"].as_bool().or(body["chat_template_kwargs"]["enable_thinking"].as_bool()).unwrap_or(chat && std::env::var("CROC_THINK").map(|v| v != "0").unwrap_or(true)); // E1-23: thinking on by default for chat (29/30 vs 25/30, E1-17); CROC_THINK=0 restores off
+                let explicit = !body["enable_thinking"].is_null() || !body["chat_template_kwargs"]["enable_thinking"].is_null();
+                let adapt: Option<f64> = if chat && think && !explicit && pre.is_none() { std::env::var("CROC_ADAPT").ok().and_then(|v| v.parse().ok()) } else { None };
+                let mut conv_end = 0usize; let mut adapt_note = String::new();
                 let prompt: Vec<u32> = if chat {
                     let mut s = String::new();
                     for m in body["messages"].as_array().cloned().unwrap_or_default() { let c = m["content"].as_str().unwrap_or(""); let c = c.split(STATS).next().unwrap_or(c).trim_end(); // E1-52: our stats footer is not context
                         s += &format!("<|im_start|>{}\n{}<|im_end|>\n", m["role"].as_str().unwrap_or("user"), c); }
                     // thinking (intelligence lever, owner 2026-12-26): "enable_thinking": true or chat_template_kwargs.enable_thinking; default off (empty think block)
-                    s += if think { "<|im_start|>assistant\n<think>\n" } else { "<|im_start|>assistant\n<think>\n\n</think>\n\n" }; self.t.encode(&s)
+                    s += "<|im_start|>assistant\n"; conv_end = self.t.encode(&s).len(); // "<think>" is a special token, so this boundary tokenizes the same alone and in the full prompt
+                    s += if think { "<think>\n" } else { "<think>\n\n</think>\n\n" }; self.t.encode(&s)
                 } else if let Some(a) = body["prompt"].as_array() { a.iter().filter_map(|v| v.as_u64()).map(|v| v as u32).collect() } else { self.t.encode(body["prompt"].as_str().unwrap_or("")) };
                 let g = |k: &str, d: f64| body[k].as_f64().unwrap_or(d);
                 let n = body["n_predict"].as_u64().or(body["max_tokens"].as_u64()).unwrap_or(if think { 1024 } else { 128 }) as usize;
@@ -120,21 +125,43 @@ impl Srv {
                 let mut sm = sample::Sampler { temp: g("temperature", 0.8) as f32, top_k: g("top_k", 40.0) as usize, top_p: g("top_p", 0.95) as f32, rep: g("repeat_penalty", 1.0) as f32, rep_n: 64, rng: g("seed", 42.0) as u64 | 1 };
                 let stream = body["stream"].as_bool().unwrap_or(false);
                 if stream { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"); }
+                // E1-56 adaptive thinking (CROC_ADAPT=τ): answer greedily without thinking first (silent, ≤ 48 tokens); keep that answer if its
+                // confidence ≥ τ, otherwise restore the state at the conversation boundary and think. User-set enable_thinking is never overridden.
+                let mut probe: Option<Value> = None; let mut prompt = prompt;
+                if let Some(tau) = adapt {
+                    let base = prompt[..conv_end].to_vec(); self.feed(&base); let snap = engine::Snap::of(&self.st);
+                    let mut toks = base.clone(); toks.extend(self.t.encode("<think>\n\n</think>\n\n"));
+                    let mut g = sample::Sampler { temp: 0.0, top_k: 1, top_p: 1.0, rep: 1.0, rep_n: 0, rng: 1 };
+                    let r0 = self.complete(toks.clone(), 48, None, &mut g, 0, &stop, &mut |_, _, _, _| true);
+                    let cf = r0["conf"].as_f64().unwrap_or(0.0);
+                    if cf >= tau { adapt_note = format!(" · adaptiv: ohne Denken (Konfidenz {cf:.3} ≥ {tau})");
+                        if r0["stop_type"] == "limit" { toks.extend(r0["tokens"].as_array().unwrap().iter().filter_map(|v| v.as_u64()).map(|v| v as u32)); }
+                        prompt = toks; probe = Some(r0); }
+                    else { snap.restore(&mut self.st); self.hist = base; adapt_note = format!(" · adaptiv: mit Denken (Konfidenz ohne Denken {cf:.3} < {tau})"); }
+                }
                 let mut cc = c.try_clone().unwrap();
-                let mut first = think && pre.is_none(); let model = model_id();
+                let mut first = think && pre.is_none() && probe.is_none(); let model = model_id();
                 let mut emit = |p: &str, n: usize, tp: f64, tg: f64| -> bool { if !stream { return true; }
                     let p = if first { first = false; format!("<think>\n{p}") } else { p.to_string() }; // webui parses <think>…</think> in content
                     let tm = json!({"prompt_n": 0, "prompt_ms": tp * 1e3, "predicted_n": n, "predicted_ms": tg * 1e3, "n_ctx": 32768});
                     let ev = if chat { json!({"object": "chat.completion.chunk", "model": model, "choices": [{"index": 0, "delta": {"content": p}, "finish_reason": null}], "timings": tm}) } else { json!({"content": p, "stop": false}) };
                     write!(cc, "data: {ev}\n\n").and_then(|_| cc.flush()).is_ok() };
-                let r = if let Some((txt, _)) = &pre { let s = ts.elapsed().as_secs_f64(); emit(txt, 0, 0.0, s);
+                let r = if let Some(r0) = probe.take() { let txt = r0["content"].as_str().unwrap_or("").to_string(); let tm0 = &r0["timings"];
+                    let tvis = ts.elapsed().as_secs_f64() * 1e3; // the probe is silent: the user sees its text only now
+                    emit(&txt, r0["tokens_predicted"].as_u64().unwrap_or(0) as usize, tm0["prompt_ms"].as_f64().unwrap_or(0.) / 1e3, tm0["predicted_ms"].as_f64().unwrap_or(0.) / 1e3);
+                    if r0["stop_type"] == "limit" { let mut r1 = self.complete(prompt, n.saturating_sub(48), None, &mut sm, 0, &stop, &mut emit);
+                        r1["content"] = json!(format!("{txt}{}", r1["content"].as_str().unwrap_or(""))); let n0 = r0["tokens_predicted"].as_u64().unwrap_or(0); let n1 = r1["tokens_predicted"].as_u64().unwrap_or(0);
+                        r1["tokens_predicted"] = json!(n0 + n1); r1["timings"]["total_ms"] = json!(ts.elapsed().as_secs_f64() * 1e3); r1["timings"]["ttft_ms"] = json!(tvis);
+                        r1["timings"]["predicted_per_second"] = json!((n0 + n1) as f64 / (ts.elapsed().as_secs_f64() - tm0["prompt_ms"].as_f64().unwrap_or(0.) / 1e3).max(1e-9)); r1 }
+                    else { let mut r0 = r0; r0["timings"]["total_ms"] = json!(ts.elapsed().as_secs_f64() * 1e3); r0["timings"]["ttft_ms"] = json!(tvis); r0 } }
+                else if let Some((txt, _)) = &pre { let s = ts.elapsed().as_secs_f64(); emit(txt, 0, 0.0, s);
                     json!({"content": txt, "tokens": [], "tokens_predicted": 0, "tokens_evaluated": 0, "stop": true, "stop_type": "eos", "timings": {"prompt_n": 0, "prompt_ms": 0.0, "predicted_n": 0, "predicted_ms": s * 1e3, "predicted_per_second": 0.0, "ttft_ms": s * 1e3, "total_ms": s * 1e3, "n_ctx": 32768}}) } else { self.complete(prompt, n, if think { Some(body["thinking_budget"].as_u64().map(|v| v as usize).unwrap_or(n.saturating_sub(96))) } else { None }, &mut sm, body["n_probs"].as_u64().unwrap_or(0) as usize, &stop, &mut emit) };
                 let fin = if r["stop_type"] == "limit" { "length" } else { "stop" };
                 let cancelled = r["stop_type"] == "cancelled";
                 // E1-52 stats footer (owner: TTFT, speed, total time, token count visible in the chat); stripped from later prompts
                 let tm = &r["timings"]; let foot = format!("{STATS}{:.1} s bis zum ersten Token · {:.2} Tok/s · {} Tokens · {:.1} s gesamt · {}", tm["ttft_ms"].as_f64().unwrap_or(0.) / 1e3,
                     tm["predicted_per_second"].as_f64().unwrap_or(0.), r["tokens_predicted"], tm["total_ms"].as_f64().unwrap_or(0.) / 1e3, model_id());
-                let foot = match &pre { Some((_, f)) => format!("{STATS}{f}"), None => foot };
+                let foot = match &pre { Some((_, f)) => format!("{STATS}{f}"), None => format!("{foot}{adapt_note}") };
                 let msg = { let t = r["content"].as_str().unwrap_or("").to_string(); match (think, t.split_once("</think>")) {
                     (true, Some((rs, ct))) => json!({"role": "assistant", "reasoning_content": rs.trim(), "content": ct.trim_start()}), _ => json!({"role": "assistant", "content": t}) } };
                 let res = if chat { json!({"object": "chat.completion", "model": model_id(), "choices": [{"index": 0, "finish_reason": fin,
