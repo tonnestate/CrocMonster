@@ -105,6 +105,7 @@ fn main() { if std::env::args().nth(1).as_deref() == Some("timing") { return tim
     if std::env::args().nth(1).as_deref() == Some("build") { return build_mode(&std::env::args().collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("usage") { return usage_mode(&std::env::args().collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("fixkv") { return fixkv_mode(&std::env::args().collect::<Vec<_>>()); }
+    if std::env::args().nth(1).as_deref() == Some("tdown") { return tdown_mode(&std::env::args().collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("hicmp") { return hicmp_mode(&std::env::args().collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("gptq") { return gptq_mode(&std::env::args().collect::<Vec<_>>()); }
     let a: Vec<String> = std::env::args().collect();
@@ -618,3 +619,45 @@ fn fixkv_mode(a: &[String]) { use std::io::{BufReader, BufWriter, Write};
 /// f32 dot with 8 independent accumulators (lets the compiler vectorize; iterator .sum() stays scalar because of FP ordering)
 #[inline] fn dotf(a: &[f32], b: &[f32]) -> f32 { let mut s = [0f32; 8]; let (ac, bc) = (a.chunks_exact(8), b.chunks_exact(8)); let (ar, br) = (ac.remainder(), bc.remainder());
     for (x, y) in ac.zip(bc) { for k in 0..8 { s[k] += x[k] * y[k]; } } let mut t: f32 = ar.iter().zip(br).map(|(x, y)| x * y).sum(); for v in s { t += v; } t }
+
+// ---------------------------------------------------------------- E1-47 Stage A: channel-major down projection
+/// `wq tdown src.gguf dst.gguf`: copy src, drop *_hi / ffn_exp_map, store every IQ4_XS ffn_down_exps (512 x 2048 x 256) transposed as
+/// 2048 x 512 x 256 (row j = channel j, IQ4_XS blocks along the 2048 outputs; RTN = per-row MSE-optimal, no H since rows are independent),
+/// marked by KV croc.down_t = 1. Lets the engine read only the selected channels of the down projection (ENG_CH).
+fn tdown_mode(a: &[String]) {
+    let (src, dst) = (&a[2], &a[3]); use std::io::{BufReader, BufWriter, Write};
+    let mut r = gguf::R(BufReader::new(std::fs::File::open(src).unwrap())); assert_eq!(&r.b::<4>(), b"GGUF"); let ver = r.u32(); let (nt, nkv) = (r.u64(), r.u64());
+    let kv0 = r.0.stream_position().unwrap(); let mut align = 32u64;
+    for _ in 0..nkv { let k = r.s(); let t = r.u32(); let v = r.skip(t); if k == "general.alignment" { align = v.unwrap_or(32); } }
+    let kv1 = r.0.stream_position().unwrap();
+    let ts: Vec<(String, Vec<u64>, u32, u64)> = (0..nt).map(|_| { let nm = r.s(); let nd = r.u32(); let dims: Vec<u64> = (0..nd).map(|_| r.u64()).collect(); let ty = r.u32(); let off = r.u64(); (nm, dims, ty, off) }).collect();
+    let base = r.0.stream_position().unwrap().div_ceil(align) * align;
+    let size = |dims: &[u64], ty: u32| -> u64 { let rest: u64 = dims[1..].iter().product(); (match ty { 0 => 4 * dims[0], 8 => dims[0] / 32 * 34, 14 => dims[0] / 256 * 210, 18 => dims[0] / 256 * 98, 21 => dims[0] / 256 * 110, 22 => dims[0] / 256 * 82, 23 => dims[0] / 256 * 136, 30 => 2 * dims[0], 1 => 2 * dims[0], 12 => dims[0] / 256 * 144, 13 => dims[0] / 256 * 176, 10 => dims[0] / 256 * 84, 11 => dims[0] / 256 * 110, 16 => dims[0] / 256 * 66, 19 => dims[0] / 256 * 74, 20 => dims[0] / 32 * 18, 2 => dims[0] / 32 * 18, 3 => dims[0] / 32 * 20, 6 => dims[0] / 32 * 22, 7 => dims[0] / 32 * 24, _ => panic!("type {ty}") }) * rest };
+    let keep: Vec<usize> = (0..ts.len()).filter(|&i| !ts[i].0.ends_with("_hi.weight") && !ts[i].0.ends_with("ffn_exp_map.weight")).collect();
+    let isd = |i: usize| ts[i].0.ends_with("ffn_down_exps.weight") && ts[i].2 == 23 && ts[i].1 == [512, 2048, 256];
+    let mut out: Vec<(String, Vec<u64>, u32, u64)> = keep.iter().map(|&i| { let mut t = ts[i].clone(); if isd(i) { t.1 = vec![2048, 512, 256]; } t }).collect();
+    let mut order: Vec<usize> = (0..out.len()).collect(); order.sort_by_key(|&j| ts[keep[j]].3); let mut off = 0u64;
+    for &j in &order { out[j].3 = off; off = (off + size(&out[j].1, out[j].2)).div_ceil(align) * align; }
+    let mut f = std::fs::File::open(src).unwrap(); let mut kvb = vec![0u8; (kv1 - kv0) as usize]; f.seek(SeekFrom::Start(kv0)).unwrap(); f.read_exact(&mut kvb).unwrap();
+    let k = b"croc.down_t"; kvb.extend((k.len() as u64).to_le_bytes()); kvb.extend(k); kvb.extend(4u32.to_le_bytes()); kvb.extend(1u32.to_le_bytes());
+    let mut w = BufWriter::with_capacity(1 << 22, std::fs::File::create(dst).unwrap());
+    w.write_all(b"GGUF").unwrap(); w.write_all(&ver.to_le_bytes()).unwrap(); w.write_all(&(out.len() as u64).to_le_bytes()).unwrap(); w.write_all(&(nkv + 1).to_le_bytes()).unwrap(); w.write_all(&kvb).unwrap();
+    let mut pos = 24 + kvb.len() as u64;
+    for t in &out { w.write_all(&(t.0.len() as u64).to_le_bytes()).unwrap(); w.write_all(t.0.as_bytes()).unwrap(); w.write_all(&(t.1.len() as u32).to_le_bytes()).unwrap();
+        for d in &t.1 { w.write_all(&d.to_le_bytes()).unwrap(); } w.write_all(&t.2.to_le_bytes()).unwrap(); w.write_all(&t.3.to_le_bytes()).unwrap(); pos += 8 + t.0.len() as u64 + 4 + 8 * t.1.len() as u64 + 12; }
+    let nb = pos.div_ceil(align) * align; w.write_all(&vec![0u8; (nb - pos) as usize]).unwrap(); let mut wpos = 0u64; let (mut se, mut sx) = (0f64, 0f64);
+    for &j in &order { let i = keep[j]; let sz0 = size(&ts[i].1, ts[i].2); let mut b = vec![0u8; sz0 as usize]; f.seek(SeekFrom::Start(base + ts[i].3)).unwrap(); f.read_exact(&mut b).unwrap();
+        let data = if isd(i) { let eb = 2048 * 272; let nth = 4; let parts: Vec<(Vec<u8>, f64, f64)> = std::thread::scope(|sc| { let hs: Vec<_> = (0..nth).map(|ti| { let b = &b; sc.spawn(move || {
+                let (mut o, mut e2, mut x2) = (Vec::new(), 0f64, 0f64);
+                for e in (ti * 256 / nth)..((ti + 1) * 256 / nth) { let m: Vec<f32> = b[e * eb..(e + 1) * eb].chunks(272).flat_map(|row| deq_row(23, row, 512)).collect(); // 2048 x 512
+                    let t: Vec<f32> = (0..512 * 2048).map(|q| m[(q % 2048) * 512 + q / 2048]).collect(); // 512 x 2048
+                    let ones = [1f32; 32]; let (mut dd, mut ll, mut ix) = (vec![0f32; 512 * 8], vec![0i32; 512 * 64], vec![0u8; 512 * 2048]);
+                    for row in 0..512 { for sb in 0..8 { let mut sv = [0f32; 8]; for ib in 0..8 { let o0 = row * 2048 + sb * 256 + ib * 32; sv[ib] = best_scale(&t[o0..o0 + 32], &ones); }
+                        let (d, l) = sb_scales(&sv); dd[row * 8 + sb] = d; for ib in 0..8 { ll[row * 64 + sb * 8 + ib] = l[ib]; let dl = d * l[ib] as f32;
+                            for q in 0..32 { let o0 = row * 2048 + sb * 256 + ib * 32 + q; let k = if dl != 0. { near(t[o0] / dl) } else { 8 }; ix[o0] = k as u8; let y = if dl != 0. { dl * KV[k] } else { 0. }; e2 += ((t[o0] - y) as f64).powi(2); x2 += (t[o0] as f64).powi(2); } } } }
+                    o.extend(pack_iq4(512, 2048, &dd, &ll, &ix)); }
+                (o, e2, x2) }) }).collect(); hs.into_iter().map(|h| h.join().unwrap()).collect() });
+            let mut o = Vec::with_capacity(sz0 as usize); for (p, e2, x2) in parts { o.extend(p); se += e2; sx += x2; } eprintln!("{} transposed, cum rel err {:.5}", ts[i].0, (se / sx).sqrt()); o } else { b };
+        let sz = size(&out[j].1, out[j].2); assert_eq!(data.len() as u64, sz, "{}", out[j].0); assert_eq!(wpos, out[j].3); w.write_all(&data).unwrap(); wpos += sz; let p2 = wpos.div_ceil(align) * align; w.write_all(&vec![0u8; (p2 - wpos) as usize]).unwrap(); wpos = p2; }
+    w.flush().unwrap(); eprintln!("wrote {dst}");
+}

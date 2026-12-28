@@ -99,6 +99,35 @@ fn dnorm(il: usize, e: usize, d: &T) -> std::sync::Arc<Vec<f32>> {
     else { sq.iter_mut().for_each(|v| *v = 1.0); }
     let v = std::sync::Arc::new(sq.iter().map(|x| x.sqrt() as f32).collect::<Vec<f32>>()); DNORM.lock().unwrap().as_mut().unwrap().insert((il, e), v.clone()); v
 }
+// E1-47 Stage A: channel-major down (wq tdown, croc.down_t): row j = channel j (IQ4_XS along the D outputs). y_c = sum_j a_cj deq(row_j);
+// channels with a == 0 for every column (ENG_CH zeroed them) are never read. Output layout o[j * nc + c] as rows_n.
+fn deq_iq4_row(row: *const u8, n: usize, y: &mut [f32]) { unsafe { for b in 0..n / 256 { let xb = row.add(b * 136); let dd = vdot::f16(u16::from_le_bytes([*xb, *xb.add(1)]));
+    let mut h = u16::from_le_bytes([*xb.add(2), *xb.add(3)]) as u32; let sl = xb.add(4); let mut qs = xb.add(8); let mut o = b * 256;
+    for ib2 in 0..4 { let ls = [(*sl.add(ib2) as u32 & 0xf) | ((h << 4) & 0x30), (*sl.add(ib2) as u32 >> 4) | ((h << 2) & 0x30)]; h >>= 4;
+        for l in ls { let dl = dd * (l as i32 - 32) as f32; for j in 0..16 { y[o + j] = dl * KV_IQ4[(*qs.add(j) & 0xf) as usize] as f32; y[o + j + 16] = dl * KV_IQ4[(*qs.add(j) >> 4) as usize] as f32; } qs = qs.add(16); o += 32; } } } } }
+pub static DT_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0); pub static DT_SKIP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+// E1-48: o += a * dequant(IQ4_XS row of len o.len()); per 32-sub-block the 16 values a*(dl*kv[i]) are formed once and gathered
+// with two vpermps + blend. Same f32 products and adds as the scalar a*(dl*kv) loop -> bitwise identical.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_iq4(row: *const u8, a: f32, o: &mut [f32]) { use std::arch::x86_64::*;
+    let kvf: [f32; 16] = std::array::from_fn(|i| KV_IQ4[i] as f32); let (klo, khi) = (_mm256_loadu_ps(kvf.as_ptr()), _mm256_loadu_ps(kvf.as_ptr().add(8)));
+    let va = _mm256_set1_ps(a); let m4 = _mm256_set1_epi32(0xf); let op = o.as_mut_ptr();
+    for b in 0..o.len() / 256 { let xb = row.add(b * 136); let dd = vdot::f16(u16::from_le_bytes([*xb, *xb.add(1)]));
+        let mut h = u16::from_le_bytes([*xb.add(2), *xb.add(3)]) as u32; let sl = xb.add(4); let mut qs = xb.add(8); let mut ob = b * 256;
+        for ib2 in 0..4 { let ls = [(*sl.add(ib2) as u32 & 0xf) | ((h << 4) & 0x30), (*sl.add(ib2) as u32 >> 4) | ((h << 2) & 0x30)]; h >>= 4;
+            for l in ls { let vd = _mm256_set1_ps(dd * (l as i32 - 32) as f32);
+                let (tlo, thi) = (_mm256_mul_ps(va, _mm256_mul_ps(vd, klo)), _mm256_mul_ps(va, _mm256_mul_ps(vd, khi)));
+                for half in 0..2 { let q = _mm_loadl_epi64(qs.add(half * 8) as *const __m128i); let w = _mm256_cvtepu8_epi32(q);
+                    for (wv, off) in [(w, 0usize), (_mm256_srli_epi32(w, 4), 16usize)] { let ix = _mm256_and_si256(wv, m4);
+                        let g = _mm256_blendv_ps(_mm256_permutevar8x32_ps(tlo, ix), _mm256_permutevar8x32_ps(thi, ix), _mm256_castsi256_ps(_mm256_slli_epi32(ix, 28)));
+                        let p = op.add(ob + off + half * 8); _mm256_storeu_ps(p, _mm256_add_ps(_mm256_loadu_ps(p), g)); } }
+                qs = qs.add(16); ob += 32; } } } }
+fn down_t(d: &T, hs: &[Vec<f32>]) -> Vec<f32> { assert_eq!(d.ty, 23); let nc = hs.len(); let mut oc = vec![0f32; nc * D]; let (mut rd, mut sk) = (0, 0);
+    // E1-48: fused dequant+axpy (no row buffer), same products a*(dl*kv) as before -> bitwise identical to the buffered version
+    for r in 0..d.n1 { if hs.iter().all(|h| h[r] == 0.0) { sk += 1; continue; } rd += 1; let row = d.row(r);
+        for c in 0..nc { let a = hs[c][r]; if a == 0.0 { continue; } unsafe { axpy_iq4(row, a, &mut oc[c * D..(c + 1) * D]) } } }
+    DT_ROWS.fetch_add(rd, std::sync::atomic::Ordering::Relaxed); DT_SKIP.fetch_add(sk, std::sync::atomic::Ordering::Relaxed);
+    let mut o = vec![0f32; D * nc]; for c in 0..nc { for j in 0..D { o[j * nc + c] = oc[c * D + j]; } } o }
 fn iq4xs_scalar(nb: usize, x: *const u8, y: *const u8) -> f32 {
     let mut sumf = 0f32;
     unsafe {
@@ -385,8 +414,11 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
     let xq: Vec<Vec<u8>> = xs_e.iter().map(|x| q8k(x)).collect();
     // per (token, slot): expert output; summed in slot order afterwards (same order as the single-token path)
     // E1-46 ENG_CH=f (oracle channel selection, 2610.37386 keep rule): per token keep the top f·(k·FF) channels across all its slots by
-    // score w_k·|a_j| (exact activations, pass 1 recomputes gate/up); the rest are zeroed before down. Fidelity probe only, no speed gain.
+    // score w_k·|a_j| (exact activations; pass 1 computes gate/up once and the main pass reuses them); the rest are zeroed before down, and with a channel-major
+    // down (GQ3T, `wq tdown`) the zeroed rows are never read (E1-48: -28 % s/tok at f=0.5).
     let chf: Option<f32> = std::env::var("ENG_CH").ok().and_then(|v| v.parse().ok()); let chg = std::env::var("ENG_CHG").is_ok(); let chn = std::env::var("ENG_CHN").is_ok(); let grp: usize = std::env::var("ENG_CHGRP").ok().and_then(|v| v.parse().ok()).unwrap_or(1); // ENG_CHGRP=g: select contiguous groups of g channels (IQ4_XS sub-block = 32 inputs of down) // ENG_CHN: scale the score by ||d_j|| (output units) // ENG_CHG: score w·|silu(g_j)| (gate only, CATS-like, needs no up/down read before selection)
+    // E1-48 single pass: the score pass keeps gate/up per expert, the main pass reuses them (no recompute)
+    let gu: Vec<std::sync::Mutex<Option<(Vec<f32>, Vec<f32>)>>> = (0..if chf.is_some() { NE } else { 0 }).map(|_| std::sync::Mutex::new(None)).collect();
     let thr: Option<Vec<f32>> = chf.map(|f| {
         let sc: Vec<std::sync::Mutex<Vec<f32>>> = (0..n).map(|_| std::sync::Mutex::new(Vec::new())).collect();
         par(nthr().min(work.len()), &|ti| { let nth = nthr().min(work.len());
@@ -394,8 +426,8 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
                 let cx: Vec<Vec<f32>> = u.iter().map(|&(t, _)| xs_e[t].clone()).collect(); let cq: Vec<Vec<u8>> = u.iter().map(|&(t, _)| xq[t].clone()).collect();
                 let (g, up, dd) = match ecr { Some(c) => { let t = c.get(il, e); (t[0], t[1], t[2]) } None => { let t = m.xe(il, [gt, ut, dt], e); (t[0], t[1], t[2]) } }; let nv = if chn { Some(dnorm(il, e, &dd)) } else { None };
                 let gv = rows_n(&g, &cx, &cq, 0, FF, tb); let uv = rows_n(&up, &cx, &cq, 0, FF, tb); let nc = u.len();
-                for (c, &(t, k)) in u.iter().enumerate() { let w = sel[t][k].1; let nn = |r: usize| nv.as_ref().map_or(1.0, |v| v[r]); let v: Vec<f32> = (0..FF).map(|r| nn(r) * if chg { silu(gv[r * nc + c]).abs() * w } else { (silu(gv[r * nc + c]) * uv[r * nc + c]).abs() * w }).collect(); let v: Vec<f32> = if grp > 1 { v.chunks(grp).map(|c| c.iter().sum()).collect() } else { v }; sc[t].lock().unwrap().extend(v); } } });
-        sc.into_iter().map(|m| { let mut v = m.into_inner().unwrap(); let keep = ((v.len() as f32 * f).round() as usize).clamp(1, v.len()); v.sort_by(|a, b| b.partial_cmp(a).unwrap()); v[keep - 1] }).collect() });
+                for (c, &(t, k)) in u.iter().enumerate() { let w = sel[t][k].1; let nn = |r: usize| nv.as_ref().map_or(1.0, |v| v[r]); let v: Vec<f32> = (0..FF).map(|r| nn(r) * if chg { silu(gv[r * nc + c]).abs() * w } else { (silu(gv[r * nc + c]) * uv[r * nc + c]).abs() * w }).collect(); let v: Vec<f32> = if grp > 1 { v.chunks(grp).map(|c| c.iter().sum()).collect() } else { v }; sc[t].lock().unwrap().extend(v); } *gu[e].lock().unwrap() = Some((gv, uv)); } });
+        sc.into_iter().map(|m| { let mut v = m.into_inner().unwrap(); let keep = ((v.len() as f32 * f).round() as usize).clamp(1, v.len()); *v.select_nth_unstable_by(keep - 1, |a, b| b.partial_cmp(a).unwrap()).1 }).collect() });
     let rslots: Vec<std::sync::Mutex<Vec<(usize, usize, Vec<f32>)>>> = (0..nthr()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
     par(nthr().min(work.len()), &|ti| {
             let nth = nthr().min(work.len());
@@ -406,15 +438,15 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
                 let cx: Vec<Vec<f32>> = u.iter().map(|&(t, _)| xs_e[t].clone()).collect();
                 let cq: Vec<Vec<u8>> = u.iter().map(|&(t, _)| xq[t].clone()).collect();
                 let (g, up, d) = match ecr { Some(c) => { let t = c.get(il, e); (t[0], t[1], t[2]) } None => { let t = m.xe(il, [gt, ut, dt], e); (t[0], t[1], t[2]) } };
-                let gv = rows_n(&g, &cx, &cq, 0, FF, tb); let uv = rows_n(&up, &cx, &cq, 0, FF, tb);
+                let (gv, uv) = match gu.get(e).and_then(|m| m.lock().unwrap().take()) { Some(p) => p, None => (rows_n(&g, &cx, &cq, 0, FF, tb), rows_n(&up, &cx, &cq, 0, FF, tb)) };
                 let nc = u.len();
                 let nv = if thr.is_some() && chn { Some(dnorm(il, e, &d)) } else { None };
                 let hs: Vec<Vec<f32>> = (0..nc).map(|c| { let (t, k) = u[c];
                     let sc1 = |r: usize| nv.as_ref().map_or(1.0, |v| v[r]) * (if chg { silu(gv[r * nc + c]).abs() } else { (silu(gv[r * nc + c]) * uv[r * nc + c]).abs() }) * sel[t][k].1;
                     let gsc: Vec<f32> = if thr.is_some() && grp > 1 { (0..FF / grp).map(|q| (q * grp..(q + 1) * grp).map(|r| sc1(r)).sum()).collect() } else { Vec::new() };
                     (0..FF).map(|r| { let a = silu(gv[r * nc + c]) * uv[r * nc + c]; match &thr { Some(th) if (if grp > 1 { gsc[r / grp] } else { sc1(r) }) < th[t] => 0.0, _ => a } }).collect() }).collect(); let hs: Vec<Vec<f32>> = if erot(il) { hs.iter().map(|h| rotv(h, rsign_c(2))).collect() } else { hs };
-                let hq: Vec<Vec<u8>> = hs.iter().map(|h| q8k(h)).collect();
-                let o = rows_n(&d, &hs, &hq, 0, D, tb);
+                let hq: Vec<Vec<u8>> = if d.n0 == D { Vec::new() } else { hs.iter().map(|h| q8k(h)).collect() };
+                let o = if d.n0 == D { down_t(&d, &hs) } else { rows_n(&d, &hs, &hq, 0, D, tb) };
                 for (c, &(t, k)) in u.iter().enumerate() { r.push((t, k, (0..D).map(|j| o[j * nc + c]).collect())); }
             }
             dt_add(8, tq); *rslots[ti].lock().unwrap() = r; });

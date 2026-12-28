@@ -33,6 +33,7 @@ fn main() {
     kls.sort_by(|x, y| x.partial_cmp(y).unwrap());
     println!("tokens {cnt} kld {:.5} p50 {:.5} p99 {:.4} max {:.3} top1-agree {:.4} nll {:.5} ({:.1}s)", kl / cnt as f64, kls[cnt / 2], kls[cnt * 99 / 100], kls[cnt - 1],
         agree as f64 / cnt as f64, nll / cnt as f64, t0.elapsed().as_secs_f64());
+    { let (r, k) = (engine::DT_ROWS.load(std::sync::atomic::Ordering::Relaxed), engine::DT_SKIP.load(std::sync::atomic::Ordering::Relaxed)); if r + k > 0 { println!("down_t rows read {r} skipped {k} ({:.1} % read)", 100.0 * r as f64 / (r + k) as f64); } }
     if std::env::var("ENG_CONTRIB").is_ok() { let g = engine::CONTRIB.lock().unwrap(); let mut tot = [0f64; 5];
         for (il, r) in g.iter().enumerate() { if r[4] > 0.0 { println!("CONTRIB L{il:02} router k4 {:.4} k6 {:.4} | oracle k4 {:.4} k6 {:.4}", r[0] / r[4], r[1] / r[4], r[2] / r[4], r[3] / r[4]); for i in 0..5 { tot[i] += r[i]; } } }
         println!("CONTRIB all router k4 {:.4} k6 {:.4} | oracle k4 {:.4} k6 {:.4}", tot[0] / tot[4], tot[1] / tot[4], tot[2] / tot[4], tot[3] / tot[4]); }
