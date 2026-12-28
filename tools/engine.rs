@@ -288,12 +288,16 @@ fn mm(w: &T, xs: &[Vec<f32>], tb: &Tabs) -> Cols {
 /// E1-51 ENG_HACC=<dir> ENG_HACC_N=<tokens>: accumulate H_il = sum x x^T (f32, upper+lower) of the mixer inputs per layer; once layer il has seen
 /// N tokens its H is written to <dir>/hA.<il>.f32 (2048 x 2048 f32) together with the token count, and accumulation for il stops.
 static HACC: std::sync::Mutex<Vec<(usize, Vec<f32>)>> = std::sync::Mutex::new(Vec::new());
-fn hacc(il: usize, xs: &[Vec<f32>]) { let nmax: usize = std::env::var("ENG_HACC_N").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+/// slot: 'A' mixer input (attn_norm out, feeds qkv/gate/q/k/v), 'O' input of ssm_out/attn_output, 'M' MoE input (feeds shexp gate/up), 'S' shexp down input.
+/// ENG_HACC_SLOT selects one slot per run (default A; O needs 64 MB per layer). File <dir>/h<slot>.<il>.f32 = u64 tokens + dim x dim f32.
+fn hacc(slot: char, il: usize, xs: &[Vec<f32>]) { if std::env::var("ENG_HACC_SLOT").ok().and_then(|v| v.chars().next()).unwrap_or('A') != slot { return; }
+    let nmax: usize = std::env::var("ENG_HACC_N").ok().and_then(|v| v.parse().ok()).unwrap_or(4096); let d = xs[0].len();
     let mut g = HACC.lock().unwrap(); if g.is_empty() { *g = (0..NL).map(|_| (0, Vec::new())).collect(); } let (n, h) = &mut g[il]; if *n >= nmax { return; }
-    if h.is_empty() { *h = vec![0f32; D * D]; } let hp = h.as_mut_ptr() as usize;
-    par(nthr(), &|ti| { let h = unsafe { std::slice::from_raw_parts_mut(hp as *mut f32, D * D) }; for i in (ti..D).step_by(nthr()) { let r = &mut h[i * D..(i + 1) * D]; for x in xs { let a = x[i]; for j in 0..D { r[j] += a * x[j]; } } } });
-    *n += xs.len(); if *n >= nmax { let dir = std::env::var("ENG_HACC").unwrap(); let mut b: Vec<u8> = Vec::with_capacity(D * D * 4 + 8); b.extend((*n as u64).to_le_bytes());
-        for v in h.iter() { b.extend(v.to_le_bytes()); } std::fs::write(format!("{dir}/hA.{il}.f32"), b).unwrap(); *h = Vec::new(); } }
+    if h.is_empty() { *h = vec![0f32; d * d]; } let hp = h.as_mut_ptr() as usize;
+    par(nthr(), &|ti| { let h = unsafe { std::slice::from_raw_parts_mut(hp as *mut f32, d * d) }; for i in (ti..d).step_by(nthr()) { let r = &mut h[i * d..(i + 1) * d]; for x in xs { let a = x[i]; for j in 0..d { r[j] += a * x[j]; } } } });
+    *n += xs.len(); if *n >= nmax { let dir = std::env::var("ENG_HACC").unwrap(); let mut b: Vec<u8> = Vec::with_capacity(d * d * 4 + 8); b.extend((*n as u64).to_le_bytes());
+        for v in h.iter() { b.extend(v.to_le_bytes()); } std::fs::write(format!("{dir}/h{slot}.{il}.f32"), b).unwrap(); *h = Vec::new(); } }
+fn hacc_on() -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| std::env::var("ENG_HACC").is_ok()) }
 pub static DT: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9]; // ns: in-mm, recur, out-mm, attn-layer, moe: router, fetch, experts, shexp, combine
 fn dt_add(i: usize, t: std::time::Instant) { DT[i].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); }
 fn delta_layer(m: &M, il: usize, xs: &Cols, st: &mut State, tb: &Tabs) -> Cols {
@@ -340,7 +344,7 @@ fn delta_layer(m: &M, il: usize, xs: &Cols, st: &mut State, tb: &Tabs) -> Cols {
         outs.push(out);
     }
     dt_add(1, t0); let t0 = std::time::Instant::now();
-    let r = mm(&m.l(il, "ssm_out.weight"), &outs, tb); dt_add(2, t0); r
+    if hacc_on() { hacc('O', il, &outs); } let r = mm(&m.l(il, "ssm_out.weight"), &outs, tb); dt_add(2, t0); r
 }
 
 fn attn_layer(m: &M, il: usize, xs: &Cols, pos0: usize, st: &mut State, tb: &Tabs) -> Cols {
@@ -372,7 +376,7 @@ fn attn_layer(m: &M, il: usize, xs: &Cols, pos0: usize, st: &mut State, tb: &Tab
         }
         outs.push(o);
     }
-    mm(&m.l(il, "attn_output.weight"), &outs, tb)
+    if hacc_on() { hacc('O', il, &outs); } mm(&m.l(il, "attn_output.weight"), &outs, tb)
 }
 
 /// Q9-11 pre-gate: router_{l+1} on rms(l_out_l) * post_attention_norm_{l+1} predicts the next layer's experts (recall@16 0.95);
@@ -463,9 +467,9 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
     dt_add(6, t0); let t0 = std::time::Instant::now();
     let mut slot: Vec<Vec<Vec<f32>>> = sel.iter().map(|s| vec![Vec::new(); s.len()]).collect();
     for r in res { for (t, k, v) in r { slot[t][k] = v; } }
-    let gs = mm(&m.l(il, "ffn_gate_shexp.weight"), xs, tb); let us = mm(&m.l(il, "ffn_up_shexp.weight"), xs, tb);
+    if hacc_on() { hacc('M', il, xs); } let gs = mm(&m.l(il, "ffn_gate_shexp.weight"), xs, tb); let us = mm(&m.l(il, "ffn_up_shexp.weight"), xs, tb);
     let hs: Cols = gs.iter().zip(&us).map(|(g, u)| g.iter().zip(u).map(|(&a, &b)| silu(a) * b).collect()).collect();
-    let shs = mm(&m.l(il, "ffn_down_shexp.weight"), &hs, tb);
+    if hacc_on() { hacc('S', il, &hs); } let shs = mm(&m.l(il, "ffn_down_shexp.weight"), &hs, tb);
     dt_add(7, t0); let t0 = std::time::Instant::now();
     let gi = m.l(il, "ffn_gate_inp_shexp.weight");
     (0..n).map(|t| {
@@ -614,7 +618,7 @@ impl Engine {
         std::thread::scope(|sc| { let mut pfh: Option<std::thread::ScopedJoinHandle<()>> = None;
         for il in 0..NL {
             let an = m.l(il, "attn_norm.weight"); let hs: Cols = xs.iter().map(|x| rms(x, an.f32s())).collect();
-            if std::env::var("ENG_HACC").is_ok() { hacc(il, &hs); } // E1-51: Hessian X^T X of the mixer inputs for GPTQ of the dense projections
+            if hacc_on() { hacc('A', il, &hs); } // E1-51: Hessian X^T X of the mixer inputs for GPTQ of the dense projections
             let t0 = std::time::Instant::now();
             let a = if (il + 1) % 4 != 0 { delta_layer(m, il, &hs, st, tb) } else { let t9 = std::time::Instant::now(); let r = attn_layer(m, il, &hs, pos, st, tb); dt_add(3, t9); r };
             ta += t0.elapsed().as_secs_f64(); let t0 = std::time::Instant::now();

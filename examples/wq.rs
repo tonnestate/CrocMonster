@@ -675,8 +675,11 @@ fn tdown_mode(a: &[String]) {
             else if isq(i) { let (n, rows) = (ts[i].1[0] as usize, ts[i].1[1] as usize); let mut t: Vec<f32> = b.chunks(n / 32 * 34).flat_map(|r| deq_row(8, r, n)).collect();
                 let (mut e2, mut x2) = (0f64, 0f64);
                 // E1-51 WQ_DGPTQ=<dir>: tensors fed by the mixer input (hA.<il>.f32 from ENG_HACC) are GPTQ-quantized with that Hessian
-                let hpath = std::env::var("WQ_DGPTQ").ok().filter(|_| ["attn_qkv.", "attn_gate.", "attn_q.", "attn_k.", "attn_v."].iter().any(|k| ts[i].0.contains(k)))
-                    .map(|d| format!("{d}/hA.{}.f32", ts[i].0.split('.').nth(1).unwrap()));
+                // slot of the input Hessian (engine ENG_HACC_SLOT): A mixer input, O ssm_out/attn_output input, M shexp gate/up input, S shexp down input
+                let slot = [("attn_qkv.", 'A'), ("attn_gate.", 'A'), ("attn_q.", 'A'), ("attn_k.", 'A'), ("attn_v.", 'A'), ("ssm_out.", 'O'), ("attn_output.", 'O'),
+                    ("ffn_gate_shexp.", 'M'), ("ffn_up_shexp.", 'M'), ("ffn_down_shexp.", 'S')].iter().find(|(k, _)| ts[i].0.contains(k)).map(|p| p.1);
+                let hpath = std::env::var("WQ_DGPTQ").ok().zip(slot).map(|(d, sl)| format!("{d}/h{sl}.{}.f32", ts[i].0.split('.').nth(1).unwrap()))
+                    .filter(|p| std::path::Path::new(p).exists());
                 let o = if let Some(hp) = hpath { let hb = std::fs::read(&hp).unwrap(); let nt = u64::from_le_bytes(hb[..8].try_into().unwrap()) as f64;
                     let h: Vec<f64> = hb[8..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64 / nt).collect(); let w0 = t.clone();
                     let (q, pk) = gptq_iq4b(&mut t, rows, n, &h); for (a, b) in w0.iter().zip(&q) { e2 += ((a - b) as f64).powi(2); x2 += (*a as f64).powi(2); } eprint!("[GPTQ] "); pk }
