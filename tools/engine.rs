@@ -14,6 +14,8 @@ fn kp() -> Option<f32> { static P: std::sync::OnceLock<Option<f32>> = std::sync:
 fn contrib() -> bool { static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *C.get_or_init(|| std::env::var("ENG_CONTRIB").is_ok()) }
 // E1-42 ENG_KL="il:k,il:k,..." per-layer k override (else ke())
 fn kl(il: usize) -> usize { static K: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new(); K.get_or_init(|| { let mut v = vec![ke(); NL]; if let Ok(s) = std::env::var("ENG_KL") { for p in s.split(',') { if let Some((a, b)) = p.split_once(':') { v[a.trim().parse::<usize>().unwrap()] = b.trim().parse().unwrap(); } } } v })[il] }
+// ENG_K2=k2 (2609.04575, port of llama patch CROC_MOE_K2): normalize the k selected weights by the top-k2 router mass (gain anchored to training k=8)
+fn k2() -> Option<usize> { static K: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new(); *K.get_or_init(|| std::env::var("ENG_K2").ok().and_then(|v| v.parse().ok())) }
 fn kmax() -> usize { static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *K.get_or_init(|| std::env::var("ENG_KMAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16)) }
 pub static MASS: std::sync::Mutex<(f64, f64, f64, u64)> = std::sync::Mutex::new((0.0, 0.0, 0.0, 0)); // sum of router mass in top-4, top-8, top-16; count
 // E1-42 ENG_CONTRIB=1: per layer, sum of relative drop error ||sum_{dropped} w_k y_k|| / ||y_moe|| keeping k0 = 4, 6 slots, by router order and by oracle contribution order; [r4, r6, o4, o6, count]
@@ -85,6 +87,18 @@ unsafe fn iq4xs_avx2(nb: usize, x: *const u8, y: *const u8) -> f32 {
     sumf
 }
 
+// E1-47: column norms ||d_j|| of an IQ4_XS down projection (n0 = FF inputs, n1 = D rows), cached per (layer, expert)
+static DNORM: std::sync::Mutex<Option<std::collections::HashMap<(usize, usize), std::sync::Arc<Vec<f32>>>>> = std::sync::Mutex::new(None);
+fn dnorm(il: usize, e: usize, d: &T) -> std::sync::Arc<Vec<f32>> {
+    if let Some(v) = DNORM.lock().unwrap().get_or_insert_with(Default::default).get(&(il, e)) { return v.clone(); }
+    let n0 = d.n0; let mut sq = vec![0f64; n0];
+    if d.ty == 23 { for r in 0..d.n1 { let row = d.row(r); for b in 0..n0 / 256 { unsafe { let xb = row.add(b * 136); let dd = vdot::f16(u16::from_le_bytes([*xb, *xb.add(1)]));
+        let mut h = u16::from_le_bytes([*xb.add(2), *xb.add(3)]) as u32; let sl = xb.add(4); let mut qs = xb.add(8); let mut o = b * 256;
+        for ib2 in 0..4 { let ls = [(*sl.add(ib2) as u32 & 0xf) | ((h << 4) & 0x30), (*sl.add(ib2) as u32 >> 4) | ((h << 2) & 0x30)]; h >>= 4;
+            for l in ls { let dl = dd * (l as i32 - 32) as f32; for j in 0..16 { let a = dl * KV_IQ4[(*qs.add(j) & 0xf) as usize] as f32; let c = dl * KV_IQ4[(*qs.add(j) >> 4) as usize] as f32; sq[o + j] += (a * a) as f64; sq[o + j + 16] += (c * c) as f64; } qs = qs.add(16); o += 32; } } } } } }
+    else { sq.iter_mut().for_each(|v| *v = 1.0); }
+    let v = std::sync::Arc::new(sq.iter().map(|x| x.sqrt() as f32).collect::<Vec<f32>>()); DNORM.lock().unwrap().as_mut().unwrap().insert((il, e), v.clone()); v
+}
 fn iq4xs_scalar(nb: usize, x: *const u8, y: *const u8) -> f32 {
     let mut sumf = 0f32;
     unsafe {
@@ -354,7 +368,7 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
         { let mut g = MASS.lock().unwrap(); let c = |k: usize| idx[..k].iter().map(|&i| p[i] as f64).sum::<f64>(); g.0 += c(4); g.1 += c(8); g.2 += c(16); g.3 += 1; }
         KSUM.fetch_add(kk, std::sync::atomic::Ordering::Relaxed); KCNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if std::env::var("ENG_TOPK").is_ok() { let mut t = top.to_vec(); t.sort(); eprintln!("TOPK {il} gap {:.2e} {}", p[idx[ke() - 1]] - p[idx[ke()]], t.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")); }
-        let ws: f32 = top.iter().map(|&i| p[i]).sum();
+        let ws: f32 = match k2() { Some(k2) => idx[..k2.min(NE)].iter().map(|&i| p[i]).sum(), None => top.iter().map(|&i| p[i]).sum() };
         sel.push(top.iter().map(|&i| (i, p[i] / ws)).collect());
     }
     // expert -> list of (token, slot k)
@@ -370,6 +384,18 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
     let xrot: Cols; let xs_e: &Cols = if erot(il) { xrot = xs.iter().map(|x| rotv(x, rsign_c(1))).collect(); &xrot } else { xs };
     let xq: Vec<Vec<u8>> = xs_e.iter().map(|x| q8k(x)).collect();
     // per (token, slot): expert output; summed in slot order afterwards (same order as the single-token path)
+    // E1-46 ENG_CH=f (oracle channel selection, 2610.37386 keep rule): per token keep the top f·(k·FF) channels across all its slots by
+    // score w_k·|a_j| (exact activations, pass 1 recomputes gate/up); the rest are zeroed before down. Fidelity probe only, no speed gain.
+    let chf: Option<f32> = std::env::var("ENG_CH").ok().and_then(|v| v.parse().ok()); let chg = std::env::var("ENG_CHG").is_ok(); let chn = std::env::var("ENG_CHN").is_ok(); let grp: usize = std::env::var("ENG_CHGRP").ok().and_then(|v| v.parse().ok()).unwrap_or(1); // ENG_CHGRP=g: select contiguous groups of g channels (IQ4_XS sub-block = 32 inputs of down) // ENG_CHN: scale the score by ||d_j|| (output units) // ENG_CHG: score w·|silu(g_j)| (gate only, CATS-like, needs no up/down read before selection)
+    let thr: Option<Vec<f32>> = chf.map(|f| {
+        let sc: Vec<std::sync::Mutex<Vec<f32>>> = (0..n).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        par(nthr().min(work.len()), &|ti| { let nth = nthr().min(work.len());
+            for &e in work.iter().skip(ti).step_by(nth) { let u = &users[e];
+                let cx: Vec<Vec<f32>> = u.iter().map(|&(t, _)| xs_e[t].clone()).collect(); let cq: Vec<Vec<u8>> = u.iter().map(|&(t, _)| xq[t].clone()).collect();
+                let (g, up, dd) = match ecr { Some(c) => { let t = c.get(il, e); (t[0], t[1], t[2]) } None => { let t = m.xe(il, [gt, ut, dt], e); (t[0], t[1], t[2]) } }; let nv = if chn { Some(dnorm(il, e, &dd)) } else { None };
+                let gv = rows_n(&g, &cx, &cq, 0, FF, tb); let uv = rows_n(&up, &cx, &cq, 0, FF, tb); let nc = u.len();
+                for (c, &(t, k)) in u.iter().enumerate() { let w = sel[t][k].1; let nn = |r: usize| nv.as_ref().map_or(1.0, |v| v[r]); let v: Vec<f32> = (0..FF).map(|r| nn(r) * if chg { silu(gv[r * nc + c]).abs() * w } else { (silu(gv[r * nc + c]) * uv[r * nc + c]).abs() * w }).collect(); let v: Vec<f32> = if grp > 1 { v.chunks(grp).map(|c| c.iter().sum()).collect() } else { v }; sc[t].lock().unwrap().extend(v); } } });
+        sc.into_iter().map(|m| { let mut v = m.into_inner().unwrap(); let keep = ((v.len() as f32 * f).round() as usize).clamp(1, v.len()); v.sort_by(|a, b| b.partial_cmp(a).unwrap()); v[keep - 1] }).collect() });
     let rslots: Vec<std::sync::Mutex<Vec<(usize, usize, Vec<f32>)>>> = (0..nthr()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
     par(nthr().min(work.len()), &|ti| {
             let nth = nthr().min(work.len());
@@ -382,7 +408,11 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
                 let (g, up, d) = match ecr { Some(c) => { let t = c.get(il, e); (t[0], t[1], t[2]) } None => { let t = m.xe(il, [gt, ut, dt], e); (t[0], t[1], t[2]) } };
                 let gv = rows_n(&g, &cx, &cq, 0, FF, tb); let uv = rows_n(&up, &cx, &cq, 0, FF, tb);
                 let nc = u.len();
-                let hs: Vec<Vec<f32>> = (0..nc).map(|c| (0..FF).map(|r| silu(gv[r * nc + c]) * uv[r * nc + c]).collect()).collect(); let hs: Vec<Vec<f32>> = if erot(il) { hs.iter().map(|h| rotv(h, rsign_c(2))).collect() } else { hs };
+                let nv = if thr.is_some() && chn { Some(dnorm(il, e, &d)) } else { None };
+                let hs: Vec<Vec<f32>> = (0..nc).map(|c| { let (t, k) = u[c];
+                    let sc1 = |r: usize| nv.as_ref().map_or(1.0, |v| v[r]) * (if chg { silu(gv[r * nc + c]).abs() } else { (silu(gv[r * nc + c]) * uv[r * nc + c]).abs() }) * sel[t][k].1;
+                    let gsc: Vec<f32> = if thr.is_some() && grp > 1 { (0..FF / grp).map(|q| (q * grp..(q + 1) * grp).map(|r| sc1(r)).sum()).collect() } else { Vec::new() };
+                    (0..FF).map(|r| { let a = silu(gv[r * nc + c]) * uv[r * nc + c]; match &thr { Some(th) if (if grp > 1 { gsc[r / grp] } else { sc1(r) }) < th[t] => 0.0, _ => a } }).collect() }).collect(); let hs: Vec<Vec<f32>> = if erot(il) { hs.iter().map(|h| rotv(h, rsign_c(2))).collect() } else { hs };
                 let hq: Vec<Vec<u8>> = hs.iter().map(|h| q8k(h)).collect();
                 let o = rows_n(&d, &hs, &hq, 0, D, tb);
                 for (c, &(t, k)) in u.iter().enumerate() { r.push((t, k, (0..D).map(|j| o[j * nc + c]).collect())); }
