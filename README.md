@@ -316,8 +316,42 @@ Measured effect (medians, one host, one run per instance):
 - **Search before compensation without an XOR part:** select is about 15× faster on the 3-SAT family and about 3× faster on random one-in-three. On the 3-SAT family compensation gives up from 10 variables on, while the search decides every instance up to 60 variables in under 1 s. With an XOR part, compensation stays first.
 - **Hybrid fallback with its cost guard:** the count tail on random one-in-three instances is 7–10× smaller than with the unguarded fallback. Counts on the 3-SAT family keep a 3.5× gain over branching alone. Counts are identical in all arms.
 
+## E1 — own inference engine for Qwen3.6-35B-A3B (status 28 December 2026)
+
+A Rust-only engine (`tools/engine.rs`, examples `eng`, `kld`, `qa`, `wq`) runs Qwen3.6-35B-A3B on 4 CPU cores and 8 GB RAM without llama.cpp.
+Every hypothesis was preregistered with a threshold before measurement. Full report (German): [reports/E1-ENGINE-REPORT-2026-12-28.md](reports/E1-ENGINE-REPORT-2026-12-28.md).
+
+Best point so far: **GQ3T with channel selection at 50 % (`ENG_CH=0.5`)**.
+
+| | Original UD-IQ4_XS | GQ3R (previous start) | **GQ3T + CH 0.5** |
+|---|---|---|---|
+| File size | 17.73 GB | 17.73 GB | **17.73 GB** |
+| KL divergence to Q8_0 teacher (1024 tokens) | 0.0255 | 0.0214 | **0.0246** |
+| Hard questions without thinking | 25/30 | 27/30 | **27/30** |
+| Decode seconds per token (own engine, n=2, loaded host) | – | 0.68 | **0.49 (−28 %)** |
+| Down-projection rows read per token | 100 % | 100 % | **≈ 50 %** |
+
+How the gains were made:
+- **Cleaner weights.** Experts were requantized from the BF16 originals with GPTQ and a real Hessian. At the same size, KL divergence fell by 20 % and hard questions rose from 25/30 to 27/30.
+- **Thinking with a budget and an early exit.** On the same 30 hard questions this reaches 30/30, with a mean answer length of 146 tokens.
+- **Less neural computation per token.** Only the half of the expert channels with the largest contribution feeds the down projection. The down weights are stored channel-major (`wq tdown`), so the skipped rows are never read. An AVX2 kernel does this and is bitwise equal to its scalar version.
+
+Measured but not adopted:
+- Fewer experts per token (k=6/4).
+- Cheaper channel scores.
+- Rounding the dense 8.5-bit weights to 4.25 bit, both plainly and with GPTQ. GPTQ cut the per-matrix error 4–13×, but model-level fidelity still missed the bar.
+- Speculative decoding.
+
+Next steps:
+1. Sequential GPTQ calibration for the dense weights.
+2. A gate/up channel pre-screen.
+3. Thinking mode on GQ3T + CH 0.5.
+4. A clean speed comparison against llama.cpp.
+5. Integration into `crocsrv`.
+
 ## Documentation
 
+- [E1 engine report 2026-12-28](reports/E1-ENGINE-REPORT-2026-12-28.md)
 - [Architecture](ARCHITECTURE.md)
 - [Development principles](DEVELOPMENT.md)
 - [Memory research](CROCMEMORY.md)
