@@ -11,7 +11,7 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 
-struct Srv { e: engine::Engine, t: tok::Tok, st: engine::State, hist: Vec<u32>, stops: Vec<u32> }
+struct Srv { e: engine::Engine, t: tok::Tok, st: engine::State, hist: Vec<u32>, stops: Vec<u32>, cap: Option<crocmonster::pipeline::Solver>, snaps: Vec<(Vec<u32>, engine::State)> }
 
 impl Srv {
     fn feed(&mut self, toks: &[u32]) -> Vec<f32> {
@@ -82,6 +82,30 @@ impl Srv {
                                json!({"content": String::from_utf8_lossy(&self.t.decode(&ids))}) }
             "/completion" | "/v1/chat/completions" => {
                 let chat = path != "/completion";
+                // E1-53: persistent verified capabilities (Q12/Q13 pipeline, RustedDuck store CROC_CAPDIR) before any neural computation.
+                // Stored template -> exact answer with 0 model tokens; "/prüfe <Aufgabe>" -> two independent formalizations by the model, checked by the exact calculator, learned on agreement.
+                let ts = std::time::Instant::now();
+                let pre: Option<(String, String)> = if !chat { None } else { self.cap.take().and_then(|mut sv| {
+                    let last = body["messages"].as_array().and_then(|a| a.iter().rev().find(|m| m["role"] == "user")).and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+                    let (check, task) = match last.strip_prefix("/prüfe").or(last.strip_prefix("/pruefe")) { Some(t) => (true, t.trim().to_string()), None => (false, last.trim().to_string()) };
+                    let mut ntok = 0usize;
+                    let r = if !task.chars().any(|c| c.is_ascii_digit()) { None } else if let Some(v) = sv.lookup(&task).or_else(|| task.rfind('?').and_then(|i| sv.lookup(&task[..=i]))) { // stored tasks end at the question; "Antworte nur mit der Zahl." etc. is not part of the class
+                        Some((format!("**{v}**"), format!("aus geprüfter, gespeicherter Fähigkeit · 0 Modell-Token · {:.0} ms", ts.elapsed().as_secs_f64() * 1e3))) } else if check {
+                        let (v, src) = sv.answer(&task, &mut |p| {
+                            // as in croc.rs server mode (Q10-6): the instruction block is the system message, the task the user message;
+                            // the recurrent state after each block is kept as a snapshot, so the block is evaluated once per process, not once per call
+                            let block = p.strip_prefix(task.as_str()).unwrap_or(p).trim_start();
+                            let sys = self.t.encode(&format!("<|im_start|>system\n{block}<|im_end|>\n"));
+                            match self.snaps.iter().find(|(k, _)| *k == sys) { Some((_, st)) => { self.st = st.clone(); self.hist = sys.clone(); }
+                                None => { self.st.reset(); self.hist.clear(); self.feed(&sys); self.snaps.push((sys.clone(), self.st.clone())); } }
+                            let mut toks = sys; toks.extend(self.t.encode(&format!("<|im_start|>user\n{task}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")));
+                            let mut g = sample::Sampler { temp: 0.0, top_k: 1, top_p: 1.0, rep: 1.0, rep_n: 0, rng: 1 };
+                            let r = self.complete(toks, 256, None, &mut g, 0, &[], &mut |_, _, _, _| true); ntok += r["tokens_predicted"].as_u64().unwrap_or(0) as usize; r["content"].as_str().unwrap_or("").to_string() });
+                        let s = ts.elapsed().as_secs_f64(); let kept = if sv.lookup(&task).is_some() { "als Fähigkeit gespeichert" } else { "als Kandidat vorgemerkt (gespeichert, sobald eine zweite Aufgabe derselben Art übereinstimmt)" };
+                        Some(match (v, src) { (Some(v), crocmonster::pipeline::Source::Model { calls }) => (format!("**{v}**"), format!("geprüft: {calls} unabhängige Formalisierungen, exakt nachgerechnet, übereinstimmend; {kept} · {ntok} Modell-Token · {s:.1} s")),
+                            (Some(v), _) => (format!("**{v}**"), format!("aus geprüfter Fähigkeit · {s:.1} s")),
+                            (None, src) => ("Keine geprüfte Lösung: die unabhängigen Formalisierungen stimmen nicht überein. Ich antworte deshalb nicht mit einer ungeprüften Zahl.".into(), format!("{src:?} · {ntok} Modell-Token · {s:.1} s")) }) } else { None };
+                    self.cap = Some(sv); r }) };
                 let think = body["enable_thinking"].as_bool().or(body["chat_template_kwargs"]["enable_thinking"].as_bool()).unwrap_or(chat && std::env::var("CROC_THINK").map(|v| v != "0").unwrap_or(true)); // E1-23: thinking on by default for chat (29/30 vs 25/30, E1-17); CROC_THINK=0 restores off
                 let prompt: Vec<u32> = if chat {
                     let mut s = String::new();
@@ -97,18 +121,20 @@ impl Srv {
                 let stream = body["stream"].as_bool().unwrap_or(false);
                 if stream { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"); }
                 let mut cc = c.try_clone().unwrap();
-                let mut first = think; let model = model_id();
+                let mut first = think && pre.is_none(); let model = model_id();
                 let mut emit = |p: &str, n: usize, tp: f64, tg: f64| -> bool { if !stream { return true; }
                     let p = if first { first = false; format!("<think>\n{p}") } else { p.to_string() }; // webui parses <think>…</think> in content
                     let tm = json!({"prompt_n": 0, "prompt_ms": tp * 1e3, "predicted_n": n, "predicted_ms": tg * 1e3, "n_ctx": 32768});
                     let ev = if chat { json!({"object": "chat.completion.chunk", "model": model, "choices": [{"index": 0, "delta": {"content": p}, "finish_reason": null}], "timings": tm}) } else { json!({"content": p, "stop": false}) };
                     write!(cc, "data: {ev}\n\n").and_then(|_| cc.flush()).is_ok() };
-                let r = self.complete(prompt, n, if think { Some(body["thinking_budget"].as_u64().map(|v| v as usize).unwrap_or(n.saturating_sub(96))) } else { None }, &mut sm, body["n_probs"].as_u64().unwrap_or(0) as usize, &stop, &mut emit);
+                let r = if let Some((txt, _)) = &pre { let s = ts.elapsed().as_secs_f64(); emit(txt, 0, 0.0, s);
+                    json!({"content": txt, "tokens": [], "tokens_predicted": 0, "tokens_evaluated": 0, "stop": true, "stop_type": "eos", "timings": {"prompt_n": 0, "prompt_ms": 0.0, "predicted_n": 0, "predicted_ms": s * 1e3, "predicted_per_second": 0.0, "ttft_ms": s * 1e3, "total_ms": s * 1e3, "n_ctx": 32768}}) } else { self.complete(prompt, n, if think { Some(body["thinking_budget"].as_u64().map(|v| v as usize).unwrap_or(n.saturating_sub(96))) } else { None }, &mut sm, body["n_probs"].as_u64().unwrap_or(0) as usize, &stop, &mut emit) };
                 let fin = if r["stop_type"] == "limit" { "length" } else { "stop" };
                 let cancelled = r["stop_type"] == "cancelled";
                 // E1-52 stats footer (owner: TTFT, speed, total time, token count visible in the chat); stripped from later prompts
                 let tm = &r["timings"]; let foot = format!("{STATS}{:.1} s bis zum ersten Token · {:.2} Tok/s · {} Tokens · {:.1} s gesamt · {}", tm["ttft_ms"].as_f64().unwrap_or(0.) / 1e3,
                     tm["predicted_per_second"].as_f64().unwrap_or(0.), r["tokens_predicted"], tm["total_ms"].as_f64().unwrap_or(0.) / 1e3, model_id());
+                let foot = match &pre { Some((_, f)) => format!("{STATS}{f}"), None => foot };
                 let msg = { let t = r["content"].as_str().unwrap_or("").to_string(); match (think, t.split_once("</think>")) {
                     (true, Some((rs, ct))) => json!({"role": "assistant", "reasoning_content": rs.trim(), "content": ct.trim_start()}), _ => json!({"role": "assistant", "content": t}) } };
                 let res = if chat { json!({"object": "chat.completion", "model": model_id(), "choices": [{"index": 0, "finish_reason": fin,
@@ -133,7 +159,8 @@ fn main() {
     let port = a.get(2).map(|s| s.as_str()).unwrap_or("8097");
     let t = tok::Tok::load(&a[1]);
     let stops = [t.eos].into_iter().chain(t.id("<|im_end|>")).chain(t.id("<|endoftext|>")).collect();
-    let mut s = Srv { e: engine::Engine::load(&a[1]), t, st: engine::State::new(), hist: Vec::new(), stops };
+    let cap = std::env::var("CROC_CAPDIR").ok().map(|d| crocmonster::pipeline::Solver::open(&d).expect("capability store CROC_CAPDIR"));
+    let mut s = Srv { e: engine::Engine::load(&a[1]), t, st: engine::State::new(), hist: Vec::new(), stops, cap, snaps: Vec::new() };
     let l = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
     eprintln!("crocsrv: listening on 127.0.0.1:{port}");
     for c in l.incoming() {

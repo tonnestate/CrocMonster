@@ -321,6 +321,13 @@ Measured effect (medians, one host, one run per instance):
 A Rust-only engine (`tools/engine.rs`, examples `eng`, `kld`, `qa`, `wq`) runs Qwen3.6-35B-A3B on 4 CPU cores and 8 GB RAM without llama.cpp.
 Every hypothesis was preregistered with a threshold before measurement. Full report (German): [reports/E1-ENGINE-REPORT-2026-12-28.md](reports/E1-ENGINE-REPORT-2026-12-28.md).
 
+Architecture and weight-provenance audit, hardware derivation of the 10/20 tok/s targets, and E1-53 (verified capabilities in the chat server): [reports/E1-AUDIT-2026-12-28.md](reports/E1-AUDIT-2026-12-28.md).
+Summary:
+- E1 links no llama.cpp code. It depends on GGUF and the ggml block formats.
+- Only the experts were re-derived from the original BF16; all dense weights are still the unsloth Q8_0.
+- 10 tok/s is the DRAM floor of the current representation: 2.4 GB/token at 24 GB/s.
+- A task class that has been verified once is answered exactly in about 1 ms instead of about 190 s.
+
 Best point so far: **GQ3T with channel selection at 50 % (`ENG_CH=0.5`)**.
 
 | | Original UD-IQ4_XS | GQ3R (previous start) | **GQ3T + CH 0.5** |
@@ -352,6 +359,7 @@ Next steps:
 ## Documentation
 
 - [E1 engine report 2026-12-28](reports/E1-ENGINE-REPORT-2026-12-28.md)
+- [E1 audit 2026-12-28](reports/E1-AUDIT-2026-12-28.md)
 - [Architecture](ARCHITECTURE.md)
 - [Development principles](DEVELOPMENT.md)
 - [Memory research](CROCMEMORY.md)

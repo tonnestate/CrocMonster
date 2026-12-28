@@ -245,6 +245,7 @@ impl M {
     /// E1-40 mixed precision: expert e of layer il, gate/up from the hi tensors (ffn_{gate,up}_exps_hi) when ffn_exp_map[e] >= 0, else from the base tensors
     fn xe(&self, il: usize, ts: [T; 3], e: usize) -> [T; 3] { if let Some((h, mp)) = &self.hi[il] { let k = mp[e]; if k >= 0 { return [h[0].sub(k as usize), h[1].sub(k as usize), ts[2].sub(e)]; } } ts.map(|t| t.sub(e)) }
 }
+#[derive(Clone)]
 pub struct State { pub pos: usize, conv: Vec<Vec<f32>>, ssm: Vec<Vec<f32>>, k: Vec<Vec<f32>>, v: Vec<Vec<f32>> }
 
 type Cols = Vec<Vec<f32>>;

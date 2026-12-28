@@ -134,16 +134,20 @@ impl Solver {
         Ok(Solver { cap: Capabilities::open(dir).map_err(|e| format!("{e:?}"))?, pool: HashMap::new(), tiebreak: std::env::var("CROC_F3").is_ok_and(|v| v == "1") })
     }
 
+    /// Stored capability only (no model call): the confirmed template of the task's skeleton, if its guards hold.
+    pub fn lookup(&mut self, text: &str) -> Option<Q> {
+        let nums = numbers(text);
+        let (payload, _) = self.cap.get_text(&skeleton(text))?;
+        let (guards, tpl) = split_guards(&payload);
+        if !guards.iter().all(|(j, q)| nums.get(*j) == Some(q)) { return None; }
+        instantiate(tpl, text).and_then(|p| p.eval()).map(|(v, _)| v)
+    }
+
     pub fn answer(&mut self, text: &str, model: &mut dyn FnMut(&str) -> String) -> (Option<Q>, Source) {
         let sk = skeleton(text);
         let nums = numbers(text);
-        if let Some((payload, _)) = self.cap.get_text(&sk) {
-            let (guards, tpl) = split_guards(&payload);
-            if guards.iter().all(|(j, q)| nums.get(*j) == Some(q)) {
-                if let Some((v, _)) = instantiate(tpl, text).and_then(|p| p.eval()) {
-                    return (Some(v), Source::Capability);
-                }
-            }
+        if let Some(v) = self.lookup(text) {
+            return (Some(v), Source::Capability);
         }
         let (x1, x2) = (formalize(text, &model(&prompt_f1(text))), formalize(text, &model(&prompt_f2(text))));
         let slots = nums.len();
