@@ -368,7 +368,9 @@ fn build_mode(a: &[String]) {
     let khi = envf("WQ_HI", 0.) as usize; if khi > 0 && iq3 { for &l in &layers { let n0 = ts.len(); ts.push((format!("blk.{l}.ffn_gate_exps_hi.weight"), vec![2048, 512, khi as u64], 23, 0)); ts.push((format!("blk.{l}.ffn_up_exps_hi.weight"), vec![2048, 512, khi as u64], 23, 0)); ts.push((format!("blk.{l}.ffn_exp_map.weight"), vec![256], 0, 0));
         let last = order.iter().rposition(|&i| i < n0 && lyr(&ts[i].0).map(|x| x.0) == Some(l)).expect("layer experts"); for j in 0..3 { order.insert(last + 1 + j, n0 + j); } } } let mut off = 0u64;
     for &i in &order { ts[i].3 = off; off = (off + size(&ts[i].1, ts[i].2)).div_ceil(align) * align; }
-    let mut w = BufWriter::with_capacity(1 << 22, std::fs::File::create(dst).unwrap()); let mut f = std::fs::File::open(src).unwrap();
+    // WQ_RESUME=L: reuse the GPTQ tensors of layers < L already in dst (layout is fixed up front), recompute from L
+    let resume: usize = std::env::var("WQ_RESUME").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut w = BufWriter::with_capacity(1 << 22, if resume > 0 { std::fs::OpenOptions::new().write(true).open(dst).unwrap() } else { std::fs::File::create(dst).unwrap() }); let mut f = std::fs::File::open(src).unwrap();
     w.write_all(b"GGUF").unwrap(); w.write_all(&ver.to_le_bytes()).unwrap(); let rotq = std::env::var("WQ_ROT").as_deref() == Ok("1") && layers.len() == 40; if std::env::var("WQ_ROT").as_deref() == Ok("1") && !rotq { eprintln!("WQ_ROT with a layer subset: no KV written, run the engine with ENG_ROT_L={}", layers.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(",")); } w.write_all(&(ts.len() as u64).to_le_bytes()).unwrap(); let _ = nt; w.write_all(&(nkv + rotq as u64).to_le_bytes()).unwrap();
     let mut kvb = vec![0u8; (kv1 - kv0) as usize]; f.seek(SeekFrom::Start(kv0)).unwrap(); f.read_exact(&mut kvb).unwrap();
     if rotq { let k = b"croc.expert_rot"; kvb.extend((k.len() as u64).to_le_bytes()); kvb.extend(k); kvb.extend(4u32.to_le_bytes()); kvb.extend(1u32.to_le_bytes()); } w.write_all(&kvb).unwrap(); // E1-36 marker: experts stored as W R (seeds 1/2)
@@ -378,6 +380,7 @@ fn build_mode(a: &[String]) {
     let nb = pos.div_ceil(align) * align; w.write_all(&vec![0u8; (nb - pos) as usize]).unwrap();
     let hf = Hf::new(hdir); let mut cur: Option<(usize, (Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<(Vec<u8>, Vec<u8>, Vec<u8>)>))> = None; let mut wpos = 0u64;
     for &i in &order { let t = &ts[i]; assert_eq!(wpos, t.3); let sz = size(&t.1, t.2);
+        if resume > 0 { if lyr(&t.0).is_some_and(|(l, _)| l < resume) { wpos = (wpos + sz).div_ceil(align) * align; continue; } w.seek(SeekFrom::Start(nb + wpos)).unwrap(); }
         let data = if let Some((l, k)) = lyr(&t.0).filter(|&(l, k)| k != 2 || down_iq4[l]) {
             if cur.as_ref().map(|c| c.0) != Some(l) { cur = None; let hd: Vec<f32> = std::fs::read(format!("{hdir}/hdump.{l}.f32")).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
                 cur = Some((l, layer_gptq(&hf, l, &hd, down_iq4[l]))); }
