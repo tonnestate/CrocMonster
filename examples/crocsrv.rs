@@ -129,15 +129,16 @@ impl Srv {
                 // confidence ≥ τ, otherwise restore the state at the conversation boundary and think. User-set enable_thinking is never overridden.
                 let mut probe: Option<Value> = None; let mut prompt = prompt;
                 if let Some(tau) = adapt {
-                    let base = prompt[..conv_end].to_vec(); self.feed(&base); let snap = engine::Snap::of(&self.st);
-                    let mut toks = base.clone(); toks.extend(self.t.encode("<think>\n\n</think>\n\n"));
+                    // one eval over the whole no-think prompt (E1-56b: a separate eval of the conversation prefix for a snapshot read the
+                    // experts twice, ~1 s per query); on rejection the think prompt is evaluated afresh (only for the ~20 % that think anyway)
+                    let mut toks = prompt[..conv_end].to_vec(); toks.extend(self.t.encode("<think>\n\n</think>\n\n"));
                     let mut g = sample::Sampler { temp: 0.0, top_k: 1, top_p: 1.0, rep: 1.0, rep_n: 0, rng: 1 };
                     let r0 = self.complete(toks.clone(), 48, None, &mut g, 0, &stop, &mut |_, _, _, _| true);
                     let cf = r0["conf"].as_f64().unwrap_or(0.0);
                     if cf >= tau { adapt_note = format!(" · adaptiv: ohne Denken (Konfidenz {cf:.3} ≥ {tau})");
                         if r0["stop_type"] == "limit" { toks.extend(r0["tokens"].as_array().unwrap().iter().filter_map(|v| v.as_u64()).map(|v| v as u32)); }
                         prompt = toks; probe = Some(r0); }
-                    else { snap.restore(&mut self.st); self.hist = base; adapt_note = format!(" · adaptiv: mit Denken (Konfidenz ohne Denken {cf:.3} < {tau})"); }
+                    else { adapt_note = format!(" · adaptiv: mit Denken (Konfidenz ohne Denken {cf:.3} < {tau})"); }
                 }
                 let mut cc = c.try_clone().unwrap();
                 let mut first = think && pre.is_none() && probe.is_none(); let model = model_id();
