@@ -10,8 +10,9 @@ fn main() {
     let be = LlamaBackend::init().unwrap();
     let model = LlamaModel::load_from_file(&be, &a[1], &LlamaModelParams::default().with_n_gpu_layers(ngl)).unwrap();
     let mut toks: Vec<LlamaToken> = std::fs::read_to_string(&a[2]).unwrap().split_whitespace().map(|v| LlamaToken(v.parse().unwrap())).collect(); toks.truncate(n + 1);
-    let nb = 512usize;
-    let cp = LlamaContextParams::default().with_n_ctx(NonZeroU32::new((n + nb) as u32)).with_n_batch(nb as u32).with_n_ubatch(nb as u32);
+    let nb: usize = std::env::var("TEACHER_NB").ok().and_then(|v| v.parse().ok()).unwrap_or(512); // nb >= ntok: one pass over all expert weights (CPU, weights > RAM)
+    let th = std::thread::available_parallelism().map_or(4, |v| v.get()) as i32;
+    let cp = LlamaContextParams::default().with_n_ctx(NonZeroU32::new((n + nb) as u32)).with_n_batch(nb as u32).with_n_ubatch(nb as u32).with_n_threads(th).with_n_threads_batch(th);
     let mut ctx = model.new_context(&be, cp).unwrap();
     let mut out = std::io::BufWriter::new(std::io::stdout());
     writeln!(out, "{}", toks.iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(" ")).unwrap();

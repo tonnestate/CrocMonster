@@ -15,8 +15,9 @@ fn main() {
     if let Some(t) = a.get(4) { let mine = tok::Tok::load(&a[1]).encode(&std::fs::read_to_string(t).unwrap()); let n = toks.len(); assert_eq!(&mine[..n], &toks[..], "teacher token ids differ from tools/tok.rs"); eprintln!("token ids match tools/tok.rs ({n})"); }
     let e = engine::Engine::load(&a[1]); let mut st = engine::State::new();
     let (mut kl, mut nll, mut agree, mut cnt) = (0f64, 0f64, 0usize, 0usize); let mut kls = Vec::new(); let t0 = std::time::Instant::now();
-    for c0 in (0..toks.len() - 1).step_by(ch) {
-        let c1 = (c0 + ch).min(toks.len() - 1);
+    let nmax = std::env::var("KLD_N").ok().and_then(|v| v.parse().ok()).unwrap_or(toks.len() - 1).min(toks.len() - 1); // KLD_N: first N positions only
+    for c0 in (0..nmax).step_by(ch) {
+        let c1 = (c0 + ch).min(nmax);
         for (i, lg) in e.eval_all(&toks[c0..c1], &mut st).iter().enumerate() {
             let p = c0 + i; let (tl, top) = &tea[p];
             let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -32,4 +33,7 @@ fn main() {
     kls.sort_by(|x, y| x.partial_cmp(y).unwrap());
     println!("tokens {cnt} kld {:.5} p50 {:.5} p99 {:.4} max {:.3} top1-agree {:.4} nll {:.5} ({:.1}s)", kl / cnt as f64, kls[cnt / 2], kls[cnt * 99 / 100], kls[cnt - 1],
         agree as f64 / cnt as f64, nll / cnt as f64, t0.elapsed().as_secs_f64());
+    if std::env::var("ENG_CONTRIB").is_ok() { let g = engine::CONTRIB.lock().unwrap(); let mut tot = [0f64; 5];
+        for (il, r) in g.iter().enumerate() { if r[4] > 0.0 { println!("CONTRIB L{il:02} router k4 {:.4} k6 {:.4} | oracle k4 {:.4} k6 {:.4}", r[0] / r[4], r[1] / r[4], r[2] / r[4], r[3] / r[4]); for i in 0..5 { tot[i] += r[i]; } } }
+        println!("CONTRIB all router k4 {:.4} k6 {:.4} | oracle k4 {:.4} k6 {:.4}", tot[0] / tot[4], tot[1] / tot[4], tot[2] / tot[4], tot[3] / tot[4]); }
 }

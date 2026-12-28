@@ -11,8 +11,13 @@ use std::collections::HashMap;
 const D: usize = 2048; const NL: usize = 40; const NE: usize = 256; const KE0: usize = 8; // trained top-k; ENG_K overrides (intelligence lever, E1-9)
 fn ke() -> usize { static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *K.get_or_init(|| std::env::var("ENG_K").ok().and_then(|v| v.parse().ok()).unwrap_or(KE0)) } const FF: usize = 512;
 fn kp() -> Option<f32> { static P: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new(); *P.get_or_init(|| std::env::var("ENG_KP").ok().and_then(|v| v.parse().ok())) }
+fn contrib() -> bool { static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *C.get_or_init(|| std::env::var("ENG_CONTRIB").is_ok()) }
+// E1-42 ENG_KL="il:k,il:k,..." per-layer k override (else ke())
+fn kl(il: usize) -> usize { static K: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new(); K.get_or_init(|| { let mut v = vec![ke(); NL]; if let Ok(s) = std::env::var("ENG_KL") { for p in s.split(',') { if let Some((a, b)) = p.split_once(':') { v[a.trim().parse::<usize>().unwrap()] = b.trim().parse().unwrap(); } } } v })[il] }
 fn kmax() -> usize { static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *K.get_or_init(|| std::env::var("ENG_KMAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16)) }
 pub static MASS: std::sync::Mutex<(f64, f64, f64, u64)> = std::sync::Mutex::new((0.0, 0.0, 0.0, 0)); // sum of router mass in top-4, top-8, top-16; count
+// E1-42 ENG_CONTRIB=1: per layer, sum of relative drop error ||sum_{dropped} w_k y_k|| / ||y_moe|| keeping k0 = 4, 6 slots, by router order and by oracle contribution order; [r4, r6, o4, o6, count]
+pub static CONTRIB: std::sync::Mutex<[[f64; 5]; 40]> = std::sync::Mutex::new([[0.0; 5]; 40]);
 pub static KSUM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0); pub static KCNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const HK: usize = 16; const HV: usize = 32; const SD: usize = 128;          // delta net: k-heads, v-heads, head dim
 const NH: usize = 16; const NKV: usize = 2; const HD: usize = 256; const NROT: usize = 64; // attention
@@ -344,7 +349,7 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
         let p: Vec<f32> = e.iter().map(|v| v / z).collect();
         let mut idx: Vec<usize> = (0..NE).collect(); idx.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap());
         // ENG_KP=p (E1-10): dynamic top-p routing, k = smallest count with cumulative prob >= p, clamped to [ke(), ENG_KMAX=16]
-        let kk = match kp() { Some(pp) => { let mut c = 0f32; let mut k = 0; while k < NE && c < pp { c += p[idx[k]]; k += 1; } k.clamp(ke(), kmax()) } None => ke() };
+        let kk = match kp() { Some(pp) => { let mut c = 0f32; let mut k = 0; while k < NE && c < pp { c += p[idx[k]]; k += 1; } k.clamp(kl(il), kmax()) } None => kl(il) };
         let top = &idx[..kk];
         { let mut g = MASS.lock().unwrap(); let c = |k: usize| idx[..k].iter().map(|&i| p[i] as f64).sum::<f64>(); g.0 += c(4); g.1 += c(8); g.2 += c(16); g.3 += 1; }
         KSUM.fetch_add(kk, std::sync::atomic::Ordering::Relaxed); KCNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -395,6 +400,12 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
     (0..n).map(|t| {
         let mut y = vec![0f32; D];
         for k in 0..sel[t].len() { let w = sel[t][k].1; for j in 0..D { y[j] += slot[t][k][j] * w; } }
+        if contrib() { let kk = sel[t].len(); let ny = y.iter().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt().max(1e-12);
+            let c: Vec<f64> = (0..kk).map(|k| slot[t][k].iter().map(|v| (*v as f64 * sel[t][k].1 as f64).powi(2)).sum::<f64>().sqrt()).collect();
+            let mut ord: Vec<usize> = (0..kk).collect(); ord.sort_by(|&a, &b| c[b].partial_cmp(&c[a]).unwrap());
+            let err = |dr: &[usize]| { (0..D).map(|j| dr.iter().map(|&k| slot[t][k][j] as f64 * sel[t][k].1 as f64).sum::<f64>().powi(2)).sum::<f64>().sqrt() / ny };
+            let rr: Vec<usize> = (0..kk).collect(); let v = [err(&rr[4.min(kk)..]), err(&rr[6.min(kk)..]), err(&ord[4.min(kk)..]), err(&ord[6.min(kk)..])];
+            let mut g = CONTRIB.lock().unwrap(); for i in 0..4 { g[il][i] += v[i]; } g[il][4] += 1.0; }
         let sg = sigm(unsafe { dotg(gi.f32s(), &xs[t]) });
         for j in 0..D { y[j] += shs[t][j] * sg; }
         y
