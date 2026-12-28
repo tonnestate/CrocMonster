@@ -34,8 +34,9 @@ fn deq_q6k(b: &[u8], y: &mut [f32]) {
             let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32; let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32;
             y[l] = d * (sc[is] as i8) as f32 * q1 as f32; y[l + 32] = d * (sc[is + 2] as i8) as f32 * q2 as f32;
             y[l + 64] = d * (sc[is + 4] as i8) as f32 * q3 as f32; y[l + 96] = d * (sc[is + 6] as i8) as f32 * q4 as f32; } } }
+fn deq_q80(b: &[u8], y: &mut [f32]) { for k in 0..8 { let q = &b[k * 34..]; let d = f16(u16::from_le_bytes([q[0], q[1]])); for j in 0..32 { y[k * 32 + j] = d * (q[2 + j] as i8) as f32; } } }
 fn deq_row(ty: u32, b: &[u8], n: usize) -> Vec<f32> { let mut y = vec![0f32; n];
-    let (bs, f): (usize, fn(&[u8], &mut [f32])) = match ty { 23 => (136, deq_iq4xs), 21 => (110, deq_iq3s), 14 => (210, deq_q6k), _ => panic!("type {ty}") };
+    let (bs, f): (usize, fn(&[u8], &mut [f32])) = match ty { 23 => (136, deq_iq4xs), 21 => (110, deq_iq3s), 14 => (210, deq_q6k), 8 => (272, deq_q80), _ => panic!("type {ty}") };
     for k in 0..n / 256 { f(&b[k * bs..(k + 1) * bs], &mut y[k * 256..(k + 1) * 256]); } y }
 fn rowbytes(ty: u32, n: usize) -> usize { n / 256 * match ty { 23 => 136, 21 => 110, 14 => 210, _ => panic!() } }
 /// best IQ4_NL scale for one 32-block under importance weights q (scale search as in ggml quantize_row_iq4_nl_impl, ntry 7)
@@ -621,6 +622,13 @@ fn fixkv_mode(a: &[String]) { use std::io::{BufReader, BufWriter, Write};
     for (x, y) in ac.zip(bc) { for k in 0..8 { s[k] += x[k] * y[k]; } } let mut t: f32 = ar.iter().zip(br).map(|(x, y)| x * y).sum(); for v in s { t += v; } t }
 
 // ---------------------------------------------------------------- E1-47 Stage A: channel-major down projection
+/// RTN IQ4_XS (per-32-block MSE-optimal scale, unit importance) of `rows` x `n` f32 values; accumulates squared error / energy.
+fn rtn_pack_iq4(t: &[f32], rows: usize, n: usize, e2: &mut f64, x2: &mut f64) -> Vec<u8> { let ones = [1f32; 32]; let ns = n / 256;
+    let (mut dd, mut ll, mut ix) = (vec![0f32; rows * ns], vec![0i32; rows * ns * 8], vec![0u8; rows * n]);
+    for row in 0..rows { for sb in 0..ns { let mut sv = [0f32; 8]; for ib in 0..8 { let o0 = row * n + sb * 256 + ib * 32; sv[ib] = best_scale(&t[o0..o0 + 32], &ones); }
+        let (d, l) = sb_scales(&sv); dd[row * ns + sb] = d; for ib in 0..8 { ll[(row * ns + sb) * 8 + ib] = l[ib]; let dl = d * l[ib] as f32;
+            for q in 0..32 { let o0 = row * n + sb * 256 + ib * 32 + q; let k = if dl != 0. { near(t[o0] / dl) } else { 8 }; ix[o0] = k as u8; let y = if dl != 0. { dl * KV[k] } else { 0. }; *e2 += ((t[o0] - y) as f64).powi(2); *x2 += (t[o0] as f64).powi(2); } } } }
+    pack_iq4(rows, n, &dd, &ll, &ix) }
 /// `wq tdown src.gguf dst.gguf`: copy src, drop *_hi / ffn_exp_map, store every IQ4_XS ffn_down_exps (512 x 2048 x 256) transposed as
 /// 2048 x 512 x 256 (row j = channel j, IQ4_XS blocks along the 2048 outputs; RTN = per-row MSE-optimal, no H since rows are independent),
 /// marked by KV croc.down_t = 1. Lets the engine read only the selected channels of the down projection (ENG_CH).
@@ -633,15 +641,19 @@ fn tdown_mode(a: &[String]) {
     let ts: Vec<(String, Vec<u64>, u32, u64)> = (0..nt).map(|_| { let nm = r.s(); let nd = r.u32(); let dims: Vec<u64> = (0..nd).map(|_| r.u64()).collect(); let ty = r.u32(); let off = r.u64(); (nm, dims, ty, off) }).collect();
     let base = r.0.stream_position().unwrap().div_ceil(align) * align;
     let size = |dims: &[u64], ty: u32| -> u64 { let rest: u64 = dims[1..].iter().product(); (match ty { 0 => 4 * dims[0], 8 => dims[0] / 32 * 34, 14 => dims[0] / 256 * 210, 18 => dims[0] / 256 * 98, 21 => dims[0] / 256 * 110, 22 => dims[0] / 256 * 82, 23 => dims[0] / 256 * 136, 30 => 2 * dims[0], 1 => 2 * dims[0], 12 => dims[0] / 256 * 144, 13 => dims[0] / 256 * 176, 10 => dims[0] / 256 * 84, 11 => dims[0] / 256 * 110, 16 => dims[0] / 256 * 66, 19 => dims[0] / 256 * 74, 20 => dims[0] / 32 * 18, 2 => dims[0] / 32 * 18, 3 => dims[0] / 32 * 20, 6 => dims[0] / 32 * 22, 7 => dims[0] / 32 * 24, _ => panic!("type {ty}") }) * rest };
-    let keep: Vec<usize> = (0..ts.len()).filter(|&i| !ts[i].0.ends_with("_hi.weight") && !ts[i].0.ends_with("ffn_exp_map.weight")).collect();
+    // E1-50 WQ_DENSE=1: every 2-D Q8_0 blk.* tensor (mixer projections, shared expert) is requantized to IQ4_XS (RTN from the Q8_0 values);
+    // WQ_DENSE_ONLY=1 writes only those tensors (overlay file for ENG_DENSE, ~0.7 GB instead of a full model copy)
+    let dense = std::env::var("WQ_DENSE").is_ok(); let isq = |i: usize| dense && ts[i].2 == 8 && ts[i].0.starts_with("blk.") && ts[i].1.len() == 2 && ts[i].1[0] % 256 == 0;
+    let only = std::env::var("WQ_DENSE_ONLY").is_ok();
+    let keep: Vec<usize> = (0..ts.len()).filter(|&i| !ts[i].0.ends_with("_hi.weight") && !ts[i].0.ends_with("ffn_exp_map.weight") && (!only || isq(i))).collect();
     let isd = |i: usize| ts[i].0.ends_with("ffn_down_exps.weight") && ts[i].2 == 23 && ts[i].1 == [512, 2048, 256];
-    let mut out: Vec<(String, Vec<u64>, u32, u64)> = keep.iter().map(|&i| { let mut t = ts[i].clone(); if isd(i) { t.1 = vec![2048, 512, 256]; } t }).collect();
+    let mut out: Vec<(String, Vec<u64>, u32, u64)> = keep.iter().map(|&i| { let mut t = ts[i].clone(); if isd(i) { t.1 = vec![2048, 512, 256]; } if isq(i) { t.2 = 23; } t }).collect();
     let mut order: Vec<usize> = (0..out.len()).collect(); order.sort_by_key(|&j| ts[keep[j]].3); let mut off = 0u64;
     for &j in &order { out[j].3 = off; off = (off + size(&out[j].1, out[j].2)).div_ceil(align) * align; }
     let mut f = std::fs::File::open(src).unwrap(); let mut kvb = vec![0u8; (kv1 - kv0) as usize]; f.seek(SeekFrom::Start(kv0)).unwrap(); f.read_exact(&mut kvb).unwrap();
-    let k = b"croc.down_t"; kvb.extend((k.len() as u64).to_le_bytes()); kvb.extend(k); kvb.extend(4u32.to_le_bytes()); kvb.extend(1u32.to_le_bytes());
+    let k = b"croc.down_t"; let had = kvb.windows(k.len()).any(|w| w == k); if !had { kvb.extend((k.len() as u64).to_le_bytes()); kvb.extend(k); kvb.extend(4u32.to_le_bytes()); kvb.extend(1u32.to_le_bytes()); }
     let mut w = BufWriter::with_capacity(1 << 22, std::fs::File::create(dst).unwrap());
-    w.write_all(b"GGUF").unwrap(); w.write_all(&ver.to_le_bytes()).unwrap(); w.write_all(&(out.len() as u64).to_le_bytes()).unwrap(); w.write_all(&(nkv + 1).to_le_bytes()).unwrap(); w.write_all(&kvb).unwrap();
+    w.write_all(b"GGUF").unwrap(); w.write_all(&ver.to_le_bytes()).unwrap(); w.write_all(&(out.len() as u64).to_le_bytes()).unwrap(); w.write_all(&(nkv + if had { 0 } else { 1 }).to_le_bytes()).unwrap(); w.write_all(&kvb).unwrap();
     let mut pos = 24 + kvb.len() as u64;
     for t in &out { w.write_all(&(t.0.len() as u64).to_le_bytes()).unwrap(); w.write_all(t.0.as_bytes()).unwrap(); w.write_all(&(t.1.len() as u32).to_le_bytes()).unwrap();
         for d in &t.1 { w.write_all(&d.to_le_bytes()).unwrap(); } w.write_all(&t.2.to_le_bytes()).unwrap(); w.write_all(&t.3.to_le_bytes()).unwrap(); pos += 8 + t.0.len() as u64 + 4 + 8 * t.1.len() as u64 + 12; }
@@ -657,7 +669,9 @@ fn tdown_mode(a: &[String]) {
                             for q in 0..32 { let o0 = row * 2048 + sb * 256 + ib * 32 + q; let k = if dl != 0. { near(t[o0] / dl) } else { 8 }; ix[o0] = k as u8; let y = if dl != 0. { dl * KV[k] } else { 0. }; e2 += ((t[o0] - y) as f64).powi(2); x2 += (t[o0] as f64).powi(2); } } } }
                     o.extend(pack_iq4(512, 2048, &dd, &ll, &ix)); }
                 (o, e2, x2) }) }).collect(); hs.into_iter().map(|h| h.join().unwrap()).collect() });
-            let mut o = Vec::with_capacity(sz0 as usize); for (p, e2, x2) in parts { o.extend(p); se += e2; sx += x2; } eprintln!("{} transposed, cum rel err {:.5}", ts[i].0, (se / sx).sqrt()); o } else { b };
+            let mut o = Vec::with_capacity(sz0 as usize); for (p, e2, x2) in parts { o.extend(p); se += e2; sx += x2; } eprintln!("{} transposed, cum rel err {:.5}", ts[i].0, (se / sx).sqrt()); o }
+            else if isq(i) { let (n, rows) = (ts[i].1[0] as usize, ts[i].1[1] as usize); let t: Vec<f32> = b.chunks(n / 32 * 34).flat_map(|r| deq_row(8, r, n)).collect();
+                let (mut e2, mut x2) = (0f64, 0f64); let o = rtn_pack_iq4(&t, rows, n, &mut e2, &mut x2); eprintln!("{} Q8_0->IQ4_XS rel err {:.5}", ts[i].0, (e2 / x2).sqrt()); o } else { b };
         let sz = size(&out[j].1, out[j].2); assert_eq!(data.len() as u64, sz, "{}", out[j].0); assert_eq!(wpos, out[j].3); w.write_all(&data).unwrap(); wpos += sz; let p2 = wpos.div_ceil(align) * align; w.write_all(&vec![0u8; (p2 - wpos) as usize]).unwrap(); wpos = p2; }
     w.flush().unwrap(); eprintln!("wrote {dst}");
 }

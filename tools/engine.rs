@@ -574,6 +574,14 @@ impl Engine {
                 t.insert(n, T { p: unsafe { xm.add((xb + off) as usize) } as *const u8, n0, n1, ty, rb: rowbytes(ty, n0) }); }
             ebase = xm as usize; eprintln!("ENG_EXPERTS {xp}");
         }
+        // E1-50 ENG_DENSE=<gguf>: overlay of dense (non-expert) tensors, e.g. requantized mixer/shared-expert weights from `WQ_DENSE_ONLY=1 wq tdown`
+        if let Ok(dp) = std::env::var("ENG_DENSE") { let (_, dinfos, db) = gguf::infos(&dp); let df = std::fs::File::open(&dp).unwrap();
+            let dm = unsafe { mmap(std::ptr::null_mut(), df.metadata().unwrap().len() as usize, 1, 2, df.as_raw_fd(), 0) }; assert!(dm as isize != -1, "mmap dense"); let mut k = 0;
+            for (n, d, ty, off) in dinfos { if n.contains("_exps.") || !t.contains_key(&n) { continue; } let n0 = d[0] as usize; let n1 = d.get(1).copied().unwrap_or(1) as usize; let rb = rowbytes(ty, n0);
+                let mut p = unsafe { dm.add((db + off) as usize) } as *const u8;
+                if pinning { use std::os::unix::fs::FileExt; let b = ABuf::new(rb * n1); df.read_exact_at(unsafe { std::slice::from_raw_parts_mut(b.p, rb * n1) }, db + off).expect("pin read"); p = b.p; pin.push(b); }
+                t.insert(n, T { p, n0, n1, ty, rb }); k += 1; }
+            eprintln!("ENG_DENSE {dp}: {k} tensors"); }
         let n_vocab = t["output.weight"].n1;
         let ks = &iqtables::KSIGNS_IQ2XS;
         let tb = Tabs { g3: iqtables::IQ3XXS_GRID, sg: std::array::from_fn(|k| (0..8).fold(0u64, |a, j| a | (if (ks[k] >> j) & 1 == 1 { 0xFFu64 } else { 0x01 }) << (8 * j))) };
