@@ -1,0 +1,10 @@
+[package]
+name = "teacher"
+version = "0.1.0"
+edition = "2021"
+[features]
+cuda = ["llama-cpp-2/cuda"]
+[dependencies]
+llama-cpp-2 = "0.1"
+[profile.release]
+opt-level = 3
