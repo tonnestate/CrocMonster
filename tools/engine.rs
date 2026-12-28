@@ -577,7 +577,8 @@ impl Engine {
         // E1-50 ENG_DENSE=<gguf>: overlay of dense (non-expert) tensors, e.g. requantized mixer/shared-expert weights from `WQ_DENSE_ONLY=1 wq tdown`
         if let Ok(dp) = std::env::var("ENG_DENSE") { let (_, dinfos, db) = gguf::infos(&dp); let df = std::fs::File::open(&dp).unwrap();
             let dm = unsafe { mmap(std::ptr::null_mut(), df.metadata().unwrap().len() as usize, 1, 2, df.as_raw_fd(), 0) }; assert!(dm as isize != -1, "mmap dense"); let mut k = 0;
-            for (n, d, ty, off) in dinfos { if n.contains("_exps.") || !t.contains_key(&n) { continue; } let n0 = d[0] as usize; let n1 = d.get(1).copied().unwrap_or(1) as usize; let rb = rowbytes(ty, n0);
+            let pat: Vec<String> = std::env::var("ENG_DENSE_PAT").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default(); // only tensors whose name contains one of these
+            for (n, d, ty, off) in dinfos { if n.contains("_exps.") || !t.contains_key(&n) || (!pat.is_empty() && !pat.iter().any(|q| n.contains(q.as_str()))) { continue; } let n0 = d[0] as usize; let n1 = d.get(1).copied().unwrap_or(1) as usize; let rb = rowbytes(ty, n0);
                 let mut p = unsafe { dm.add((db + off) as usize) } as *const u8;
                 if pinning { use std::os::unix::fs::FileExt; let b = ABuf::new(rb * n1); df.read_exact_at(unsafe { std::slice::from_raw_parts_mut(b.p, rb * n1) }, db + off).expect("pin read"); p = b.p; pin.push(b); }
                 t.insert(n, T { p, n0, n1, ty, rb }); k += 1; }
