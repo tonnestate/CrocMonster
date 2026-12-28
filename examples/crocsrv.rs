@@ -23,12 +23,13 @@ impl Srv {
         lg
     }
     /// generation loop; on_piece gets each newly completed UTF-8 text piece
-    fn complete(&mut self, prompt: Vec<u32>, n_predict: usize, budget: Option<usize>, sm: &mut sample::Sampler, n_probs: usize, stop: &[String], on_piece: &mut dyn FnMut(&str)) -> Value {
+    fn complete(&mut self, prompt: Vec<u32>, n_predict: usize, budget: Option<usize>, sm: &mut sample::Sampler, n_probs: usize, stop: &[String], on_piece: &mut dyn FnMut(&str, usize, f64, f64) -> bool) -> Value {
         let t0 = std::time::Instant::now();
         let mut lg = self.feed(&prompt);
         let t1 = t0.elapsed().as_secs_f64();
         let (mut out, mut probs, mut stype, mut shown) = (Vec::new(), Vec::new(), "limit", 0usize);
-        let mut text = String::new();
+        let mut text = String::new(); let mut alive = true; let mut ttft = 0f64;
+        // E1-52: pieces carry (generated tokens, prompt s, generation s) for live timings; on_piece false = client disconnected -> stop (cancellation)
         // E1-26c DEER (arXiv 2504.15895, adapted): while thinking, at each new paragraph (>= 32 tokens after the last probe) probe a trial
         // answer; if its confidence (geometric mean of max softmax) > λ, end thinking there. CROC_DEER=λ (default 0.95), 0 = off.
         let lam: f64 = std::env::var("CROC_DEER").ok().and_then(|v| v.parse().ok()).unwrap_or(0.95);
@@ -56,22 +57,26 @@ impl Srv {
             out.push(pick as u32);
             let s = self.t.decode(&out); let valid = match std::str::from_utf8(&s) { Ok(v) => v.len(), Err(er) => er.valid_up_to() };
             text = String::from_utf8_lossy(&s[..valid]).into_owned();
-            if let Some(p) = stop.iter().filter_map(|w| text.find(w.as_str())).min() { text.truncate(p); stype = "word"; if p > shown { on_piece(&text[shown..p]); } break; }
+            if let Some(p) = stop.iter().filter_map(|w| text.find(w.as_str())).min() { text.truncate(p); stype = "word"; if p > shown { on_piece(&text[shown..p], out.len(), t1, t0.elapsed().as_secs_f64() - t1); } break; }
             // hold back a possible stop-word prefix at the end
             let hold = stop.iter().map(|w| (1..w.len()).rev().find(|&k| text.ends_with(&w[..k])).unwrap_or(0)).max().unwrap_or(0);
-            if valid - hold > shown && text.is_char_boundary(valid - hold) { on_piece(&text[shown..valid - hold]); shown = valid - hold; }
+            if valid - hold > shown && text.is_char_boundary(valid - hold) { if ttft == 0.0 { ttft = t0.elapsed().as_secs_f64(); } alive = on_piece(&text[shown..valid - hold], out.len(), t1, t0.elapsed().as_secs_f64() - t1); shown = valid - hold; }
+            if !alive { stype = "cancelled"; break; }
             self.hist.push(pick as u32);
             lg = self.e.step(pick as u32, &mut self.st, &mut |_, _| {});
         }
-        if stype == "limit" && text.len() > shown { on_piece(&text[shown..]); }
+        if stype == "limit" && text.len() > shown { on_piece(&text[shown..], out.len(), t1, t0.elapsed().as_secs_f64() - t1); }
         let t2 = t0.elapsed().as_secs_f64() - t1;
         json!({"content": text, "tokens": out, "tokens_predicted": out.len(), "tokens_evaluated": prompt.len(), "stop": true, "stop_type": stype,
                "completion_probabilities": probs, "timings": {"prompt_n": prompt.len(), "prompt_ms": t1 * 1e3, "predicted_n": out.len(), "predicted_ms": t2 * 1e3,
-               "predicted_per_second": out.len() as f64 / t2.max(1e-9)}})
+               "predicted_per_second": out.len() as f64 / t2.max(1e-9), "ttft_ms": ttft * 1e3, "total_ms": (t1 + t2) * 1e3, "n_ctx": 32768}})
     }
     fn handle(&mut self, path: &str, body: &Value, c: &mut std::net::TcpStream) -> Option<Value> {
         Some(match path {
             "/health" => json!({"status": "ok"}),
+            "/props" | "/v1/props" => json!({"model_name": model_id(), "model_path": model_id(), "n_ctx": 32768, "build_info": "crocsrv (CrocMonster E1)", "modalities": {"vision": false, "audio": false},
+                "default_generation_settings": {"n_ctx": 32768, "params": {"temperature": 0.8, "top_k": 40, "top_p": 0.95}}, "total_slots": 1}),
+            "/v1/models" => json!({"object": "list", "data": [{"id": model_id(), "object": "model", "owned_by": "crocmonster"}]}),
             "/tokenize" => json!({"tokens": self.t.encode(body["content"].as_str().unwrap_or(""))}),
             "/detokenize" => { let ids: Vec<u32> = body["tokens"].as_array().map(|a| a.iter().filter_map(|v| v.as_u64()).map(|v| v as u32).collect()).unwrap_or_default();
                                json!({"content": String::from_utf8_lossy(&self.t.decode(&ids))}) }
@@ -80,7 +85,8 @@ impl Srv {
                 let think = body["enable_thinking"].as_bool().or(body["chat_template_kwargs"]["enable_thinking"].as_bool()).unwrap_or(chat && std::env::var("CROC_THINK").map(|v| v != "0").unwrap_or(true)); // E1-23: thinking on by default for chat (29/30 vs 25/30, E1-17); CROC_THINK=0 restores off
                 let prompt: Vec<u32> = if chat {
                     let mut s = String::new();
-                    for m in body["messages"].as_array().cloned().unwrap_or_default() { s += &format!("<|im_start|>{}\n{}<|im_end|>\n", m["role"].as_str().unwrap_or("user"), m["content"].as_str().unwrap_or("")); }
+                    for m in body["messages"].as_array().cloned().unwrap_or_default() { let c = m["content"].as_str().unwrap_or(""); let c = c.split(STATS).next().unwrap_or(c).trim_end(); // E1-52: our stats footer is not context
+                        s += &format!("<|im_start|>{}\n{}<|im_end|>\n", m["role"].as_str().unwrap_or("user"), c); }
                     // thinking (intelligence lever, owner 2026-12-26): "enable_thinking": true or chat_template_kwargs.enable_thinking; default off (empty think block)
                     s += if think { "<|im_start|>assistant\n<think>\n" } else { "<|im_start|>assistant\n<think>\n\n</think>\n\n" }; self.t.encode(&s)
                 } else if let Some(a) = body["prompt"].as_array() { a.iter().filter_map(|v| v.as_u64()).map(|v| v as u32).collect() } else { self.t.encode(body["prompt"].as_str().unwrap_or("")) };
@@ -91,16 +97,25 @@ impl Srv {
                 let stream = body["stream"].as_bool().unwrap_or(false);
                 if stream { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"); }
                 let mut cc = c.try_clone().unwrap();
-                let mut emit = |p: &str| if stream {
-                    let ev = if chat { json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": p}, "finish_reason": null}]}) } else { json!({"content": p, "stop": false}) };
-                    let _ = write!(cc, "data: {ev}\n\n"); let _ = cc.flush(); };
+                let mut first = think; let model = model_id();
+                let mut emit = |p: &str, n: usize, tp: f64, tg: f64| -> bool { if !stream { return true; }
+                    let p = if first { first = false; format!("<think>\n{p}") } else { p.to_string() }; // webui parses <think>…</think> in content
+                    let tm = json!({"prompt_n": 0, "prompt_ms": tp * 1e3, "predicted_n": n, "predicted_ms": tg * 1e3, "n_ctx": 32768});
+                    let ev = if chat { json!({"object": "chat.completion.chunk", "model": model, "choices": [{"index": 0, "delta": {"content": p}, "finish_reason": null}], "timings": tm}) } else { json!({"content": p, "stop": false}) };
+                    write!(cc, "data: {ev}\n\n").and_then(|_| cc.flush()).is_ok() };
                 let r = self.complete(prompt, n, if think { Some(body["thinking_budget"].as_u64().map(|v| v as usize).unwrap_or(n.saturating_sub(96))) } else { None }, &mut sm, body["n_probs"].as_u64().unwrap_or(0) as usize, &stop, &mut emit);
                 let fin = if r["stop_type"] == "limit" { "length" } else { "stop" };
+                let cancelled = r["stop_type"] == "cancelled";
+                // E1-52 stats footer (owner: TTFT, speed, total time, token count visible in the chat); stripped from later prompts
+                let tm = &r["timings"]; let foot = format!("{STATS}{:.1} s bis zum ersten Token · {:.2} Tok/s · {} Tokens · {:.1} s gesamt · {}", tm["ttft_ms"].as_f64().unwrap_or(0.) / 1e3,
+                    tm["predicted_per_second"].as_f64().unwrap_or(0.), r["tokens_predicted"], tm["total_ms"].as_f64().unwrap_or(0.) / 1e3, model_id());
                 let msg = { let t = r["content"].as_str().unwrap_or("").to_string(); match (think, t.split_once("</think>")) {
                     (true, Some((rs, ct))) => json!({"role": "assistant", "reasoning_content": rs.trim(), "content": ct.trim_start()}), _ => json!({"role": "assistant", "content": t}) } };
-                let res = if chat { json!({"object": "chat.completion", "model": "qwen3.6-35b-a3b-croc", "choices": [{"index": 0, "finish_reason": fin,
+                let res = if chat { json!({"object": "chat.completion", "model": model_id(), "choices": [{"index": 0, "finish_reason": fin,
                        "message": msg}], "usage": {"prompt_tokens": r["tokens_evaluated"], "completion_tokens": r["tokens_predicted"]}, "timings": r["timings"]}) } else { r };
+                eprintln!("crocsrv: {} prompt {} tok, {} tok generated, {}", res["timings"], res["usage"], "", foot.trim());
                 if stream {
+                    if chat && !cancelled { let ev = json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": foot}, "finish_reason": null}]}); let _ = write!(c, "data: {ev}\n\n"); }
                     let last = if chat { json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": fin}], "timings": res["timings"]}) } else { let mut v = res.clone(); v["content"] = json!(""); v };
                     let _ = write!(c, "data: {last}\n\ndata: [DONE]\n\n"); return None;
                 }
@@ -111,6 +126,8 @@ impl Srv {
     }
 }
 
+const STATS: &str = "\n\n---\n⏱ ";
+fn model_id() -> String { std::env::var("CROC_MODEL_ID").unwrap_or("qwen3.6-35b-a3b-croc".into()) }
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let port = a.get(2).map(|s| s.as_str()).unwrap_or("8097");
@@ -124,9 +141,17 @@ fn main() {
         let mut r = BufReader::new(c.try_clone().unwrap());
         let mut line = String::new(); if r.read_line(&mut line).is_err() { continue; }
         let path = line.split(' ').nth(1).unwrap_or("/").to_string();
-        let mut len = 0usize;
+        let (mut len, mut auth) = (0usize, String::new());
         loop { let mut h = String::new(); if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" { break; }
-               if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") { len = v.trim().parse().unwrap_or(0); } }
+               let hl = h.to_ascii_lowercase(); if let Some(v) = hl.strip_prefix("content-length:") { len = v.trim().parse().unwrap_or(0); }
+               if hl.starts_with("authorization:") { auth = h[14..].trim().trim_start_matches("Bearer ").trim().to_string(); } }
+        let path = path.split('?').next().unwrap_or("/").to_string();
+        // E1-52: GET / serves the llama.cpp web UI (MIT, CROC_WEBUI = index.html.gz); every API path needs CROC_KEY as Bearer token when set
+        if path == "/" || path == "/index.html" { match std::fs::read(std::env::var("CROC_WEBUI").unwrap_or("/root/q4/ext/ik_llama.cpp/examples/server/public/index.html.gz".into())) {
+            Ok(g) => { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n", g.len()); let _ = c.write_all(&g); }
+            Err(_) => { let _ = write!(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); } } continue; }
+        if let Ok(k) = std::env::var("CROC_KEY") { if path != "/health" && auth != k { let m = "{\"error\":{\"code\":401,\"message\":\"Invalid API Key\",\"type\":\"authentication_error\"}}";
+            let _ = write!(c, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{m}", m.len()); continue; } }
         let mut b = vec![0u8; len]; let _ = r.read_exact(&mut b);
         let body: Value = serde_json::from_slice(&b).unwrap_or(json!({}));
         if let Some(v) = s.handle(&path, &body, &mut c) { let out = v.to_string();
