@@ -285,6 +285,15 @@ fn mm(w: &T, xs: &[Vec<f32>], tb: &Tabs) -> Cols {
     out
 }
 
+/// E1-51 ENG_HACC=<dir> ENG_HACC_N=<tokens>: accumulate H_il = sum x x^T (f32, upper+lower) of the mixer inputs per layer; once layer il has seen
+/// N tokens its H is written to <dir>/hA.<il>.f32 (2048 x 2048 f32) together with the token count, and accumulation for il stops.
+static HACC: std::sync::Mutex<Vec<(usize, Vec<f32>)>> = std::sync::Mutex::new(Vec::new());
+fn hacc(il: usize, xs: &[Vec<f32>]) { let nmax: usize = std::env::var("ENG_HACC_N").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+    let mut g = HACC.lock().unwrap(); if g.is_empty() { *g = (0..NL).map(|_| (0, Vec::new())).collect(); } let (n, h) = &mut g[il]; if *n >= nmax { return; }
+    if h.is_empty() { *h = vec![0f32; D * D]; } let hp = h.as_mut_ptr() as usize;
+    par(nthr(), &|ti| { let h = unsafe { std::slice::from_raw_parts_mut(hp as *mut f32, D * D) }; for i in (ti..D).step_by(nthr()) { let r = &mut h[i * D..(i + 1) * D]; for x in xs { let a = x[i]; for j in 0..D { r[j] += a * x[j]; } } } });
+    *n += xs.len(); if *n >= nmax { let dir = std::env::var("ENG_HACC").unwrap(); let mut b: Vec<u8> = Vec::with_capacity(D * D * 4 + 8); b.extend((*n as u64).to_le_bytes());
+        for v in h.iter() { b.extend(v.to_le_bytes()); } std::fs::write(format!("{dir}/hA.{il}.f32"), b).unwrap(); *h = Vec::new(); } }
 pub static DT: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9]; // ns: in-mm, recur, out-mm, attn-layer, moe: router, fetch, experts, shexp, combine
 fn dt_add(i: usize, t: std::time::Instant) { DT[i].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); }
 fn delta_layer(m: &M, il: usize, xs: &Cols, st: &mut State, tb: &Tabs) -> Cols {
@@ -605,6 +614,7 @@ impl Engine {
         std::thread::scope(|sc| { let mut pfh: Option<std::thread::ScopedJoinHandle<()>> = None;
         for il in 0..NL {
             let an = m.l(il, "attn_norm.weight"); let hs: Cols = xs.iter().map(|x| rms(x, an.f32s())).collect();
+            if std::env::var("ENG_HACC").is_ok() { hacc(il, &hs); } // E1-51: Hessian X^T X of the mixer inputs for GPTQ of the dense projections
             let t0 = std::time::Instant::now();
             let a = if (il + 1) % 4 != 0 { delta_layer(m, il, &hs, st, tb) } else { let t9 = std::time::Instant::now(); let r = attn_layer(m, il, &hs, pos, st, tb); dt_add(3, t9); r };
             ta += t0.elapsed().as_secs_f64(); let t0 = std::time::Instant::now();

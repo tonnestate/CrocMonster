@@ -106,6 +106,7 @@ fn main() { if std::env::args().nth(1).as_deref() == Some("timing") { return tim
     if std::env::args().nth(1).as_deref() == Some("build") { return build_mode(&std::env::args().collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("usage") { return usage_mode(&std::env::args().collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("fixkv") { return fixkv_mode(&std::env::args().collect::<Vec<_>>()); }
+    if std::env::args().nth(1).as_deref() == Some("dgerr") { return dgerr_mode(&std::env::args().collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("tdown") { return tdown_mode(&std::env::args().collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("hicmp") { return hicmp_mode(&std::env::args().collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("gptq") { return gptq_mode(&std::env::args().collect::<Vec<_>>()); }
@@ -643,7 +644,8 @@ fn tdown_mode(a: &[String]) {
     let size = |dims: &[u64], ty: u32| -> u64 { let rest: u64 = dims[1..].iter().product(); (match ty { 0 => 4 * dims[0], 8 => dims[0] / 32 * 34, 14 => dims[0] / 256 * 210, 18 => dims[0] / 256 * 98, 21 => dims[0] / 256 * 110, 22 => dims[0] / 256 * 82, 23 => dims[0] / 256 * 136, 30 => 2 * dims[0], 1 => 2 * dims[0], 12 => dims[0] / 256 * 144, 13 => dims[0] / 256 * 176, 10 => dims[0] / 256 * 84, 11 => dims[0] / 256 * 110, 16 => dims[0] / 256 * 66, 19 => dims[0] / 256 * 74, 20 => dims[0] / 32 * 18, 2 => dims[0] / 32 * 18, 3 => dims[0] / 32 * 20, 6 => dims[0] / 32 * 22, 7 => dims[0] / 32 * 24, _ => panic!("type {ty}") }) * rest };
     // E1-50 WQ_DENSE=1: every 2-D Q8_0 blk.* tensor (mixer projections, shared expert) is requantized to IQ4_XS (RTN from the Q8_0 values);
     // WQ_DENSE_ONLY=1 writes only those tensors (overlay file for ENG_DENSE, ~0.7 GB instead of a full model copy)
-    let dense = std::env::var("WQ_DENSE").is_ok(); let isq = |i: usize| dense && ts[i].2 == 8 && ts[i].0.starts_with("blk.") && ts[i].1.len() == 2 && ts[i].1[0] % 256 == 0;
+    let dense = std::env::var("WQ_DENSE").is_ok(); let dpat: Vec<String> = std::env::var("WQ_DPAT").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default(); // optional name filter
+    let isq = |i: usize| dense && ts[i].2 == 8 && ts[i].0.starts_with("blk.") && ts[i].1.len() == 2 && ts[i].1[0] % 256 == 0 && (dpat.is_empty() || dpat.iter().any(|q| ts[i].0.contains(q.as_str())));
     let only = std::env::var("WQ_DENSE_ONLY").is_ok();
     let keep: Vec<usize> = (0..ts.len()).filter(|&i| !ts[i].0.ends_with("_hi.weight") && !ts[i].0.ends_with("ffn_exp_map.weight") && (!only || isq(i))).collect();
     let isd = |i: usize| ts[i].0.ends_with("ffn_down_exps.weight") && ts[i].2 == 23 && ts[i].1 == [512, 2048, 256];
@@ -670,8 +672,33 @@ fn tdown_mode(a: &[String]) {
                     o.extend(pack_iq4(512, 2048, &dd, &ll, &ix)); }
                 (o, e2, x2) }) }).collect(); hs.into_iter().map(|h| h.join().unwrap()).collect() });
             let mut o = Vec::with_capacity(sz0 as usize); for (p, e2, x2) in parts { o.extend(p); se += e2; sx += x2; } eprintln!("{} transposed, cum rel err {:.5}", ts[i].0, (se / sx).sqrt()); o }
-            else if isq(i) { let (n, rows) = (ts[i].1[0] as usize, ts[i].1[1] as usize); let t: Vec<f32> = b.chunks(n / 32 * 34).flat_map(|r| deq_row(8, r, n)).collect();
-                let (mut e2, mut x2) = (0f64, 0f64); let o = rtn_pack_iq4(&t, rows, n, &mut e2, &mut x2); eprintln!("{} Q8_0->IQ4_XS rel err {:.5}", ts[i].0, (e2 / x2).sqrt()); o } else { b };
+            else if isq(i) { let (n, rows) = (ts[i].1[0] as usize, ts[i].1[1] as usize); let mut t: Vec<f32> = b.chunks(n / 32 * 34).flat_map(|r| deq_row(8, r, n)).collect();
+                let (mut e2, mut x2) = (0f64, 0f64);
+                // E1-51 WQ_DGPTQ=<dir>: tensors fed by the mixer input (hA.<il>.f32 from ENG_HACC) are GPTQ-quantized with that Hessian
+                let hpath = std::env::var("WQ_DGPTQ").ok().filter(|_| ["attn_qkv.", "attn_gate.", "attn_q.", "attn_k.", "attn_v."].iter().any(|k| ts[i].0.contains(k)))
+                    .map(|d| format!("{d}/hA.{}.f32", ts[i].0.split('.').nth(1).unwrap()));
+                let o = if let Some(hp) = hpath { let hb = std::fs::read(&hp).unwrap(); let nt = u64::from_le_bytes(hb[..8].try_into().unwrap()) as f64;
+                    let h: Vec<f64> = hb[8..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64 / nt).collect(); let w0 = t.clone();
+                    let (q, pk) = gptq_iq4b(&mut t, rows, n, &h); for (a, b) in w0.iter().zip(&q) { e2 += ((a - b) as f64).powi(2); x2 += (*a as f64).powi(2); } eprint!("[GPTQ] "); pk }
+                    else { rtn_pack_iq4(&t, rows, n, &mut e2, &mut x2) }; eprintln!("{} Q8_0->IQ4_XS rel err {:.5}", ts[i].0, (e2 / x2).sqrt()); o } else { b };
         let sz = size(&out[j].1, out[j].2); assert_eq!(data.len() as u64, sz, "{}", out[j].0); assert_eq!(wpos, out[j].3); w.write_all(&data).unwrap(); wpos += sz; let p2 = wpos.div_ceil(align) * align; w.write_all(&vec![0u8; (p2 - wpos) as usize]).unwrap(); wpos = p2; }
     w.flush().unwrap(); eprintln!("wrote {dst}");
 }
+
+/// E1-51 `wq dgerr model.gguf hAdir il,il,..`: for the Q8_0 mixer input projections of each layer (delta: attn_qkv, attn_gate; attention: attn_q/k/v),
+/// every 8th row, relative output error tr(dW H dW^T)/tr(W H W^T) with H = hA.<il>.f32 (ENG_HACC) for RTN, RTN with imatrix diag(H), GPTQ (IQ4_XS).
+fn dgerr_mode(a: &[String]) { let (path, dir) = (&a[2], &a[3]); let gf = Rd::open(path);
+    for il in a[4].split(',').map(|v| v.parse::<usize>().unwrap()) {
+        let hb = std::fs::read(format!("{dir}/hA.{il}.f32")).unwrap(); let nt = u64::from_le_bytes(hb[..8].try_into().unwrap());
+        let n = 2048; let h: Vec<f64> = hb[8..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64 / nt as f64).collect();
+        let imp: Vec<f32> = (0..n).map(|i| h[i * n + i] as f32 + 1e-8).collect(); let ones = vec![1f32; n];
+        let names: Vec<&str> = if (il + 1) % 4 != 0 { vec!["attn_qkv", "attn_gate"] } else { vec!["attn_q", "attn_k", "attn_v"] };
+        for nm in names { let (ty, off) = tensor(path, &format!("blk.{il}.{nm}.weight")); assert_eq!(ty, 8); let rb = n / 32 * 34;
+            let (_r, inf, _b) = gguf::infos(path); let rows = inf.iter().find(|t| t.0 == format!("blk.{il}.{nm}.weight")).unwrap().1[1] as usize;
+            let sel: Vec<usize> = (0..rows).step_by(8).collect(); let r = sel.len();
+            let w: Vec<f32> = sel.iter().flat_map(|&row| deq_row(8, &gf.bytes(off + (row * rb) as u64, rb), n)).collect();
+            let q0: Vec<f32> = w.chunks(n).flat_map(|x| rtn_iq4(x, &ones)).collect(); let q1: Vec<f32> = w.chunks(n).flat_map(|x| rtn_iq4(x, &imp)).collect();
+            let mut wc = w.clone(); let q2 = gptq_iq4(&mut wc, r, n, &h);
+            let f = |q: &[f32]| { let (e, s) = relerr(&w, q, n, Some(&h)); e / s };
+            let (e0, e1, e2) = (f(&q0), f(&q1), f(&q2));
+            println!("L{il} {nm} rows {r}/{rows} H-tokens {nt}: rel out err RTN {e0:.6} RTN-imat {e1:.6} GPTQ {e2:.6}  GPTQ/RTN {:.3}", e2 / e0); } } }
