@@ -39,6 +39,8 @@ impl T {
     fn f32s(&self) -> &[f32] { unsafe { std::slice::from_raw_parts(self.p as *const f32, self.n0 * self.n1) } }
 }
 
+/// E1-54: ENG_Q80REF=1 = Q8_0 with the generic reference float order (old path); default mainline AVX2 order
+fn q80ref() -> bool { static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *F.get_or_init(|| std::env::var("ENG_Q80REF").is_ok_and(|v| v == "1")) }
 struct Tabs { g3: [u32; 256], sg: [u64; 128] }
 
 // ---- Q8_K activation (quantize_row_q8_K_ref) ----
@@ -165,7 +167,7 @@ fn rows(w: &T, xf: &[f32], xq: &[u8], out: &mut [f32], r0: usize, tb: &Tabs) {
                 18 => { vdot::iq3_multi::<1>(nb, row, &ys, &mut v, &tb.g3, &tb.sg); v[0] }
                 22 => { vdot::iq2s_multi::<1>(nb, row, &ys, &mut v, &iqtables::IQ2S_GRID); v[0] }
                 21 => { vdot::iq3s_multi::<1>(nb, row, &ys, &mut v, &iqtables::IQ3S_GRID); v[0] }
-                8 => { vdot::q80_multi::<1>(w.n0 / 32, row, &ys, &mut v); v[0] }
+                8 => { if q80ref() { vdot::q80_multi::<1>(w.n0 / 32, row, &ys, &mut v) } else { vdot::q80_multi_v::<1>(w.n0 / 32, row, &ys, &mut v) } v[0] }
                 23 => iq4xs_dot(nb, row, xq.as_ptr()),
                 t => panic!("type {t}"),
             };
@@ -264,7 +266,7 @@ fn rows_n(w: &T, xf: &[Vec<f32>], xq: &[Vec<u8>], r0: usize, r1: usize, tb: &Tab
             let take = (nc - c).min(4);
             macro_rules! go { ($n:literal) => {{ let ys: [*const u8; $n] = std::array::from_fn(|k| xq[c + k].as_ptr()); let mut v = [0f32; $n];
                 unsafe { match w.ty { 14 => vdot::q6k_multi::<$n>(nb, row, &ys, &mut v), 18 => vdot::iq3_multi::<$n>(nb, row, &ys, &mut v, &tb.g3, &tb.sg),
-                    22 => vdot::iq2s_multi::<$n>(nb, row, &ys, &mut v, &iqtables::IQ2S_GRID), 21 => vdot::iq3s_multi::<$n>(nb, row, &ys, &mut v, &iqtables::IQ3S_GRID), 8 => vdot::q80_multi::<$n>(w.n0 / 32, row, &ys, &mut v), t => panic!("type {t}") } }
+                    22 => vdot::iq2s_multi::<$n>(nb, row, &ys, &mut v, &iqtables::IQ2S_GRID), 21 => vdot::iq3s_multi::<$n>(nb, row, &ys, &mut v, &iqtables::IQ3S_GRID), 8 => if q80ref() { vdot::q80_multi::<$n>(w.n0 / 32, row, &ys, &mut v) } else { vdot::q80_multi_v::<$n>(w.n0 / 32, row, &ys, &mut v) }, t => panic!("type {t}") } }
                 o[c..c + $n].copy_from_slice(&v); }} }
             match take { 4 => go!(4), 3 => go!(3), 2 => go!(2), _ => go!(1) }
             c += take;
@@ -276,7 +278,10 @@ fn rows_n(w: &T, xf: &[Vec<f32>], xq: &[Vec<u8>], r0: usize, r1: usize, tb: &Tab
 fn mm(w: &T, xs: &[Vec<f32>], tb: &Tabs) -> Cols {
     let nc = xs.len();
     let xq: Vec<Vec<u8>> = if w.ty == 0 { Vec::new() } else { xs.iter().map(|x| qact(w.ty, x)).collect() };
-    let nt = if w.n1 * nc < 128 { 1 } else { nthr() }; // E1-14: was 1024 (router 256 rows, shexp 512 rows ran serial)
+    // E1-14: was 1024 (router 256 rows, shexp 512 rows ran serial). E1-55: ENG_SPLIT items per thread (default 1 = old static quarters);
+    // more items let the pool's fetch_add queue rebalance when a thread is preempted (shared host, slice quota)
+    let sp = { static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *S.get_or_init(|| std::env::var("ENG_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(1)) };
+    let nt = if w.n1 * nc < 128 { 1 } else { (nthr() * sp).min(w.n1 / 32).max(1) };
     let ch = w.n1.div_ceil(nt);
     let slots: Vec<std::sync::Mutex<Vec<f32>>> = (0..nt).map(|_| std::sync::Mutex::new(Vec::new())).collect();
     par(nt, &|i| *slots[i].lock().unwrap() = rows_n(w, xs, &xq, i * ch, ((i + 1) * ch).min(w.n1), tb));
@@ -654,9 +659,10 @@ impl Engine {
         let mb = (w.rb * w.n1) as f64 / 1e6; eprintln!("BENCH {name} {mb:.1} MB: mm(4 thr) {:.3} ms = {:.1} GB/s; 1 thr {:.3} ms = {:.1} GB/s", t * 1e3, mb / t / 1e3, t2 * 1e3, mb / t2 / 1e3); }
     /// ENG_BENCHX: one expert repeated (hot) vs all 256 experts once each (cold, > L3), single thread (E1-16)
     pub fn bench_x(&self, name: &str) { let w = self.m.g(name);
-        if w.ty == 8 { let xs: Vec<f32> = (0..w.n0).map(|i| ((i * 7919 % 1000) as f32 / 500.0 - 1.0) * 3.0).collect(); let q = vdot::q80(&xs); let mut bad = 0usize;
-            for r in 0..w.n1 { let mut v = [0f32; 1]; unsafe { vdot::q80_multi::<1>(w.n0 / 32, w.row(r), &[q.as_ptr()], &mut v); } if v[0].to_bits() != vdot::q80_scalar(w.n0 / 32, w.row(r), q.as_ptr()).to_bits() { bad += 1; } }
-            eprintln!("Q80CHECK {name}: rows {} mismatches {bad}", w.n1); return; }
+        if w.ty == 8 { let xs: Vec<f32> = (0..w.n0).map(|i| ((i * 7919 % 1000) as f32 / 500.0 - 1.0) * 3.0).collect(); let q = vdot::q80(&xs); let mut bad = 0usize; let mut rmax = 0f32;
+            for r in 0..w.n1 { let mut v = [0f32; 1]; unsafe { vdot::q80_multi::<1>(w.n0 / 32, w.row(r), &[q.as_ptr()], &mut v); } let sc = vdot::q80_scalar(w.n0 / 32, w.row(r), q.as_ptr()); if v[0].to_bits() != sc.to_bits() { bad += 1; }
+                let mut u = [0f32; 1]; unsafe { vdot::q80_multi_v::<1>(w.n0 / 32, w.row(r), &[q.as_ptr()], &mut u); } let rd = ((u[0] - sc) / sc.abs().max(1e-3)).abs(); if rd > rmax { rmax = rd; } }
+            eprintln!("Q80CHECK {name}: rows {} mismatches {bad}; mainline-AVX2 order max rel diff {rmax:.2e}", w.n1); return; }
         if w.ty == 21 { let xs: Vec<f32> = (0..w.n0).map(|i| ((i * 7919 % 1000) as f32 / 500.0 - 1.0) * 3.0).collect(); let q = q8k(&xs); let (mut bad, mut n) = (0usize, 0usize);
             for e in 0..256 { let t = w.sub(e); for r in 0..w.n1 { let mut v = [0f32; 1]; unsafe { vdot::iq3s_multi::<1>(w.n0 / 256, t.row(r), &[q.as_ptr()], &mut v, &iqtables::IQ3S_GRID); }
                 let b = vdot::iq3s_scalar(w.n0 / 256, t.row(r), q.as_ptr(), &iqtables::IQ3S_GRID); n += 1; if v[0].to_bits() != b.to_bits() { bad += 1; } } }

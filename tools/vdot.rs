@@ -239,6 +239,31 @@ pub fn q80_scalar(nb: usize, x: *const u8, y: *const u8) -> f32 {
     } }
     sumf
 }
+/// E1-54: float sequence of mainline ggml_vec_dot_q8_0_q8_0 AVX2 (arch/x86/quants.c): per block acc = fmadd(dx*dy, cvt(madd(maddubs(|x|, sign(y,x)), 1)), acc),
+/// hsum_float_8 at the end, F16C scales. Mathematically equal to q80_scalar; bit-identical to llama.cpp's AVX2 build, not to the generic reference.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn q80_multi_v<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC]) {
+    use std::arch::x86_64::*;
+    let mut acc = [_mm256_setzero_ps(); NC];
+    let ones = _mm256_set1_epi16(1);
+    let h = |p: *const u8| _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(u16::from_le_bytes([*p, *p.add(1)]) as i32)));
+    for i in 0..nb {
+        let xb = x.add(i * Q80B); let dx = h(xb);
+        let w = _mm256_loadu_si256(xb.add(2) as *const __m256i); let aw = _mm256_sign_epi8(w, w);
+        for c in 0..NC {
+            let yb = ys[c].add(i * Q80B);
+            let q = _mm256_sign_epi8(_mm256_loadu_si256(yb.add(2) as *const __m256i), w);
+            let v = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(aw, q), ones));
+            acc[c] = _mm256_fmadd_ps(_mm256_set1_ps(dx * h(yb)), v, acc[c]);
+        }
+    }
+    for c in 0..NC {
+        let r = _mm_add_ps(_mm256_extractf128_ps(acc[c], 1), _mm256_castps256_ps128(acc[c]));
+        let r = _mm_add_ps(r, _mm_movehl_ps(r, r)); let r = _mm_add_ss(r, _mm_movehdup_ps(r));
+        out[c] = _mm_cvtss_f32(r);
+    }
+}
 /// same integer sums and float order as q80_scalar (bit-identical), AVX2 integer part
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]

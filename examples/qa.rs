@@ -22,10 +22,11 @@ fn main() {
         let mut st = engine::State::new();
         let pre = if think { "<think>\n" } else { "<think>\n\n</think>\n\n" };
         let mut lg = e.eval(&t.encode(&format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n{pre}")), &mut st, &mut |_, _, _| {});
+        let (mut clp, mut cn) = (0f64, 0usize); // E1-56: no-think answer confidence = geometric mean of max softmax prob over the answer tokens (incl. end token)
         let mut out = Vec::new(); let mut ended = false; let (mut probes, mut exited, mut lastp) = (0usize, false, 0usize);
         let mut snap = deer.map(|_| engine::Snap::of(&st));
         for _ in 0..(if think { tb.unwrap_or(mx) } else { mx }) {
-            let nx = greedy(&lg); if Some(nx) == eos { ended = true; break; }
+            let nx = greedy(&lg); if !think { clp += pmax(&lg).ln(); cn += 1; } if Some(nx) == eos { ended = true; break; }
             if let (Some(lam), Some(sn)) = (deer, snap.as_mut()) {
                 // E1-26b: Qwen3.6 thinks in numbered steps ("\n\n4.  **Verify..."), never "Wait" (0 probes in E1-26) -> transition point
                 // = a new step header with number >= 3 after a blank line (DEER's transition-point idea, adapted to this model's format)
@@ -58,7 +59,7 @@ fn main() {
         let full = txt(&out); let ans = if think { full.split_once("</think>").map(|x| x.1.to_string()).unwrap_or_default() } else { full };
         let ok = want.split('|').any(|w| ans.to_lowercase().contains(&w.to_lowercase()));
         n += 1; if ok { pass += 1; } ttot += out.len();
-        println!("{}{}{} [{} tok, {} probes] {q} -> {}", if ok { "PASS" } else { "FAIL" }, if forced { " [forced]" } else { "" }, if exited { " [deer]" } else { "" }, out.len(), probes, ans.replace('\n', " "));
+        println!("{}{}{} [{} tok, {} probes, conf {:.4}] {q} -> {}", if ok { "PASS" } else { "FAIL" }, if forced { " [forced]" } else { "" }, if exited { " [deer]" } else { "" }, out.len(), probes, (clp / cn.max(1) as f64).exp(), ans.replace('\n', " "));
     }
     println!("qa {pass}/{n} meantok {:.0} meank {:.2} ({:.0}s)", ttot as f64 / n.max(1) as f64, engine::KSUM.load(std::sync::atomic::Ordering::Relaxed) as f64 / engine::KCNT.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64, t0.elapsed().as_secs_f64());
 }
