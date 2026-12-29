@@ -20,3 +20,6 @@ regex-automata = { version = "=0.4.19", default-features = false, features = ["s
 
 [dev-dependencies]
 
+
+# standalone package: never part of a surrounding workspace (clean install anywhere)
+[workspace]
