@@ -111,6 +111,11 @@ impl Memory {
         let _ = self.db.execute(&format!("DELETE FROM croc_answer WHERE key='{k}'"));
         let _ = self.db.execute(&format!("INSERT INTO croc_answer VALUES('{k}','{}','{}','{}',{})", hex(answer.as_bytes()), hex(source.as_bytes()), hex(route.as_bytes()), now()));
     }
+    /// Every distinct user message of the conversation memory (for audits of what was learned from them).
+    pub fn user_texts(&mut self) -> Vec<String> {
+        let mut v: Vec<String> = self.rows(&format!("SELECT text FROM croc_turn WHERE role='{}'", hex(b"user"))).into_iter().filter_map(|r| r.first().map(|t| unhex(t))).collect();
+        v.sort(); v.dedup(); v
+    }
     fn rows(&mut self, sql: &str) -> Vec<Vec<String>> {
         match self.db.execute(sql) {
             Ok(ResultSet::Rows { rows, .. }) => rows.iter().map(|r| r.iter().map(|v| match v { Sql::Text(t) => t.to_string(), Sql::Integer(i) => i.to_string(), x => format!("{x:?}") }).collect()).collect(),

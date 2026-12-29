@@ -248,26 +248,21 @@ pub fn next_term(a: &[i128]) -> Option<i128> {
     next_recurrence(a).map(|x| x.1)
 }
 
-/// Minimal linear recurrence a_i = c_1 a_{i-1} + ... + c_r a_{i-r} (TC-007F item 3, rank reduction): the smallest r whose
-/// r x r Hankel system is nonsingular (RustedDuck's exact solver), fitted on the first 2r terms and confirmed on every
-/// further term; at least one term beyond the fit is required, so n >= 2r + 1 (the Hankel rank of the sequence, PNP-001
-/// STRUCTURAL:715: Hankel rank = size of the minimal linear representation). Returns (coefficients as numerators over a
-/// common denominator, next term); None if no r <= (n-1)/2 reproduces all terms or the next term is not an integer.
+/// Minimal linear recurrence a_i = c_1 a_{i-1} + ... + c_r a_{i-r} (TC-007F item 3), via the shared exact kernel
+/// `rustedduck::observable::ScalarRecurrence::fit` (Berlekamp-Massey over Q, every observation confirmed, n >= 2r + 1)
+/// and its reduced polynomial powering for the next index. The result is a hypothesis fitted to the given terms
+/// (RecurrenceOrigin::Fitted), not a certified transition system. Returns (coefficients, most recent first, as numerators
+/// over a common denominator, next term); None if no recurrence reproduces all terms or the next term is not an integer.
 pub fn next_recurrence(a: &[i128]) -> Option<((Vec<i128>, i128), i128)> {
-    let n = a.len();
-    for r in 1..=(n.saturating_sub(1)) / 2 {
-        let m: Vec<Vec<i128>> = (0..r).map(|i| (0..r).map(|j| a[r + i - 1 - j]).collect()).collect();
-        let rhs: Vec<i128> = (0..r).map(|i| a[r + i]).collect();
-        let mut work = 1 << 16;
-        let Some(x) = rustedduck::tensor::solve_exact_linear(&m, &rhs, &mut work) else { continue };
-        let pred = |i: usize, work: &mut usize| -> Option<(i128, i128)> { x.predict(&(0..r).map(|j| a[i - 1 - j]).collect::<Vec<_>>(), work) };
-        if (2 * r..n).all(|i| pred(i, &mut work).is_some_and(|(nu, de)| de != 0 && nu % de == 0 && nu / de == a[i])) {
-            let feats: Vec<i128> = (0..r).map(|j| a[n - 1 - j]).collect();
-            let (nu, de) = x.predict(&feats, &mut work)?;
-            return (de != 0 && nu % de == 0).then(|| ((x.numerators().to_vec(), x.denominator()), nu / de));
-        }
-    }
-    None
+    use rustedduck::observable::ScalarRecurrence;
+    let terms: Vec<(i128, i128)> = a.iter().map(|&x| (x, 1)).collect();
+    let (rec, _) = ScalarRecurrence::fit(&terms, 1 << 16)?;
+    let c = rec.coefficients(); // c[i] multiplies a_{n+i}: oldest first
+    let gcd = |mut x: i128, mut y: i128| { while y != 0 { (x, y) = (y, x % y); } x.abs() };
+    let den = c.iter().try_fold(1i128, |l, &(_, d)| l.checked_mul(d / gcd(l, d)))?;
+    let nums: Vec<i128> = c.iter().rev().map(|&(n, d)| n.checked_mul(den / d)).collect::<Option<_>>()?;
+    let ((nu, de), _) = rec.term(a.len() as u64, 1 << 16)?;
+    (de != 0 && nu % de == 0).then(|| ((nums, den), nu / de))
 }
 
 /// The polynomial formula behind next_term (index i = 1..n), if one reproduces all terms with fewer parameters than terms.
@@ -362,6 +357,9 @@ mod tests {
         assert_eq!(super::next_term(&[1, 1, 2, 3, 5]), Some(8)); // order 2: fit on four terms, one check
         assert_eq!(super::next_term(&[1, 1, 2, 3]), None, "four terms cannot confirm order 2");
         assert_eq!(super::next_term(&[3, 1, 4, 1, 5, 9, 2]), None, "no short recurrence");
+        // shape consumed by the SQL lowering: most recent coefficient first, common denominator
+        assert_eq!(super::next_recurrence(&[1, 3, 7, 15, 31]), Some(((vec![3, -2], 1), 63)));
+        assert_eq!(super::next_recurrence(&[64, 32, 16, 8, 4]), Some(((vec![1], 2), 2)));
     }
 
     #[test]

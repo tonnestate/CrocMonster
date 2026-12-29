@@ -215,6 +215,52 @@ impl Solver {
         let _ = self.cap.put_text(NEAR_INDEX, &idx[keep..].join("\u{1e}"), "crocformal-index", "confirmed skeletons");
     }
 
+    /// Semantic audit of the stored templates (TC-007G): agreement of formalizations, also on different numbers, does not
+    /// show that a template means what the request asks. Each indexed skeleton is instantiated (guarded slots with their
+    /// guard, the others with distinct primes) and judged by evidence independent of the formalizations:
+    /// `conflict` (the typed word composition gives a different unique value, or units are inconsistent, or the template
+    /// performs no operation), `not-a-quantity` (an explanation request), `independent` (the typed composition agrees),
+    /// `formalization-only` (no independent reading; usable, but its only evidence is agreement).
+    /// `texts`: further source requests (e.g. the conversation memory); their skeletons join the reword index.
+    pub fn audit(&mut self, texts: &[String]) -> Vec<(String, &'static str, String)> {
+        let idx = self.cap.get_text(NEAR_INDEX).map(|x| x.0).unwrap_or_default();
+        let mut sks: Vec<String> = idx.split('\u{1e}').filter(|c| !c.is_empty()).map(str::to_string).chain(texts.iter().map(|t| skeleton(t))).collect();
+        sks.sort(); sks.dedup();
+        let mut out = Vec::new();
+        for sk in sks.iter().map(String::as_str) {
+            let Some((payload, _)) = self.cap.get_text(sk) else { continue };
+            let (guards, tpl) = split_guards(&payload);
+            let mut primes = [3i128, 7, 11, 13, 17, 19, 23, 29, 31, 37].into_iter();
+            let mut slot = 0usize;
+            let text: String = sk.chars().map(|c| if c == '#' { let v = guards.iter().find(|(j, _)| *j == slot).map(|(_, q)| q.to_string()).unwrap_or_else(|| primes.next().unwrap_or(41).to_string()); slot += 1; v } else { c.to_string() }).collect();
+            let low = sk.to_lowercase();
+            let run = instantiate(tpl, &text).and_then(|p| { let v = crate::sqlexec::execute(&p)?.0; (p.eval().map(|x| x.0) == Some(v)).then_some((v, p)) });
+            let verdict = match &run {
+                None => "conflict",
+                Some((v, p)) => {
+                    let live = p.live();
+                    let ops = p.stmts.iter().enumerate().any(|(k, (_, e))| live.contains(&k) && (e.contains(['+', '*', '/', '^', '(', '[']) || e.trim_start_matches('-').contains('-')));
+                    if ["erkläre", "erklär", "beschreibe", "explain", "describe", "warum", "why"].iter().any(|w| low.starts_with(w) || low.contains(&format!(" {w} "))) { "not-a-quantity" }
+                    else if !ops || crate::units::check(&text, p) == crate::units::Verdict::Inconsistent { "conflict" }
+                    else { match crate::word::solve(&text) {
+                        crate::word::Outcome::Unique(w) if w.value == *v => "independent",
+                        crate::word::Outcome::Unique(_) => "conflict",
+                        crate::word::Outcome::Ambiguous(r) if !r.iter().any(|x| x.1 == *v) => "conflict",
+                        _ => "formalization-only" } }
+                }
+            };
+            out.push((sk.to_string(), verdict, format!("{text} -> {}", run.map_or("no value".into(), |(v, _)| v.to_string()))));
+        }
+        out
+    }
+
+    /// Retires a skeleton's template and its cosmetic form (kept, not deleted).
+    pub fn retire(&mut self, sk: &str, reason: &str) -> bool {
+        let a = self.cap.retire_one(sk, reason).unwrap_or(false);
+        let b = self.cap.retire_one(&format!("~{}", canon(sk)), reason).unwrap_or(false);
+        a || b
+    }
+
     pub fn answer(&mut self, text: &str, model: &mut dyn FnMut(&str) -> String) -> (Option<Q>, Source) {
         self.answer_checked(text, model, &mut |_, _| true)
     }
@@ -339,6 +385,24 @@ mod tests {
 
     /// Maintenance (TC-007G): retire stored templates that perform no operation (confirmed before the pool required one).
     /// CROC_CAP_AUDIT=<capability db> lists them; CROC_CAP_RETIRE=1 also retires them (the server must be stopped).
+    /// CROC_CAP_AUDIT=<capability db>: semantic audit of every indexed template; CROC_CAP_RETIRE=1 retires conflicts and
+    /// non-quantity templates (server stopped).
+    #[test]
+    #[ignore]
+    fn audit_semantics() {
+        let Ok(path) = std::env::var("CROC_CAP_AUDIT") else { return };
+        let mut s = Solver::open(&path).unwrap();
+        let texts = std::env::var("CROC_CAP_TEXTS").ok().and_then(|d| crate::memory::Memory::open(&d).ok()).map(|mut m| m.user_texts()).unwrap_or_default();
+        let rows = s.audit(&texts);
+        eprintln!("templates stored: {}, audited (source text known): {}, source texts: {}", s.cap.count("crocformal"), rows.len(), texts.len());
+        let mut n = std::collections::BTreeMap::new();
+        for (sk, v, ex) in &rows { *n.entry(*v).or_insert(0) += 1; if *v != "independent" && *v != "formalization-only" { eprintln!("{v}: {sk} | {ex}"); } }
+        eprintln!("audit: {n:?} of {}", rows.len());
+        if std::env::var("CROC_CAP_RETIRE").as_deref() == Ok("1") {
+            for (sk, v, _) in rows.iter().filter(|r| r.1 == "conflict" || r.1 == "not-a-quantity") { eprintln!("retired {}: {sk}", s.retire(sk, &format!("semantic audit {v}"))); }
+        }
+    }
+
     #[test]
     #[ignore]
     fn audit_templates_without_operation() {

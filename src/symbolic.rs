@@ -188,12 +188,31 @@ impl Capabilities {
         Ok(class)
     }
 
+    /// Number of stored text capabilities of one domain.
+    pub fn count(&mut self, domain: &str) -> usize {
+        match self.db.execute(&format!("SELECT class FROM croc_capability WHERE domain='{domain}'")) { Ok(rustedduck::database::ResultSet::Rows { rows, .. }) => rows.len(), _ => 0 }
+    }
+
     /// Number of stored capabilities per domain (knowledge hierarchy report).
     pub fn domains(&mut self) -> Vec<(String, usize)> {
         let Ok(rustedduck::database::ResultSet::Rows { rows, .. }) = self.db.execute("SELECT domain FROM croc_capability") else { return vec![] };
         let mut m = std::collections::BTreeMap::new();
         for r in rows { if let Some(rustedduck::database::Value::Text(d)) = r.first() { *m.entry(d.to_string()).or_insert(0) += 1; } }
         m.into_iter().collect()
+    }
+
+    /// Retires one text capability (by its class text), kept as in `retire_text`. False if it is not stored.
+    pub fn retire_one(&mut self, class_text: &str, reason: &str) -> Result<bool, String> {
+        if !plain(reason) { return Err("text outside the allowed character set".into()); }
+        let class = blake3::hash(class_text.as_bytes()).to_hex().to_string();
+        let e = |r: Result<_, rustedduck::database::DatabaseError>| r.map(|_| ()).map_err(|x| format!("{x:?}"));
+        let Ok(rustedduck::database::ResultSet::Rows { rows, .. }) = self.db.execute(&format!("SELECT formula, evidence FROM croc_capability WHERE class='{class}'")) else { return Ok(false) };
+        let [r] = rows.as_slice() else { return Ok(false) };
+        let [rustedduck::database::Value::Text(f), rustedduck::database::Value::Text(ev)] = r.as_slice() else { return Ok(false) };
+        let (f, ev) = (f.to_string(), ev.to_string());
+        e(self.db.execute(&format!("DELETE FROM croc_capability WHERE class='{class}'")))?;
+        e(self.db.execute(&format!("INSERT INTO croc_capability VALUES('{class}-retired','{f}','retired','{ev}; retired: {reason}')")))?;
+        Ok(true)
     }
 
     /// Retires every text capability of `domain` whose payload fails `keep`: the row is kept unchanged under the class
