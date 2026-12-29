@@ -23,7 +23,7 @@ pub unsafe fn hsum8(x: std::arch::x86_64::__m256) -> f32 {
 /// One row x NC columns. x: row blocks (nb x 98 B), ys[c]: column c (nb x 292 B). grid: iq3xxs_grid, signs: keven_signs_q2xs.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-pub unsafe fn iq3_multi<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC], grid: &[u32; 256], signs: &[u64; 128]) {
+unsafe fn iq3_multi_avx2<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC], grid: &[u32; 256], signs: &[u64; 128]) {
     use std::arch::x86_64::*;
     let mut acc = [_mm256_setzero_ps(); NC];
     for i in 0..nb {
@@ -66,7 +66,7 @@ static Q6_SHUF: [[u8; 16]; 8] = { let mut t = [[0u8; 16]; 8]; let mut i = 0; whi
 /// Q6_K x Q8_K, one row x NC columns, per-lane integer sums and float sequence of mainline ggml_vec_dot_q6_K_q8_K (AVX2).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-pub unsafe fn q6k_multi<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC]) {
+unsafe fn q6k_multi_avx2<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC]) {
     use std::arch::x86_64::*;
     let (m3, m15) = (_mm256_set1_epi8(3), _mm256_set1_epi8(15));
     let mut acc = [_mm256_setzero_ps(); NC];
@@ -111,7 +111,7 @@ pub unsafe fn q6k_multi<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u
 /// IQ2_S x Q8_K, one row x NC columns, same per-lane integer sums and float sequence as mainline ggml_vec_dot_iq2_s_q8_K (AVX2).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-pub unsafe fn iq2s_multi<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC], grid: &[u64; 1024]) {
+unsafe fn iq2s_multi_avx2<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC], grid: &[u64; 1024]) {
     use std::arch::x86_64::*;
     let mask1 = _mm256_set_epi8(3,3,3,3,3,3,3,3, 2,2,2,2,2,2,2,2, 1,1,1,1,1,1,1,1, 0,0,0,0,0,0,0,0);
     let mask2 = _mm256_set_epi8(-128,64,32,16,8,4,2,1, -128,64,32,16,8,4,2,1, -128,64,32,16,8,4,2,1, -128,64,32,16,8,4,2,1);
@@ -183,7 +183,7 @@ pub fn iq3s_scalar(nb: usize, x: *const u8, y: *const u8, grid: &[u32; 512]) -> 
 /// IQ3_S x Q8_K, one row x NC columns; same integer block sums and float order as iq3s_scalar (bit-identical).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-pub unsafe fn iq3s_multi<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC], grid: &[u32; 512]) {
+unsafe fn iq3s_multi_avx2<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC], grid: &[u32; 512]) {
     use std::arch::x86_64::*;
     let mut sumf = [0f32; NC];
     for i in 0..nb {
@@ -223,7 +223,7 @@ pub fn q80(x: &[f32]) -> Vec<u8> {
     for (b, o) in x.chunks(32).zip(out.chunks_mut(Q80B)) {
         let amax = b.iter().fold(0f32, |a, v| a.max(v.abs()));
         let d = amax / 127.0; let id = if d != 0.0 { 1.0 / d } else { 0.0 };
-        let h: u16 = unsafe { use std::arch::x86_64::*; _mm_extract_epi16::<0>(_mm_cvtps_ph::<0>(_mm_set_ss(d))) as u16 };
+        let h: u16 = f16_bits(d);
         o[..2].copy_from_slice(&h.to_le_bytes());
         for j in 0..32 { o[2 + j] = ((b[j] * id).round() as i32) as i8 as u8; }
     }
@@ -243,7 +243,7 @@ pub fn q80_scalar(nb: usize, x: *const u8, y: *const u8) -> f32 {
 /// hsum_float_8 at the end, F16C scales. Mathematically equal to q80_scalar; bit-identical to llama.cpp's AVX2 build, not to the generic reference.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub unsafe fn q80_multi_v<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC]) {
+unsafe fn q80_multi_v_avx2<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC]) {
     use std::arch::x86_64::*;
     let mut acc = [_mm256_setzero_ps(); NC];
     let ones = _mm256_set1_epi16(1);
@@ -267,7 +267,7 @@ pub unsafe fn q80_multi_v<const NC: usize>(nb: usize, x: *const u8, ys: &[*const
 /// same integer sums and float order as q80_scalar (bit-identical), AVX2 integer part
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-pub unsafe fn q80_multi<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC]) {
+unsafe fn q80_multi_avx2<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC]) {
     use std::arch::x86_64::*;
     let mut sumf = [0f32; NC];
     let ones = _mm256_set1_epi16(1);
@@ -284,4 +284,236 @@ pub unsafe fn q80_multi<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u
         }
     }
     *out = sumf;
+}
+
+// ---- TC-007E: SSE2-compatible kernels, selected at run time (AVX2+FMA+F16C detected, ENG_SSE2=1 forces them) ----
+// Each one emulates the 8 i32 lanes of its AVX2 kernel: saturating maddubs, madd, the same lane-wise FMA (f32::mul_add is
+// correctly rounded, like vfmadd) and the same horizontal sum order, so the results are bit-identical (tests below).
+
+/// AVX2+FMA+F16C usable and not disabled by ENG_SSE2=1.
+pub fn avx2() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        { std::env::var("ENG_SSE2").as_deref() != Ok("1") && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c") }
+        #[cfg(not(target_arch = "x86_64"))]
+        { false }
+    })
+}
+/// f32 -> f16 bits, round to nearest even (as vcvtps2ph with imm 0)
+pub fn f16_bits(x: f32) -> u16 {
+    let b = x.to_bits(); let s = ((b >> 16) & 0x8000) as u16; let a = b & 0x7fff_ffff;
+    if a > 0x7f80_0000 { return s | 0x7e00 | ((a >> 13) & 0x3ff) as u16; }
+    if a >= 0x477f_f000 { return s | 0x7c00; }
+    if a < 0x3880_0000 { return s | (f32::from_bits(a) / 5.960464477539063e-08).round_ties_even() as u16; }
+    let m = a + 0x0fff + ((a >> 13) & 1);
+    s | ((m >> 13) - (112 << 10)) as u16
+}
+#[inline(always)]
+fn sgn8(q: i8, s: i8) -> i8 { if s < 0 { q.wrapping_neg() } else if s == 0 { 0 } else { q } }
+/// madd_epi16(maddubs_epi16(a, b), m) on one 32-byte vector: 8 i32 lanes
+#[inline(always)]
+fn mm(a: &[u8; 32], b: &[i8; 32], m: &[i16; 16]) -> [i32; 8] {
+    std::array::from_fn(|l| (0..2).fold(0i32, |acc, h| { let k = 4 * l + 2 * h;
+        let p = (a[k] as i32 * b[k] as i32 + a[k + 1] as i32 * b[k + 1] as i32).clamp(-32768, 32767);
+        acc.wrapping_add(p * m[2 * l + h] as i32) }))
+}
+#[inline(always)]
+fn hsum8s(a: &[f32; 8]) -> f32 { let r = [a[4] + a[0], a[5] + a[1], a[6] + a[2], a[7] + a[3]]; (r[0] + r[2]) + (r[1] + r[3]) }
+#[inline(always)]
+unsafe fn ld32(p: *const u8) -> [u8; 32] { std::ptr::read_unaligned(p as *const [u8; 32]) }
+#[inline(always)]
+fn i8s(a: [u8; 32]) -> [i8; 32] { a.map(|v| v as i8) }
+fn bytes4(v: [u64; 4]) -> [u8; 32] { let mut o = [0u8; 32]; for k in 0..4 { o[8 * k..8 * k + 8].copy_from_slice(&v[k].to_le_bytes()); } o }
+
+unsafe fn iq3_multi_s<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC], grid: &[u32; 256], signs: &[u64; 128]) {
+    let mut acc = [[0f32; 8]; NC];
+    for i in 0..nb {
+        let xb = x.add(i * IQ3B);
+        let dx = f16(u16::from_le_bytes([*xb, *xb.add(1)]));
+        let q3 = xb.add(2); let gas = xb.add(2 + 64);
+        let mut sum = [[0i32; 8]; NC];
+        for ib in 0..4 {
+            let q = q3.add(16 * ib);
+            let gv = |o: usize| { let mut b = [0u8; 32]; for k in 0..8 { b[4 * k..4 * k + 4].copy_from_slice(&grid[*q.add(o + k) as usize].to_le_bytes()); } b };
+            let (q2_1, q2_2) = (gv(0), gv(8));
+            let a0 = u32::from_le_bytes(std::ptr::read_unaligned(gas.add(8 * ib) as *const [u8; 4]));
+            let a1 = u32::from_le_bytes(std::ptr::read_unaligned(gas.add(8 * ib + 4) as *const [u8; 4]));
+            let sv = |a: u32| i8s(bytes4([0, 7, 14, 21].map(|sh| signs[((a >> sh) & 127) as usize])));
+            let (s2_1, s2_2) = (sv(a0), sv(a1));
+            let (m1, m2) = ([(2 * (a0 >> 28) + 1) as i16; 16], [(2 * (a1 >> 28) + 1) as i16; 16]);
+            for c in 0..NC {
+                let q8 = ys[c].add(i * Q8KB + 4 + 64 * ib);
+                let (y1, y2) = (i8s(ld32(q8)), i8s(ld32(q8.add(32))));
+                let p1 = mm(&q2_1, &std::array::from_fn(|k| sgn8(y1[k], s2_1[k])), &m1);
+                let p2 = mm(&q2_2, &std::array::from_fn(|k| sgn8(y2[k], s2_2[k])), &m2);
+                for l in 0..8 { sum[c][l] = sum[c][l].wrapping_add(p1[l].wrapping_add(p2[l])); }
+            }
+        }
+        for c in 0..NC {
+            let d = dx * std::ptr::read_unaligned(ys[c].add(i * Q8KB) as *const f32);
+            for l in 0..8 { acc[c][l] = d.mul_add(sum[c][l] as f32, acc[c][l]); }
+        }
+    }
+    for c in 0..NC { out[c] = 0.25 * hsum8s(&acc[c]); }
+}
+
+unsafe fn q6k_multi_s<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC]) {
+    let mut acc = [[0f32; 8]; NC];
+    for i in 0..nb {
+        let xb = x.add(i * 210);
+        let dx = f16(u16::from_le_bytes([*xb.add(208), *xb.add(209)]));
+        let scales: [i8; 16] = std::ptr::read_unaligned(xb.add(192) as *const [i8; 16]);
+        let mut sumi = [[0i32; 8]; NC];
+        for j in 0..2 {
+            let (b1, b2, bh) = (ld32(xb.add(64 * j)), ld32(xb.add(64 * j + 32)), ld32(xb.add(128 + 32 * j)));
+            let q: [[u8; 32]; 4] = [std::array::from_fn(|k| (b1[k] & 15) | ((bh[k] & 3) << 4)), std::array::from_fn(|k| (b2[k] & 15) | ((bh[k] & 12) << 2)),
+                                    std::array::from_fn(|k| (b1[k] >> 4) | (bh[k] & 48)), std::array::from_fn(|k| (b2[k] >> 4) | ((bh[k] & 192) >> 2))];
+            let sc: [[i16; 16]; 4] = std::array::from_fn(|k| { let is = 4 * j + k; std::array::from_fn(|b| scales[2 * is + b / 8] as i16) });
+            for c in 0..NC {
+                let q8 = ys[c].add(i * Q8KB + 4 + 128 * j);
+                for k in 0..4 { let p = mm(&q[k], &i8s(ld32(q8.add(32 * k))), &sc[k]); for l in 0..8 { sumi[c][l] = sumi[c][l].wrapping_add(p[l]); } }
+            }
+        }
+        for c in 0..NC {
+            let yb = ys[c].add(i * Q8KB);
+            let bs: [i16; 16] = std::ptr::read_unaligned(yb.add(4 + 256) as *const [i16; 16]);
+            let d = std::ptr::read_unaligned(yb as *const f32) * dx;
+            for l in 0..8 {
+                let sub = (bs[2 * l] as i32 * scales[2 * l] as i32).wrapping_add(bs[2 * l + 1] as i32 * scales[2 * l + 1] as i32).wrapping_shl(5);
+                acc[c][l] = d.mul_add(sumi[c][l].wrapping_sub(sub) as f32, acc[c][l]);
+            }
+        }
+    }
+    for c in 0..NC { out[c] = hsum8s(&acc[c]); }
+}
+
+unsafe fn iq2s_multi_s<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC], grid: &[u64; 1024]) {
+    let mut acc = [[0f32; 8]; NC];
+    for i in 0..nb {
+        let xb = x.add(i * 82);
+        let dx = f16(u16::from_le_bytes([*xb, *xb.add(1)]));
+        let qs0 = xb.add(2); let sg = xb.add(2 + 32); let qh = xb.add(2 + 64); let scb = xb.add(2 + 72);
+        let mut sum = [[0i32; 8]; NC];
+        for ib in (0..8).step_by(2) {
+            let qs = qs0.add(4 * ib);
+            let gi = |k: usize, h: u8, sh: u32| grid[(*qs.add(k) as usize) | ((((h as u32) << sh) & 0x300) as usize)];
+            let (h0, h1) = (*qh.add(ib), *qh.add(ib + 1));
+            let q2_1 = bytes4([gi(0, h0, 8), gi(1, h0, 6), gi(2, h0, 4), gi(3, h0, 2)]);
+            let q2_2 = bytes4([gi(4, h1, 8), gi(5, h1, 6), gi(6, h1, 4), gi(7, h1, 2)]);
+            let sgn = |k: usize| u16::from_le_bytes([*sg.add(2 * (2 * ib + k)), *sg.add(2 * (2 * ib + k) + 1)]) as u32;
+            let neg = |v: u32| -> [bool; 32] { std::array::from_fn(|b| (v >> (8 * (b / 8 % 4)) >> (b % 8)) & 1 == 1) };
+            let (n1, n2) = (neg(sgn(0) | (sgn(1) << 16)), neg(sgn(2) | (sgn(3) << 16)));
+            let scv = |b: usize| { let v = *scb.add(b / 2); (2 * (if b % 2 == 0 { v & 15 } else { v >> 4 }) + 1) as i16 };
+            let sc1: [i16; 16] = std::array::from_fn(|k| scv(2 * ib + k / 8));
+            let sc2: [i16; 16] = std::array::from_fn(|k| scv(2 * ib + 2 + k / 8));
+            for c in 0..NC {
+                let q8 = ys[c].add(i * Q8KB + 4 + 32 * ib);
+                let (y1, y2) = (i8s(ld32(q8)), i8s(ld32(q8.add(32))));
+                let p1 = mm(&q2_1, &std::array::from_fn(|k| if n1[k] { y1[k].wrapping_neg() } else { y1[k] }), &sc1);
+                let p2 = mm(&q2_2, &std::array::from_fn(|k| if n2[k] { y2[k].wrapping_neg() } else { y2[k] }), &sc2);
+                for l in 0..8 { sum[c][l] = sum[c][l].wrapping_add(p1[l].wrapping_add(p2[l])); }
+            }
+        }
+        for c in 0..NC {
+            let d = dx * std::ptr::read_unaligned(ys[c].add(i * Q8KB) as *const f32);
+            for l in 0..8 { acc[c][l] = d.mul_add(sum[c][l] as f32, acc[c][l]); }
+        }
+    }
+    for c in 0..NC { out[c] = 0.125 * hsum8s(&acc[c]); }
+}
+
+unsafe fn q80_multi_v_s<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC]) {
+    let mut acc = [[0f32; 8]; NC];
+    let ones = [1i16; 16];
+    for i in 0..nb {
+        let xb = x.add(i * Q80B); let dx = f16(u16::from_le_bytes([*xb, *xb.add(1)]));
+        let w = i8s(ld32(xb.add(2))); let aw: [u8; 32] = w.map(|v| v.wrapping_abs() as u8);
+        for c in 0..NC {
+            let yb = ys[c].add(i * Q80B); let y = i8s(ld32(yb.add(2)));
+            let v = mm(&aw, &std::array::from_fn(|k| sgn8(y[k], w[k])), &ones);
+            let d = dx * f16(u16::from_le_bytes([*yb, *yb.add(1)]));
+            for l in 0..8 { acc[c][l] = d.mul_add(v[l] as f32, acc[c][l]); }
+        }
+    }
+    for c in 0..NC { out[c] = hsum8s(&acc[c]); }
+}
+
+macro_rules! dispatch {
+    ($name:ident, $avx:ident, $s:expr, ($($a:ident: $t:ty),*)) => {
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe fn $name<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u8; NC], out: &mut [f32; NC] $(, $a: $t)*) {
+            #[cfg(target_arch = "x86_64")]
+            if avx2() { return $avx::<NC>(nb, x, ys, out $(, $a)*); }
+            $s(nb, x, ys, out $(, $a)*)
+        }
+    };
+}
+dispatch!(iq3_multi, iq3_multi_avx2, iq3_multi_s::<NC>, (grid: &[u32; 256], signs: &[u64; 128]));
+dispatch!(q6k_multi, q6k_multi_avx2, q6k_multi_s::<NC>, ());
+dispatch!(iq2s_multi, iq2s_multi_avx2, iq2s_multi_s::<NC>, (grid: &[u64; 1024]));
+dispatch!(iq3s_multi, iq3s_multi_avx2, |nb, x, ys: &[*const u8; NC], out: &mut [f32; NC], g| { for c in 0..NC { out[c] = iq3s_scalar(nb, x, ys[c], g); } }, (grid: &[u32; 512]));
+dispatch!(q80_multi, q80_multi_avx2, |nb, x, ys: &[*const u8; NC], out: &mut [f32; NC]| { for c in 0..NC { out[c] = q80_scalar(nb, x, ys[c]); } }, ());
+dispatch!(q80_multi_v, q80_multi_v_avx2, q80_multi_v_s::<NC>, ());
+
+#[cfg(test)]
+mod sse2_tests {
+    use super::*;
+    struct R(u64);
+    impl R { fn b(&mut self) -> u8 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; (self.0 >> 24) as u8 } }
+    fn q8k(r: &mut R, nb: usize) -> Vec<u8> {
+        let mut y = vec![0u8; nb * Q8KB];
+        for b in 0..nb { let o = &mut y[b * Q8KB..][..Q8KB]; o[..4].copy_from_slice(&(0.01f32 + r.b() as f32 * 1e-4).to_le_bytes());
+            let q: Vec<i8> = (0..256).map(|_| (r.b() % 255) as i8).map(|v| v.max(-127)).collect();
+            for j in 0..256 { o[4 + j] = q[j] as u8; }
+            for j in 0..16 { let s: i32 = q[16 * j..16 * j + 16].iter().map(|&v| v as i32).sum(); o[260 + 2 * j..262 + 2 * j].copy_from_slice(&(s as i16).to_le_bytes()); } }
+        y
+    }
+    fn blocks(r: &mut R, nb: usize, size: usize, d_at: usize) -> Vec<u8> {
+        let mut x: Vec<u8> = (0..nb * size).map(|_| r.b()).collect();
+        for b in 0..nb { let h = 0x2000u16 + (r.b() as u16) * 16; x[b * size + d_at..b * size + d_at + 2].copy_from_slice(&h.to_le_bytes()); }
+        x
+    }
+    #[test]
+    fn scalar_kernels_are_bit_identical_to_avx2() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c")) { return; }
+        let mut r = R(0x9e3779b97f4a7c15);
+        let g3: Vec<u32> = (0..256).map(|i| super::super::iqtables::IQ3XXS_GRID[i]).collect(); let g3: [u32; 256] = g3.try_into().unwrap();
+        let ks = &super::super::iqtables::KSIGNS_IQ2XS;
+        let sg: [u64; 128] = std::array::from_fn(|k| (0..8).fold(0u64, |a, j| a | (if (ks[k] >> j) & 1 == 1 { 0xFFu64 } else { 0x01 }) << (8 * j)));
+        for trial in 0..20 {
+            let nb = 1 + trial % 4;
+            let ys: Vec<Vec<u8>> = (0..4).map(|_| q8k(&mut r, nb)).collect(); let yp: [*const u8; 4] = std::array::from_fn(|c| ys[c].as_ptr());
+            let (mut a, mut b) = ([0f32; 4], [0f32; 4]);
+            let x = blocks(&mut r, nb, IQ3B, 0);
+            unsafe { iq3_multi_avx2::<4>(nb, x.as_ptr(), &yp, &mut a, &g3, &sg); iq3_multi_s::<4>(nb, x.as_ptr(), &yp, &mut b, &g3, &sg); }
+            assert!(a.iter().all(|v| v.is_finite() && *v != 0.0), "non-trivial {a:?}"); assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "iq3_xxs");
+            let x = blocks(&mut r, nb, 210, 208);
+            unsafe { q6k_multi_avx2::<4>(nb, x.as_ptr(), &yp, &mut a); q6k_multi_s::<4>(nb, x.as_ptr(), &yp, &mut b); }
+            assert!(a.iter().all(|v| v.is_finite() && *v != 0.0), "non-trivial {a:?}"); assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "q6_K");
+            let x = blocks(&mut r, nb, 82, 0);
+            unsafe { iq2s_multi_avx2::<4>(nb, x.as_ptr(), &yp, &mut a, &super::super::iqtables::IQ2S_GRID); iq2s_multi_s::<4>(nb, x.as_ptr(), &yp, &mut b, &super::super::iqtables::IQ2S_GRID); }
+            assert!(a.iter().all(|v| v.is_finite() && *v != 0.0), "non-trivial {a:?}"); assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "iq2_s");
+            let x = blocks(&mut r, nb, IQ3SB, 0);
+            unsafe { iq3s_multi_avx2::<4>(nb, x.as_ptr(), &yp, &mut a, &super::super::iqtables::IQ3S_GRID); }
+            for c in 0..4 { assert_eq!(a[c].to_bits(), iq3s_scalar(nb, x.as_ptr(), yp[c], &super::super::iqtables::IQ3S_GRID).to_bits(), "iq3_s"); }
+            let n0 = 32 * 8 * nb; let xf: Vec<f32> = (0..n0).map(|_| r.b() as f32 - 128.0).collect();
+            let xq = q80(&xf); let yq: Vec<Vec<u8>> = (0..4).map(|_| { let v: Vec<f32> = (0..n0).map(|_| (r.b() as f32 - 128.0) * 0.37).collect(); q80(&v) }).collect();
+            let yp8: [*const u8; 4] = std::array::from_fn(|c| yq[c].as_ptr());
+            unsafe { q80_multi_v_avx2::<4>(n0 / 32, xq.as_ptr(), &yp8, &mut a); q80_multi_v_s::<4>(n0 / 32, xq.as_ptr(), &yp8, &mut b); }
+            assert!(a.iter().all(|v| v.is_finite() && *v != 0.0), "non-trivial {a:?}"); assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "q8_0 mainline order");
+            unsafe { q80_multi_avx2::<4>(n0 / 32, xq.as_ptr(), &yp8, &mut a); }
+            for c in 0..4 { assert_eq!(a[c].to_bits(), q80_scalar(n0 / 32, xq.as_ptr(), yp8[c]).to_bits(), "q8_0 reference order"); }
+        }
+    }
+    #[test]
+    fn f16_bits_matches_f16c() {
+        if !is_x86_feature_detected!("f16c") { return; }
+        let mut r = R(7);
+        for i in 0..200_000u32 {
+            let x = if i < 100_000 { f32::from_bits((r.b() as u32) << 24 | (r.b() as u32) << 16 | (r.b() as u32) << 8 | r.b() as u32) } else { f32::from_bits(0x3300_0000 + i * 4099) };
+            let h = unsafe { use std::arch::x86_64::*; _mm_extract_epi16::<0>(_mm_cvtps_ph::<0>(_mm_set_ss(x))) as u16 };
+            assert_eq!(f16_bits(x), h, "{x:e} {:08x}", x.to_bits());
+        }
+    }
 }

@@ -62,7 +62,7 @@ fn q8k(x: &[f32]) -> Vec<u8> {
     out
 }
 
-fn iq4xs_dot(nb: usize, x: *const u8, y: *const u8) -> f32 { static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); if !*S.get_or_init(|| std::env::var_os("ENG_IQ4S").is_some()) { unsafe { iq4xs_avx2(nb, x, y) } } else { iq4xs_scalar(nb, x, y) } }
+fn iq4xs_dot(nb: usize, x: *const u8, y: *const u8) -> f32 { static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); if !*S.get_or_init(|| std::env::var_os("ENG_IQ4S").is_some()) && vdot::avx2() { unsafe { iq4xs_avx2(nb, x, y) } } else { iq4xs_scalar(nb, x, y) } }
 
 /// E1-19: integer sub-block sums by pshufb lookup + maddubs (exact), float accumulation in the scalar order -> bit-identical.
 #[target_feature(enable = "avx2")]
@@ -110,8 +110,19 @@ fn deq_iq4_row(row: *const u8, n: usize, y: &mut [f32]) { unsafe { for b in 0..n
 pub static DT_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0); pub static DT_SKIP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 // E1-48: o += a * dequant(IQ4_XS row of len o.len()); per 32-sub-block the 16 values a*(dl*kv[i]) are formed once and gathered
 // with two vpermps + blend. Same f32 products and adds as the scalar a*(dl*kv) loop -> bitwise identical.
+/// TC-007E SSE2 path: the same products a * (dl * kv) and adds, in scalar form
+unsafe fn axpy_iq4(row: *const u8, a: f32, o: &mut [f32]) {
+    if vdot::avx2() { return axpy_iq4_avx2(row, a, o); }
+    let kvf: [f32; 16] = std::array::from_fn(|i| KV_IQ4[i] as f32);
+    for b in 0..o.len() / 256 { let xb = row.add(b * 136); let dd = vdot::f16(u16::from_le_bytes([*xb, *xb.add(1)]));
+        let mut h = u16::from_le_bytes([*xb.add(2), *xb.add(3)]) as u32; let sl = xb.add(4); let mut qs = xb.add(8); let mut ob = b * 256;
+        for ib2 in 0..4 { let ls = [(*sl.add(ib2) as u32 & 0xf) | ((h << 4) & 0x30), (*sl.add(ib2) as u32 >> 4) | ((h << 2) & 0x30)]; h >>= 4;
+            for l in ls { let vd = dd * (l as i32 - 32) as f32;
+                for j in 0..16 { let q = *qs.add(j); o[ob + j] += a * (vd * kvf[(q & 15) as usize]); o[ob + 16 + j] += a * (vd * kvf[(q >> 4) as usize]); }
+                qs = qs.add(16); ob += 32; } } }
+}
 #[target_feature(enable = "avx2,fma")]
-unsafe fn axpy_iq4(row: *const u8, a: f32, o: &mut [f32]) { use std::arch::x86_64::*;
+unsafe fn axpy_iq4_avx2(row: *const u8, a: f32, o: &mut [f32]) { use std::arch::x86_64::*;
     let kvf: [f32; 16] = std::array::from_fn(|i| KV_IQ4[i] as f32); let (klo, khi) = (_mm256_loadu_ps(kvf.as_ptr()), _mm256_loadu_ps(kvf.as_ptr().add(8)));
     let va = _mm256_set1_ps(a); let m4 = _mm256_set1_epi32(0xf); let op = o.as_mut_ptr();
     for b in 0..o.len() / 256 { let xb = row.add(b * 136); let dd = vdot::f16(u16::from_le_bytes([*xb, *xb.add(1)]));
@@ -193,8 +204,19 @@ fn rms(x: &[f32], w: &[f32]) -> Vec<f32> {
 }
 fn l2(x: &mut [f32]) { let s: f64 = x.iter().map(|&v| (v * v) as f64).sum(); let sc = 1.0 / (s as f32).sqrt().max(EPS); x.iter_mut().for_each(|v| *v *= sc); }
 /// ggml_vec_dot_f32, AVX2 path (vec.cpp:11, simd-mappings.h GGML_F32x8_REDUCE): 4 x 8-lane FMA accumulators, pairwise reduce, hadd, scalar tail
-#[target_feature(enable = "avx2,fma")]
 unsafe fn dotg(x: &[f32], y: &[f32]) -> f32 {
+    if vdot::avx2() { return dotg_avx2(x, y); }
+    // TC-007E SSE2 path: the 4 x 8 lane FMA accumulators and the reduction order of dotg_avx2 (bit-identical)
+    let n = x.len(); let np = n & !31; let mut s = [[0f32; 8]; 4];
+    let mut i = 0; while i < np { for j in 0..4 { for l in 0..8 { s[j][l] = x[i + 8 * j + l].mul_add(y[i + 8 * j + l], s[j][l]); } } i += 32; }
+    let s0: [f32; 8] = std::array::from_fn(|l| (s[0][l] + s[2][l]) + (s[1][l] + s[3][l]));
+    let t: [f32; 4] = std::array::from_fn(|l| s0[l] + s0[l + 4]);
+    let mut r = (t[0] + t[1]) + (t[2] + t[3]);
+    for i in np..n { r = x[i].mul_add(y[i], r); }
+    r
+}
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dotg_avx2(x: &[f32], y: &[f32]) -> f32 {
     use std::arch::x86_64::*;
     let n = x.len(); let np = n & !31; let mut s = [_mm256_setzero_ps(); 4];
     let mut i = 0; while i < np { for j in 0..4 { s[j] = _mm256_fmadd_ps(_mm256_loadu_ps(x.as_ptr().add(i + 8 * j)), _mm256_loadu_ps(y.as_ptr().add(i + 8 * j)), s[j]); } i += 32; }
@@ -205,8 +227,12 @@ unsafe fn dotg(x: &[f32], y: &[f32]) -> f32 {
     r
 }
 /// ggml_vec_mad_f32 (vec.h): y += x * v with fused multiply-add, 8 lanes
-#[target_feature(enable = "avx2,fma")]
 unsafe fn madg(y: &mut [f32], x: &[f32], v: f32) {
+    if vdot::avx2() { return madg_avx2(y, x, v); }
+    for i in 0..y.len() { y[i] = x[i].mul_add(v, y[i]); } // lane-wise FMA = madg_avx2
+}
+#[target_feature(enable = "avx2,fma")]
+unsafe fn madg_avx2(y: &mut [f32], x: &[f32], v: f32) {
     use std::arch::x86_64::*;
     let n = y.len(); let np = n & !7; let vv = _mm256_set1_ps(v);
     let mut i = 0; while i < np { let p = y.as_mut_ptr().add(i); _mm256_storeu_ps(p, _mm256_fmadd_ps(_mm256_loadu_ps(x.as_ptr().add(i)), vv, _mm256_loadu_ps(p))); i += 8; }

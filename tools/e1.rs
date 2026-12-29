@@ -24,11 +24,6 @@ pub struct Llm { e: engine::Engine, t: tok::Tok, st: engine::State, lg: Vec<f32>
 impl Llm {
     /// `lib`, `n_ctx`, `batch` are ignored (llama reference arguments); threads come from the engine's own settings.
     pub fn load(_lib: &str, model: &str, _n_ctx: i32, _threads: i32, _batch: i32) -> Result<Llm, String> {
-        // E1 kernels use AVX2/FMA/F16C (tools/engine.rs, tools/vdot.rs); without them the engine is refused instead of faulting.
-        #[cfg(target_arch = "x86_64")]
-        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c")) {
-            return Err("E1 needs a CPU with AVX2, FMA and F16C; the deterministic routes run without the model".into());
-        }
         let t = tok::Tok::load(model);
         let eog = [t.eos].into_iter().chain(t.id("<|im_end|>")).chain(t.id("<|endoftext|>")).collect();
         // decoded token pieces in one buffer with offsets: one allocation instead of one per vocabulary entry
