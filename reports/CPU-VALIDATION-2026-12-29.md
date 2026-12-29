@@ -35,7 +35,7 @@ Die Rohdaten liegen in [`cpu_validation_2026-12-29/`](cpu_validation_2026-12-29/
 | 10 Token/s, Ausbaustufe 20 Token/s (E1-Audit §3; 10 Token/s gelten dort als Untergrenze der Speicherbandbreite) | 1,77 Token/s im Median | **nicht erreicht** [M] |
 | Schwere Fragen 30/30 mit Denkbudget (E1-Bericht) | 29/30 nach strenger Regel, 30/30 sachlich | **im Wesentlichen erreicht** [M] |
 | Keine falsch-sichere Antwort (E1-57) | sachlich 0; nach strenger Regel 1 (Bewertungsartefakt) | **erreicht** [M] |
-| Einmal geprüfte Aufgabenklasse in etwa 1 ms statt etwa 190 s (E1-53) | in diesem Lauf nicht genutzt, der Fähigkeitsspeicher der Instanz ist leer; früher < 0,01 CPU-s je Wiederholung | **nicht erneut geprüft** [D] |
+| Einmal geprüfte Aufgabenklasse in etwa 1 ms statt etwa 190 s (E1-53) | in diesem Lauf nicht genutzt: der Speicher enthält 44 geprüfte Vorlagen, aber keine passt zu diesen Fragen, und normale Anfragen erreichten den Rechenweg nicht (Korrektur 29.12.: die Angabe „leer“ war ein Messfehler, siehe Reparaturbericht); früher < 0,01 CPU-s je Wiederholung | **nicht erneut geprüft** [D] |
 | Dauerhafter Platzbedarf höchstens 100 GB | Modell 17,7 GB, Server 20 MB | **erreicht** [M] |
 | 50 % weniger Ressourcen (Q4-Ziel) | Laufzeitpatches −4 % CPU-Zeit; eigene Engine +149 % CPU-Zeit gegenüber dem Standard | **nicht erreicht** [M] |
 | SSE2-Grundlinie, Windows und Linux | nur Linux mit AVX2 gemessen | **nicht geprüft** |
