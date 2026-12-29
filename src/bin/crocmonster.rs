@@ -329,7 +329,7 @@ fn main() {
     for d in ["cap", "mem", "state", "models"] { let _ = std::fs::create_dir_all(data.join(d)); }
     if cmd == "models" { for m in models(&data) { println!("{}\t{:.1} GB", m.display(), std::fs::metadata(&m).map(|x| x.len() as f64 / 1e9).unwrap_or(0.0)); } return; }
     // explicit directories (CROC_CAPDIR, CROC_MEMDIR, CROC_STATEDIR) keep priority over the data dir
-    for (k, d) in [("CROC_CAPDIR", "cap"), ("CROC_MEMDIR", "mem"), ("CROC_STATEDIR", "state")] { if std::env::var(k).is_err() { std::env::set_var(k, data.join(d)); } }
+    for (k, d) in [("CROC_CAPDIR", "cap/capabilities"), ("CROC_MEMDIR", "mem"), ("CROC_STATEDIR", "state")] { if std::env::var(k).is_err() { std::env::set_var(k, data.join(d)); } } // CAPDIR is a RustedDuck database file
     if std::env::var("CROC_KEY").is_err() { if let Ok(k) = std::fs::read_to_string(data.join("api.key")) { if !k.trim().is_empty() { std::env::set_var("CROC_KEY", k.trim()); } } }
     let model = flag(&a, "--model").or_else(|| std::env::var("CROC_MODEL").ok()).or_else(|| models(&data).first().map(|p| p.display().to_string()));
     let Some(model) = model else { eprintln!("no model: put a .gguf file into {}/models or pass --model FILE\n{USAGE}", data.display()); std::process::exit(2) };

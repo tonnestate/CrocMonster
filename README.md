@@ -2,6 +2,33 @@
 
 **Mathematics First. Assembly Last. Hardware Limits as Reference.**
 
+## The product (TC-007, 29 December 2026)
+
+CrocMonster is one installable program: a customized Qwen3.6-35B-A3B system on the own CPU inference engine E1, with
+RustedDuck (Rust database technology; upstream engine plus our exact mathematical kernels) embedded as its computing,
+knowledge and memory layer. No Python, no separate inference backend, no external service is required.
+
+```
+./install.sh                     # cargo build --release --locked, installs ~/.local/bin/crocmonster
+crocmonster serve --model Qwen3.6-35B-A3B-GQ3T.gguf    # web app + API on http://127.0.0.1:8098/
+crocmonster ask "Wie viele Primzahlen gibt es zwischen 10 und 30?"
+crocmonster models               # weights found in <data>/models
+```
+
+Data directory (`--data`, `$CROC_DATA`, default `~/.local/share/crocmonster`): `cap/` verified capabilities, `mem/`
+knowledge and conversation memory, `state/` persisted inference states, `models/` weights (separate files), optional
+`api.key` (bearer key for the API; the web app itself is served without key and is meant to sit behind the operator's
+access control). API: `POST /v1/chat/completions` (OpenAI-compatible; `croc_events: true` streams status, reasoning and
+answer events and reports route, sources, steps, model calls, tokens, CPU time and peak memory), `GET /health`,
+`POST /tokenize`.
+
+Every request takes the cheapest correct path and stops there: verified capability → operation dictionary (RustedDuck
+SQL, 0 model calls) → formalization under a grammar with two agreeing programs executed in RustedDuck (else abstention)
+→ dictionary → knowledge store → supplied document (answer read without reasoning, every number checked against the
+text) → model without reasoning → structured retrieval → bounded reasoning. The mechanisms and their sources are listed
+in `INTEGRATION.md`; third-party notices in `THIRD-PARTY.md`. RustedDuck stays an independent product and
+is used here through its public crate interface.
+
 ## Vision: powerful artificial intelligence without GPUs
 
 CrocMonster aims to build a capable artificial intelligence system that runs entirely on ordinary CPUs, without requiring GPUs, specialised AI accelerators or cloud computing infrastructure.
