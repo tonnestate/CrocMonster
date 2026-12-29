@@ -81,7 +81,7 @@ fn hwm_mb() -> f64 { std::fs::read_to_string("/proc/self/status").ok().and_then(
 /// L1 compressed context (document route), L0 active model tokens and states.
 fn level_of(route: &str) -> &'static str {
     let r = route;
-    if r.contains("intent next") || r.contains("exact sequence fit") { return "L3 algebraic identity (exact polynomial fit)"; }
+    if r.contains("intent next") || r.contains("exact sequence fit") { return "L3 algebraic identity (exact sequence fit: polynomial or minimal recurrence)"; }
     if r.contains("knowledge") || r.contains("recall") || r.contains("remember") || r.contains("dictionary") && !r.contains("operation") || r.starts_with("memo") || r.contains("web") { "L2 semantic evidence" }
     else if r.contains("word problem") { "L4 executable capability (typed composition)" }
     else if r.starts_with('1') || r.starts_with('2') || r.starts_with('3') { "L4 executable capability" }

@@ -27,6 +27,13 @@ Requests are first matched against native intents (`src/intent.rs`): grammar pat
 slots, explicit parameter contracts, a question back when a request is ambiguous; the matched capability runs exactly in
 RustedDuck. `crocmonster levels` shows what each knowledge level (L0–L4) holds.
 
+Ordinary word problems (distances, durations, rates, prices, proportions, percentages, amounts that are added or taken
+away) are composed without the model: every number takes its unit, units act as types, and the program runs only when
+exactly one well-typed reading exists ("Ein Becken fasst 330 Liter und enthält bereits 60 Liter …" → 30 Minuten, 0 model
+calls). Several readings lead to a question back, not to a guess. Equivalence of two programs is decided exactly with
+its domain (exact, conditional on named conditions, different) and never inferred from sample points. Persisted
+inference states are stored as shared, verified blocks with a byte budget.
+
 The model is optional and loads on its first neural use (`CROC_PRELOAD=1` loads it at start). Dictionary questions
 (synonym, antonym, definition, translation, plural, declension, tense) are answered from local lexical tables; a missing
 word is fetched once from Wiktionary and stored with its source.
