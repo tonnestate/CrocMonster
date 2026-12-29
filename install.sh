@@ -43,7 +43,12 @@ if [ ! -f "$DATA/config.env" ]; then
 EOF
 fi
 
-if [ -n "${CROC_LEXICON:-}" ]; then "$PREFIX/bin/crocmonster" import-lexicon "$CROC_LEXICON" --data "$DATA" --source openthesaurus; fi
+# the complete file is imported (every synonym set, no seed subset); the file stays the user's copy under its own licence
+# (OpenThesaurus: LGPL), and its SHA-256 is recorded next to the data so the provisioned version is identifiable offline
+if [ -n "${CROC_LEXICON:-}" ]; then
+  "$PREFIX/bin/crocmonster" import-lexicon "$CROC_LEXICON" --data "$DATA" --source openthesaurus
+  sha256sum "$CROC_LEXICON" > "$DATA/lexicon.sha256"
+fi
 # database initialization and schema migration (idempotent): opens every store once and prints the knowledge levels
 "$PREFIX/bin/crocmonster" levels --data "$DATA"
 echo "installed $PREFIX/bin/crocmonster; data dir $DATA"

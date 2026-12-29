@@ -53,14 +53,17 @@ impl Budget {
 
 /// E1, loaded on first neural use (CROCMOA §1: neural last). The non-neural arts answer without the weights; without a
 /// model file (`path` None) only they are offered.
-struct LazyLlm { path: Option<String>, cell: std::cell::OnceCell<llm::Llm> }
+struct LazyLlm { path: Option<String>, cell: std::cell::OnceCell<llm::Llm>, lent: bool }
 impl LazyLlm {
     fn available(&self) -> bool { self.path.is_some() }
+    /// The stand-in while the model is lent to a running generation (TC-008B §8): same availability, never loads a second copy.
+    fn lend(&mut self) -> LazyLlm { std::mem::replace(self, LazyLlm { path: self.path.clone(), cell: Default::default(), lent: true }) }
 }
 impl std::ops::Deref for LazyLlm {
     type Target = llm::Llm;
     fn deref(&self) -> &llm::Llm {
         self.cell.get_or_init(|| {
+            assert!(!self.lent, "model lent to the running generation: the cheap lane must not use it");
             let (t0, p) = (std::time::Instant::now(), self.path.as_deref().expect("neural step without model: guarded by available()"));
             let m = llm::Llm::load("", p, 8192, 4, 256).unwrap_or_else(|e| { eprintln!("crocmonster: {e}"); std::process::exit(3) });
             eprintln!("crocmonster: model {p} loaded on first use in {:.1} s", t0.elapsed().as_secs_f64());
@@ -73,7 +76,13 @@ impl std::ops::DerefMut for LazyLlm {
 }
 const NO_MODEL: &str = "Für diese Frage brauche ich das Sprachmodell, und es ist nicht installiert (Datei *.gguf in models/ oder --model). Rechnungen, Wörterbuch und gespeichertes Wissen funktionieren ohne Modell.";
 
-struct St { rec: Option<crocmonster::intent::Recognizer>, bud: Budget, memo: Option<String>, live: Live, m: LazyLlm, sv: Option<Solver>, mem: Option<Memory>, kb: Option<crocmonster::knowledge::Knowledge>, sc: Option<StateCache>, base: Option<(String, String, String, String)>, router: bool, tau: f64 }
+const MORE: [&str; 24] = ["plus", "minus", " mal ", "geteilt", "summe", "differenz", "produkt", "prozent", "%", "+", "*", "/", "doppelt", "hälfte", "dann", "danach", "times", "divided", " sum", "product", "twice", "half", " then", "addiert"];
+/// The canonical request handed from the cheap routes to the model routes.
+struct Pre { task: String, low: String, nums: Vec<String>, found: bool }
+/// A queued request: connection, path, body, arrival time.
+type Req = (std::net::TcpStream, String, Vec<u8>, std::time::Instant);
+
+struct St { conf_next: bool, conv: Option<String>, rx: Option<std::sync::mpsc::Receiver<Req>>, pending: std::collections::VecDeque<Req>, done: Vec<([u8; 32], std::time::Instant, String)>, rec: Option<crocmonster::intent::Recognizer>, bud: Budget, memo: Option<String>, live: Live, m: LazyLlm, sv: Option<Solver>, mem: Option<Memory>, kb: Option<crocmonster::knowledge::Knowledge>, sc: Option<StateCache>, base: Option<(String, String, String, String)>, router: bool, tau: f64 }
 
 fn cpu_s() -> f64 { std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| { let f: Vec<&str> = s.rsplit(')').next()?.split_whitespace().collect(); Some((f[11].parse::<f64>().ok()? + f[12].parse::<f64>().ok()?) / 100.0) }).unwrap_or(0.0) }
 fn hwm_mb() -> f64 { std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())).unwrap_or(0.0) / 1024.0 }
@@ -112,6 +121,12 @@ fn excerpt(text: &str, kw: &[String]) -> String {
     let sents: Vec<&str> = text.split_inclusive(['.', '!', '?']).map(str::trim).filter(|x| !x.is_empty()).collect();
     let hit: Vec<&str> = sents.iter().copied().filter(|x| { let l = x.to_lowercase(); kw.iter().any(|k| l.contains(k.as_str())) }).take(3).collect();
     if hit.is_empty() { sents.first().copied().unwrap_or(text).to_string() } else { hit.join(" ") }
+}
+/// A request to formulate text (write, rephrase, translate, summarize, draft), not to find or compute something.
+fn formulation(q: &str) -> bool {
+    let l = q.trim().to_lowercase();
+    ["formuliere", "schreibe", "verfasse", "entwirf", "übersetze", "fasse ", "umformulier", "write ", "rephrase", "rewrite", "draft ", "translate", "summarize", "summarise", "compose "]
+        .iter().any(|v| l.starts_with(v) || l.contains(&format!(" {v}")))
 }
 fn cut(t: &str) -> String { t.rfind('?').map(|i| t[..=i].to_string()).unwrap_or_else(|| t.to_string()) }
 
@@ -315,8 +330,11 @@ impl St {
         if self.bud.calls >= self.bud.max_calls || self.bud.late() { self.bud.hit = true; return (String::new(), llm::Use::default()); }
         self.bud.calls += 1;
         self.live.sent = 0;
-        let (m, live, bud) = (&mut self.m, &mut self.live, &mut self.bud);
-        let r = m.generate(&toks, max, grammar, &mut |t: &str| { live.delta(t); if bud.late() { bud.hit = true; } live.gone || bud.hit || (g && t.lines().last().is_some_and(|l| l.trim_start().starts_with("answer")) && (t.ends_with('\n') || t.ends_with(';'))) });
+        self.m.deadline = self.bud.deadline; self.m.want_conf = std::mem::take(&mut self.conf_next);
+        // the model is lent to this generation; between tokens the same thread answers queued requests on the cheap lane
+        let mut m = self.m.lend();
+        let r = m.generate(&toks, max, grammar, &mut |t: &str| { self.poll_cheap(); let (live, bud) = (&mut self.live, &mut self.bud); live.delta(t); if bud.late() { bud.hit = true; } live.gone || bud.hit || (g && t.lines().last().is_some_and(|l| l.trim_start().starts_with("answer")) && (t.ends_with('\n') || t.ends_with(';'))) });
+        self.m = m;
         let (txt, u) = r.unwrap_or_default();
         if g { eprintln!("crocmind-formal: {}", txt.replace('\n', " ⏎ ")); }
         st.add(&u);
@@ -332,24 +350,32 @@ impl St {
         if !t1.contains("</think>") { toks.extend(self.m.encode("\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n")); }
         self.live.sent = 0;
         if self.bud.late() { self.bud.hit = true; return String::new(); }
-        let (m, live, bud) = (&mut self.m, &mut self.live, &mut self.bud);
-        let (a, u) = m.generate(&toks, 192, None, &mut |t| { live.delta(t); if bud.late() { bud.hit = true; } live.gone || bud.hit }).unwrap_or_default();
+        self.m.deadline = self.bud.deadline; self.m.want_conf = false;
+        let mut m = self.m.lend();
+        let (a, u) = m.generate(&toks, 192, None, &mut |t| { self.poll_cheap(); let (live, bud) = (&mut self.live, &mut self.bud); live.delta(t); if bud.late() { bud.hit = true; } live.gone || bud.hit }).unwrap_or_default();
+        self.m = m;
         self.live.kind = None;
         st.add(&u);
         a.trim().to_string()
     }
 
     fn chat(&mut self, msgs: &[(String, String)], max_tokens: usize) -> (String, String, Stats) {
+        self.chat_lane(msgs, max_tokens, false).expect("the full lane always answers")
+    }
+    /// `cheap`: only the routes without a model step (0 memo … 4 dictionary); None when the request needs more.
+    fn chat_lane(&mut self, msgs: &[(String, String)], max_tokens: usize, cheap: bool) -> Option<(String, String, Stats)> {
         let mut st = Stats::default();
         let q = msgs.iter().rev().find(|m| m.0 == "user").map(|m| m.1.clone()).unwrap_or_default();
         if !self.router {
+            if cheap { return None; }
             st.route = "baseline: model with reasoning".into();
             let prompt: String = msgs.iter().map(|(r, c)| format!("<|im_start|>{r}\n{c}<|im_end|>\n")).collect::<String>() + "<|im_start|>assistant\n<think>\n";
             let toks = self.m.encode(&prompt);
             let (t, u) = self.m.generate(&toks, max_tokens, None, &mut |_| false).unwrap_or_default();
+            if cheap { return None; }
             st.add(&u);
             let a = t.split_once("</think>").map(|x| x.1.trim().to_string()).unwrap_or_else(|| t.trim().to_string());
-            return (a, String::new(), st);
+            return Some((a, String::new(), st));
         }
         self.bud = Budget::new();
         // exact answer memo key: greedy decoding is deterministic, so weights, tokenizer, binary, engine/router settings and the
@@ -363,19 +389,27 @@ impl St {
             for (r, c) in msgs { h.update(format!("{r}\x1f{c}\x1e").as_bytes()); }
             format!("answer-v1-{}", h.finalize().to_hex())
         });
-        let conv = blake3::hash(msgs.iter().find(|m| m.0 == "user").map(|m| m.1.as_bytes()).unwrap_or(b"")).to_hex()[..16].to_string();
+        // durable conversation identity (TC-008B §9): the client's conversation id, else one per request; identical opening
+        // messages of different conversations are not one conversation
+        let conv = self.conv.take().unwrap_or_else(|| blake3::hash(format!("{:?}{}", std::time::SystemTime::now(), std::process::id()).as_bytes()).to_hex()[..16].to_string());
+        let (mut a, mut src) = if cheap { match self.route_cheap(msgs, &q, &mut st) { Ok(r) => r, Err(_) => { self.conv = Some(conv); return None; } } }
+                               else { self.route(msgs, &q, &mut st) };
         if let Some(mem) = self.mem.as_mut() { mem.add_turn(&conv, "user", &q); }
-        let (mut a, mut src) = self.route(msgs, &q, &mut st);
         if self.bud.hit { st.steps.push(format!("budget exhausted ({} model calls, deadline)", self.bud.calls));
             a = "Das Rechenbudget dieser Anfrage ist erschöpft; ich gebe keine ungeprüfte Teilantwort.".into(); src = "Abbruch: Budget".into(); st.route = format!("{}: budget", st.route); }
-        else if !self.live.gone && ["5 document", "6 model without reasoning", "6 bounded reasoning"].contains(&st.route.as_str()) {
+        else if !self.live.gone && ["5 document", "6 formulation", "6 model without reasoning", "6 bounded reasoning"].contains(&st.route.as_str()) {
             if let (Some(k), Some(mem)) = (self.memo.clone(), self.mem.as_mut()) { mem.add_answer(&k, &a, &src, &st.route); }
         }
         if let Some(mem) = self.mem.as_mut() { mem.add_turn(&conv, "assistant", &a); }
-        (a, src, st)
+        Some((a, src, st))
     }
 
     fn route(&mut self, msgs: &[(String, String)], q: &str, st: &mut Stats) -> (String, String) {
+        let Pre { task, low, nums, found } = match self.route_cheap(msgs, q, st) { Ok(r) => return r, Err(p) => p };
+        self.route_model(msgs, q, st, task, low, nums, found)
+    }
+    /// Routes 0–4: no model step; Err carries the canonical request for the routes that follow.
+    fn route_cheap(&mut self, msgs: &[(String, String)], q: &str, st: &mut Stats) -> Result<(String, String), Pre> {
         // canonical request: number words -> digits (lexicon), used by the deterministic routes
         let lex_num = self.mem.as_mut().map(|m| m.lexicon("number")).unwrap_or_default();
         let canon: String = q.split_inclusive(|c: char| c.is_whitespace() || ",.?!;:".contains(c)).map(|w| {
@@ -390,14 +424,14 @@ impl St {
         let low = task.to_lowercase();
         // 0 stored answer: identical inputs (weights, settings, messages) gave this model answer before; a lookup, before any processing
         if let (Some(k), Some(mem)) = (self.memo.clone(), self.mem.as_mut()) {
-            if let Some((a, src, r)) = mem.answer(&k) { st.route = format!("memo ({r})"); st.steps.push("identical request with identical model and settings: stored answer reused".into());
-                return (a, format!("{src}; wiederverwendet ohne Modellaufruf")); }
+            if let Some((a, src, r)) = mem.answer(&k, q) { st.route = format!("memo ({r})"); st.steps.push("identical request with identical model and settings: stored answer reused".into());
+                return Ok((a, format!("{src}; wiederverwendet ohne Modellaufruf"))); }
         }
         // 1 verified capability
         if let Some(sv) = self.sv.as_mut() {
             if task.chars().any(|c| c.is_ascii_digit()) { if let Some(v) = sv.lookup(&task) {
                 st.route = "1 capability".into(); st.steps.push(format!("sql: {}", sv.last_sql.clone().unwrap_or_default().chars().take(160).collect::<String>()));
-                return (fmt_value(v, sv.last_sql.as_deref()), "geprüfte gespeicherte Fähigkeit, berechnet in RustedDuck (SQL)".into()); } }
+                return Ok((fmt_value(v, sv.last_sql.as_deref()), "geprüfte gespeicherte Fähigkeit, berechnet in RustedDuck (SQL)".into())); } }
         }
         // 2 exact expression: the request is an arithmetic expression after a question prefix ("Was ist (3/4 + 5/6) * 12?");
         // exact rational arithmetic, cross-checked in RustedDuck SQL
@@ -405,12 +439,12 @@ impl St {
             if let Some(p) = formal::Program::parse(&format!("answer = {expr}")) {
                 if let (Some((v, sql)), Some((c, _))) = (crocmonster::sqlexec::execute(&p), p.eval()) { if v == c {
                     st.route = "2 exact expression".into(); st.steps.push(format!("expression: {expr}"));
-                    return (fmt_value(v, Some(&sql)), format!("exakte Arithmetik ({expr}) → RustedDuck (SQL)"));
+                    return Ok((fmt_value(v, Some(&sql)), format!("exakte Arithmetik ({expr}) → RustedDuck (SQL)")));
                 } }
             }
         }
         // 2 native intents (grammar DFA, typed slots, contracts), before the operation dictionary
-        if let Some(r) = self.intent(msgs, &task, q, st) { return r; }
+        if let Some(r) = self.intent(msgs, &task, q, st) { return Ok(r); }
         // 2 typed word problem: quantities, units, rates and signs composed into one program (word.rs); no model call
         match crocmonster::word::solve(&task_w) {
             crocmonster::word::Outcome::Unique(w) => if let Some(p) = formal::Program::parse(&w.program) {
@@ -421,7 +455,7 @@ impl St {
                         st.steps.push(format!("one well-typed reading; program: {}", w.program.replace('\n', "; ")));
                         st.steps.push(format!("units {uc:?}; sql: {}", sql.lines().last().unwrap_or("").chars().take(160).collect::<String>()));
                         if let Some(sv) = self.sv.as_mut() { if sv.validate_with(&task, v, "typed word composition") { st.steps.push("candidate template validated by the typed reading".into()); } }
-                        return (format!("{} {}", fmt_value(v, Some(&sql)), w.unit), format!("Typisierte Zusammensetzung ({}) → RustedDuck (SQL)", w.program.replace('\n', "; ")));
+                        return Ok((format!("{} {}", fmt_value(v, Some(&sql)), w.unit), format!("Typisierte Zusammensetzung ({}) → RustedDuck (SQL)", w.program.replace('\n', "; "))));
                     }
                     st.steps.push(format!("typed reading rejected (sql {v}, calc {c}, units {uc:?})"));
                 }
@@ -429,7 +463,7 @@ impl St {
             crocmonster::word::Outcome::Ambiguous(c) => {
                 st.steps.push(format!("{} well-typed readings with different values ({}); not executed", c.len(), c.iter().map(|x| x.1.to_string()).collect::<Vec<_>>().join(", ")));
                 if !self.m.available() { st.route = "2 word problem: ambiguous".into();
-                    return (format!("Die Aufgabe lässt mehrere Lesarten mit passenden Einheiten zu (Ergebnisse {}). Welche Größe ist gemeint?", c.iter().map(|x| x.1.to_string()).collect::<Vec<_>>().join(", ")), "Typisierte Zusammensetzung: mehrdeutig".into()); }
+                    return Ok((format!("Die Aufgabe lässt mehrere Lesarten mit passenden Einheiten zu (Ergebnisse {}). Welche Größe ist gemeint?", c.iter().map(|x| x.1.to_string()).collect::<Vec<_>>().join(", ")), "Typisierte Zusammensetzung: mehrdeutig".into())); }
             }
             crocmonster::word::Outcome::None => {}
         }
@@ -437,7 +471,7 @@ impl St {
         let ops: Vec<(String, String)> = self.mem.as_mut().map(|m| m.lexicon("operation")).unwrap_or_default();
         let found: std::collections::BTreeSet<&str> = ops.iter().filter(|(p, _)| low.contains(p.as_str())).map(|(_, o)| o.as_str()).collect();
         let nums = formal::number_spans(&task).into_iter().map(|(a, b)| task[a..b].replace(',', ".")).collect::<Vec<_>>();
-        const MORE: [&str; 24] = ["plus", "minus", " mal ", "geteilt", "summe", "differenz", "produkt", "prozent", "%", "+", "*", "/", "doppelt", "hälfte", "dann", "danach", "times", "divided", " sum", "product", "twice", "half", " then", "addiert"];
+
         let rest = ops.iter().fold(low.clone(), |t, (p, _)| t.replace(p.as_str(), " ")); // "quersumme" is not "summe"
         if found.len() == 1 && !MORE.iter().any(|w| rest.contains(w)) && task.split_whitespace().count() <= 30 {
             let op = *found.iter().next().unwrap();
@@ -452,16 +486,20 @@ impl St {
                             let (a, b) = (calc::evaluate(&nums[0]).and_then(|x| x.integer()), calc::evaluate(&nums[1]).and_then(|x| x.integer()));
                             if let (Some(a), Some(b)) = (a, b) { if let Some(e) = calc::func("primes", &[Q { num: a + 1, den: 1 }, Q { num: b - 1, den: 1 }]) { if e != v { note = format!(" (Grenzen eingeschlossen; ohne die Grenzen: {e})"); } } }
                         }
-                        return (format!("{}{note}", fmt_value(v, Some(&sql))), format!("Operationswörterbuch → {prog} → RustedDuck (SQL)"));
+                        return Ok((format!("{}{note}", fmt_value(v, Some(&sql))), format!("Operationswörterbuch → {prog} → RustedDuck (SQL)")));
                     } }
                 }
             }
         }
         // 4 dictionary (before any model step): lexical relations from RustedDuck, Wiktionary fetched once per word and stored
-        if let Some(r) = self.dictionary(q, st) { return r; }
+        if let Some(r) = self.dictionary(q, st) { return Ok(r); }
+        Err(Pre { task, low, nums, found: !found.is_empty() })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn route_model(&mut self, msgs: &[(String, String)], q: &str, st: &mut Stats, task: String, low: String, nums: Vec<String>, found: bool) -> (String, String) {
         // 3 formalization under a grammar when the request carries a computational signal
         let words = ["wie viel", "wieviel", "how many", "how much", "berechne", "rechne", "calculate", "compute", "uhr", "minuten", "stunden", "durchschnitt", "average", "kostet", "cost"];
-        let signal = nums.len() >= 2 || !found.is_empty() || (nums.len() == 1 && (words.iter().any(|w| low.contains(w)) || MORE.iter().any(|w| low.contains(w))));
+        let signal = nums.len() >= 2 || found || (nums.len() == 1 && (words.iter().any(|w| low.contains(w)) || MORE.iter().any(|w| low.contains(w))));
         // knowledge before formalization (TC-008 §4): stored facts that match a request with at most one number answer it from the
         // knowledge store; formalizing "Wie viele Einwohner hat Berlin 2024?" would spend two model calls first
         let facts0: Vec<crocmonster::memory::Fact> = self.mem.as_mut().map(|m| m.search(q, 6, 0.5)).unwrap_or_default().into_iter().take(3).collect();
@@ -533,9 +571,10 @@ impl St {
         let mut doc = long; // the request carries a document or a long conversation: the answer is to be read, not reasoned
         let dict: Vec<context::Entry> = self.mem.as_mut().map(|m| m.lexicon("abbreviation")).unwrap_or_default().into_iter().map(|(p, c)| context::Entry { phrase: p, canon: c }).collect();
         let src_tok: usize = units.iter().map(|u| count(&u.text)).sum();
+        let procs: Vec<context::Procedure> = self.sv.as_mut().map(|v| v.procedures()).unwrap_or_default(); // TC-008B §6: verified capabilities only
         if units.len() > 1 && src_tok > 400 {
-            let (body, r) = context::compile(&question, units.clone(), &[], &dict, 400, &count);
-            st.steps.push(format!("context compiled: {} -> {} tokens, {} units kept, {} duplicates, left out (budget/shortened) {:?}, substitutions {:?} (-{} tok), fidelity {}", r.source_tokens, r.compiled_tokens, r.kept_units, r.dup_removed, r.expandable, r.substitutions, r.substitution_saved, r.fidelity_ok));
+            let (body, r) = context::compile(&question, units.clone(), &procs, &dict, 400, &count);
+            st.steps.push(format!("context compiled: {} -> {} tokens, {} units kept, {} duplicates, left out (budget/shortened) {:?}, substitutions {:?} (-{} tok), fidelity {}, exact/near duplicates {}/{}, contradictions kept {}, procedure {:?}", r.source_tokens, r.compiled_tokens, r.kept_units, r.dup_removed, r.expandable, r.substitutions, r.substitution_saved, r.fidelity_ok, r.exact_dups, r.near_merged, r.contradictions_kept, r.procedure));
             doc = true;
             if r.fidelity_ok { sys_ctx = Some(format!("Verdichteter Gesprächskontext (Quellen in eckigen Klammern):\n{body}")); }
         } else if units.len() > 1 {
@@ -550,8 +589,8 @@ impl St {
         let answer_with = |s: &mut St, facts: &[crocmonster::memory::Fact], st: &mut Stats, how: &str| -> (String, String) {
             let mut us: Vec<context::Unit> = facts.iter().enumerate().map(|(i, f)| context::Unit::new(&format!("F{} {}", i + 1, f.source), "fact", &f.text)).collect();
             us.push(context::Unit::new("q", "question", &question));
-            let (body, r) = context::compile(&question, us, &[], &dict, 500, &|x: &str| s.m.count(x));
-            st.steps.push(format!("facts compiled: {} -> {} tokens", r.source_tokens, r.compiled_tokens));
+            let (body, r) = context::compile(&question, us, &procs, &dict, 500, &|x: &str| s.m.count(x));
+            st.steps.push(format!("facts compiled: {} -> {} tokens, duplicates exact {} / near {}, contradictions kept {}, procedure {:?}", r.source_tokens, r.compiled_tokens, r.exact_dups, r.near_merged, r.contradictions_kept, r.procedure));
             let sys = format!("Beantworte die Frage knapp und nur anhand dieser Fakten.{}\n{body}", sys_ctx.as_ref().map(|c| format!("\n{c}")).unwrap_or_default());
             s.live.status("Formuliere die Antwort aus den Fakten …"); s.live.kind = Some("content");
             let (a, _) = s.ask(Some(&sys), false, &question, false, 160, None, st);
@@ -591,6 +630,13 @@ impl St {
         }
         // 6 probe without reasoning; unsure -> structured retrieval; nothing found -> bounded reasoning
         if !doc { // a document answer was already tried without reasoning
+            // a formulation request (write, rephrase, translate, summarize) is answered by the model without reasoning: there is no
+            // fact to retrieve and nothing to reason out; confidence is no certificate either way (TC-008B §7)
+            if formulation(q) && !factual {
+                let (p, _) = self.ask(sys_ctx.as_deref(), false, &question, false, 256, None, st);
+                if !p.trim().is_empty() { st.route = "6 formulation".into(); return (p, "Modell ohne Denken (Formulierungsauftrag)".into()); }
+            }
+            self.conf_next = true;
             let (p, u) = self.ask(sys_ctx.as_deref(), false, &question, false, 64, None, st);
             if u.conf >= self.tau && u.generated < 64 { st.route = "6 model without reasoning".into(); return (p, format!("Modell ohne Denken (Konfidenz {:.3} ≥ {})", u.conf, self.tau)); }
             st.steps.push(format!("probe confidence {:.3} < {}", u.conf, self.tau));
@@ -617,7 +663,7 @@ fn fmt_value(v: Q, sql: Option<&str>) -> String {
 }
 
 /// Definition/translation request -> (term, language of the term).
-const USAGE: &str = "crocmonster [serve|ask \"QUESTION\"|models|levels|import-lexicon FILE] [--model FILE.gguf] [--data DIR] [--port 8098] [--bind 127.0.0.1]
+const USAGE: &str = "crocmonster [serve|ask \"QUESTION\"|models|levels|assess [FILE.csv]|import-lexicon FILE] [--model FILE.gguf] [--data DIR] [--port 8098] [--bind 127.0.0.1]
   data dir (default $CROC_DATA, $XDG_DATA_HOME/crocmonster or ~/.local/share/crocmonster): cap/ capabilities, mem/ knowledge+memory,
   state/ inference states, models/ weights (the first *.gguf is used without --model), api.key (optional bearer key; or CROC_KEY)";
 
@@ -663,6 +709,41 @@ fn main() {
     if cmd == "models" { for m in models(&data) { println!("{}\t{:.1} GB", m.display(), std::fs::metadata(&m).map(|x| x.len() as f64 / 1e9).unwrap_or(0.0)); } return; }
     // explicit directories (CROC_CAPDIR, CROC_MEMDIR, CROC_STATEDIR) keep priority over the data dir
     for (k, d) in [("CROC_CAPDIR", "cap/capabilities"), ("CROC_MEMDIR", "mem"), ("CROC_STATEDIR", "state"), ("CROC_KBDIR", "knowledge")] { if std::env::var(k).is_err() { std::env::set_var(k, data.join(d)); } } // CAPDIR is a RustedDuck database file
+    if cmd == "assess" {
+        // TC-008B §12: incremental reassessment of operating-state memberships after observation changes (RustedDuck dependency
+        // graph). Input CSV (file or stdin): scenario,slot,east_old,west_old,east_new,west_new. Output per scenario in the
+        // workload's result format; update statistics and the decision record go to stderr and the receipt store.
+        use crocmonster::assess::{grid, two_site, Assessment, Verdict};
+        let text = match a.get(2) { Some(p) => std::fs::read_to_string(p).expect("assess input"), None => std::io::read_to_string(std::io::stdin()).unwrap_or_default() };
+        let mut by: std::collections::BTreeMap<u64, Vec<[u64; 5]>> = Default::default();
+        for l in text.lines().filter(|l| l.chars().next().is_some_and(|c| c.is_ascii_digit())) {
+            let v: Vec<u64> = l.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if v.len() == 6 { by.entry(v[0]).or_default().push([v[1], v[2], v[3], v[4], v[5]]); } else { eprintln!("UNKNOWN: malformed row {l:?}"); }
+        }
+        let mut mem = Memory::open(&std::env::var("CROC_MEMDIR").unwrap_or_default()).ok();
+        println!("scenario,slots,changed_slots,old_admissible,new_admissible,changed_memberships,demand_delta_wh");
+        for (sc, rows) in by {
+            let old: Vec<(u64, u64, u64)> = rows.iter().map(|r| (r[0], r[1], r[2])).collect();
+            let t = std::time::Instant::now();
+            let mut x = match Assessment::new(grid(2), two_site, &old, 10_000) { Ok(x) => x, Err(e) => { println!("{sc},UNKNOWN,{e}"); continue; } };
+            let build = t.elapsed();
+            let t = std::time::Instant::now();
+            let v = x.observe(&rows.iter().map(|r| (r[0], r[3], r[4])).collect::<Vec<_>>());
+            let upd = t.elapsed();
+            match v {
+                Verdict::Unknown(e) => println!("{sc},UNKNOWN,{e}"),
+                Verdict::Assessed(r) => {
+                    let delta: i64 = rows.iter().map(|r| (r[3] + r[4]) as i64 - (r[1] + r[2]) as i64).sum();
+                    println!("{sc},{},{},{},{},{},{delta}", rows.len(), r.changed_slots, r.admissible_before, r.admissible_after, r.changed_memberships);
+                    let rec = format!("{{\"kind\":\"assessment\",\"scenario\":{sc},\"decision_required\":{},\"changed_memberships\":{},\"policy_rows_added\":{},\"recomputed_nodes\":{},\"unchanged_results\":{},\"shared_values\":{},\"work_units\":{},\"build_s\":{:.6},\"update_s\":{:.6}}}",
+                        r.decision_required, r.changed_memberships, r.policy_rows_added, r.recomputed_nodes, r.unchanged_results, r.shared_values, r.work_units, build.as_secs_f64(), upd.as_secs_f64());
+                    eprintln!("{rec}");
+                    if let Some(m) = mem.as_mut() { m.add_receipt(&rec); }
+                }
+            }
+        }
+        return;
+    }
     if cmd == "levels" {
         // CrocMoA knowledge hierarchy (CROCMOA §8): logical levels over the existing RustedDuck stores, not extra databases
         let env = |k: &str| std::env::var(k).unwrap_or_default();
@@ -697,7 +778,7 @@ fn main() {
     let bind = flag(&a, "--bind").or_else(|| std::env::var("CROC_BIND").ok()).unwrap_or("127.0.0.1".into());
     banner();
     let t0 = std::time::Instant::now();
-    let m = LazyLlm { path: model.clone(), cell: Default::default() };
+    let m = LazyLlm { path: model.clone(), cell: Default::default(), lent: false };
     if std::env::var("CROC_PRELOAD").as_deref() == Ok("1") && m.available() { let _ = &*m; }
     eprintln!("crocmonster: data {}, model {}", data.display(), model.as_deref().unwrap_or("none"));
     let router = std::env::var("CROC_ROUTER").map(|v| v != "0").unwrap_or(true);
@@ -715,7 +796,7 @@ fn main() {
     let tau = std::env::var("CROC_ADAPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.92);
     // L2 semantic evidence (CROCMOA §8): documents as paragraph segments with lexical addresses in one RustedDuck version store
     let kb = std::env::var("CROC_KBDIR").ok().filter(|_| router).and_then(|d| { let _ = std::fs::create_dir_all(&d); crocmonster::knowledge::Knowledge::open(&d).map_err(|e| eprintln!("knowledge store {d}: {e:?}")).ok() });
-    let mut s = St { rec: None, bud: Budget::default(), memo: None, live: Live::default(), m, sv, mem, kb, sc, base, router, tau };
+    let mut s = St { conf_next: false, conv: None, rx: None, pending: Default::default(), done: Vec::new(), rec: None, bud: Budget::default(), memo: None, live: Live::default(), m, sv, mem, kb, sc, base, router, tau };
     eprintln!("crocmonster: ready in {:.1} s (router {router})", t0.elapsed().as_secs_f64());
     if cmd == "ask" {
         let q = a.get(2).cloned().unwrap_or_default();
@@ -727,7 +808,7 @@ fn main() {
     eprintln!("crocmonster: listening on http://{bind}:{port}/");
     // network thread: request parsing, assets, health, key check; computation stays on this thread with the engine's
     // persistent worker pool (ENG_NTH), so a long request never blocks health checks and threads are not oversubscribed
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(std::net::TcpStream, String, Vec<u8>)>(4);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Req>(16);
     std::thread::spawn(move || for c in l.incoming() {
         let Ok(mut c) = c else { continue };
         let mut r = BufReader::new(c.try_clone().unwrap());
@@ -745,30 +826,78 @@ fn main() {
         if let Ok(k) = std::env::var("CROC_KEY") { if path != "/health" && auth != k { let _ = write!(c, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); continue; } }
         if path == "/health" { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{{\"status\":\"ok\"}}"); continue; }
         let mut b = vec![0u8; len]; let _ = r.read_exact(&mut b);
-        if let Err(std::sync::mpsc::TrySendError::Full((mut c, _, _))) = tx.try_send((c, path, b)) {
+        if let Err(std::sync::mpsc::TrySendError::Full((mut c, _, _, _))) = tx.try_send((c, path, b, std::time::Instant::now())) {
             let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); }
     });
-    for (mut c, path, b) in rx {
+    s.rx = Some(rx);
+    loop {
+        let req = match s.pending.pop_front() { Some(r) => r, None => match s.rx.as_ref().map(|r| r.recv()) { Some(Ok(r)) => r, _ => break } };
+        s.serve(req, false);
+    }
+}
+
+/// Energy counter of the package (Intel RAPL, microjoules) where the platform exposes it; None on machines without power
+/// counters, so energy is reported as not measured instead of being estimated (TC-008B §13).
+fn energy_uj() -> Option<u64> { std::fs::read_to_string("/sys/class/powercap/intel-rapl:0/energy_uj").ok()?.trim().parse().ok() }
+
+impl St {
+    /// Cheap lane (TC-008B §8): while a generation runs, queued chat requests are tried between tokens on the routes without a
+    /// model step; the rest waits in `pending` for the full lane. Same thread, no second model, no extra workers.
+    fn poll_cheap(&mut self) {
+        let Some(rx) = self.rx.as_ref() else { return };
+        let mut got = Vec::new();
+        while let Ok(r) = rx.try_recv() { got.push(r); }
+        for r in got { if let Some(r) = self.serve(r, true) { self.pending.push_back(r); } }
+    }
+    /// One request. `cheap`: answer only without a model step, else hand the request back. Identical requests (same path and
+    /// body, so the same messages, settings and key) that arrived while an identical one ran get its response
+    /// (single flight: no second computation, no repeated external effect).
+    fn serve(&mut self, req: Req, cheap: bool) -> Option<Req> {
+        let (mut c, path, b, arrived) = req;
+        let key = *blake3::hash(&[path.as_bytes(), b"\0", &b].concat()).as_bytes();
+        if let Some((_, _, o)) = self.done.iter().find(|(k, t, _)| *k == key && *t >= arrived) {
+            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{o}", o.len());
+            return None;
+        }
         let body: Value = serde_json::from_slice(&b).unwrap_or(json!({}));
+        let limit = std::env::var("CROC_DEADLINE_S").ok().and_then(|v| v.parse().ok()).unwrap_or(300u64);
+        let queued = arrived.elapsed().as_secs_f64();
+        if queued > limit as f64 { // the deadline covers the time in the queue too
+            let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return None;
+        }
         let out = match path.as_str() {
-            "/tokenize" if s.m.available() => json!({"tokens": s.m.encode(body["content"].as_str().unwrap_or(""))}),
+            "/tokenize" if cheap => return Some((c, path, b, arrived)),
+            "/tokenize" if self.m.available() => json!({"tokens": self.m.encode(body["content"].as_str().unwrap_or(""))}),
             "/v1/chat/completions" => {
                 let msgs: Vec<(String, String)> = body["messages"].as_array().cloned().unwrap_or_default().iter().map(|m| (m["role"].as_str().unwrap_or("user").to_string(), m["content"].as_str().unwrap_or("").to_string())).collect();
-                let (ts, c0) = (std::time::Instant::now(), cpu_s());
+                let (ts, c0, e0) = (std::time::Instant::now(), cpu_s(), energy_uj());
                 let events = body["croc_events"].as_bool().unwrap_or(false);
-                if events { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n"); s.live = Live { c: c.try_clone().ok(), ..Live::default() }; }
-                let (ans, src, st) = s.chat(&msgs, body["max_tokens"].as_u64().unwrap_or(1024) as usize);
+                // the running request's per-request state is kept aside while a cheap request is served between its tokens
+                let outer = cheap.then(|| (std::mem::take(&mut self.live), std::mem::take(&mut self.bud), self.memo.take(), self.conv.take()));
+                if events && !cheap { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n"); self.live = Live { c: c.try_clone().ok(), ..Live::default() }; }
+                self.conv = body["conversation_id"].as_str().or(body["user"].as_str()).map(|x| x.chars().filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).take(64).collect());
+                let r = self.chat_lane(&msgs, body["max_tokens"].as_u64().unwrap_or(1024) as usize, cheap);
+                if let Some((live, bud, memo, conv)) = outer { self.live = live; self.bud = bud; self.memo = memo; self.conv = conv; }
+                let Some((ans, src, st)) = r else { return Some((c, path, b, arrived)) };
                 let (wall, cpu) = (ts.elapsed().as_secs_f64(), cpu_s() - c0);
+                let energy = energy_uj().zip(e0).map(|(a, b)| a.saturating_sub(b) as f64 / 1e6);
                 let foot = format!("\n\n---\n⏱ {wall:.1} s · {} Modellaufrufe · {} Eingabe-Token ausgewertet ({} wiederverwendet) · {} erzeugt · {}{}", st.calls, st.prompt, st.reused, st.generated, st.route, if src.is_empty() { String::new() } else { format!(" · {src}") });
-                let croc = json!({"route": st.route, "level": level_of(&st.route), "source": src, "model_calls": st.calls, "prompt_tokens": st.prompt, "reused_tokens": st.reused, "generated_tokens": st.generated,
-                                  "prompt_ms": st.prompt_ms, "gen_ms": st.gen_ms, "wall_s": wall, "cpu_s": cpu, "peak_rss_mb": hwm_mb(), "steps": st.steps});
+                // resource receipt per request (TC-008B §13): measured quantities only; energy only from a power counter
+                let croc = json!({"route": st.route, "level": level_of(&st.route), "source": src, "lane": if cheap { "cheap (between tokens)" } else { "full" }, "model_calls": st.calls, "prompt_tokens": st.prompt, "reused_tokens": st.reused, "generated_tokens": st.generated,
+                                  "prompt_ms": st.prompt_ms, "gen_ms": st.gen_ms, "queue_s": queued, "wall_s": wall, "cpu_s": cpu, "peak_rss_mb": hwm_mb(), "energy_j": energy, "energy_source": if energy.is_some() { "RAPL package counter" } else { "not measured (no power counter)" }, "steps": st.steps});
                 eprintln!("crocmonster: {croc}");
+                if let Some(m) = self.mem.as_mut() { m.add_receipt(&croc.to_string()); }
                 let content = format!("{ans}{foot}");
-                if events { s.live.ev(json!({"type": "done", "answer": ans, "croc": croc})); if let Some(mut lc) = s.live.c.take() { let _ = write!(lc, "data: [DONE]\n\n"); } s.live = Live::default(); continue; }
+                if events {
+                    if cheap { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\ndata: {}\n\ndata: [DONE]\n\n", json!({"type": "done", "answer": ans, "croc": croc})); }
+                    else { self.live.ev(json!({"type": "done", "answer": ans, "croc": croc})); if let Some(mut lc) = self.live.c.take() { let _ = write!(lc, "data: [DONE]\n\n"); } self.live = Live::default(); }
+                    return None;
+                }
                 if body["stream"].as_bool().unwrap_or(false) {
                     let ev = json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": null}]});
                     let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {ev}\n\ndata: {}\n\ndata: [DONE]\n\n", json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}));
-                    continue;
+                    return None;
                 }
                 json!({"object": "chat.completion", "model": "crocmonster", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
                        "usage": {"prompt_tokens": st.prompt + st.reused, "completion_tokens": st.generated}, "answer": ans, "croc": croc})
@@ -776,8 +905,10 @@ fn main() {
             _ => json!({"error": "not found"}),
         };
         let o = out.to_string();
-        let code = if out.get("error").is_some() { "404 Not Found" } else { "200 OK" };
-        let _ = write!(c, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{o}", o.len());
+        let ok = out.get("error").is_none();
+        let _ = write!(c, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{o}", if ok { "200 OK" } else { "404 Not Found" }, o.len());
+        if ok { self.done.push((key, std::time::Instant::now(), o)); if self.done.len() > 32 { self.done.remove(0); } }
+        None
     }
 }
 

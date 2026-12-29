@@ -15,7 +15,7 @@ fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 fn unhex(s: &str) -> String { String::from_utf8_lossy(&(0..s.len() / 2).filter_map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect::<Vec<u8>>()).into_owned() }
 pub fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 
-const SCHEMA: i64 = 4;
+const SCHEMA: i64 = 5;
 
 #[derive(Clone)]
 pub struct Fact { pub name: String, pub text: String, pub source: String, pub url: String, pub fetched: i64, pub score: f64 }
@@ -65,6 +65,19 @@ impl Memory {
                 self.db.execute(q).map_err(|e| format!("{e:?}"))?;
             }
         }
+        if v < 5 {
+            // v5 (TC-008B §3): fact text decoded in `croc_doc` (one copy, BM25-indexed by RustedDuck hybrid_search; `croc_fact`
+            // keeps provenance and validity) and append-only execution receipts `croc_receipt`
+            for q in ["CREATE TABLE IF NOT EXISTS croc_doc(id BIGINT PRIMARY KEY, name VARCHAR NOT NULL, title VARCHAR NOT NULL, body VARCHAR NOT NULL, emb DOUBLE[])",
+                      "CREATE TABLE IF NOT EXISTS croc_receipt(at BIGINT NOT NULL, json VARCHAR NOT NULL)"] {
+                self.db.execute(q).map_err(|e| format!("{e:?}"))?;
+            }
+            for r in self.rows("SELECT name, text FROM croc_fact") {
+                let (n, t) = (unhex(&r[0]), unhex(&r[1]));
+                self.put_doc(&n, &t)?;
+                self.db.execute(&format!("UPDATE croc_fact SET text='' WHERE name='{}'", r[0])).map_err(|e| format!("{e:?}"))?;
+            }
+        }
         self.db.execute("DELETE FROM croc_meta WHERE k='schema'").map_err(|e| format!("{e:?}"))?;
         self.db.execute(&format!("INSERT INTO croc_meta VALUES('schema','{SCHEMA}')")).map_err(|e| format!("{e:?}"))?;
         Ok(())
@@ -104,8 +117,13 @@ impl Memory {
         self.rows(&format!("SELECT count(*) FROM {table}")).first().and_then(|r| r[0].trim_start_matches("Count(").trim_end_matches(')').parse().ok()).unwrap_or(0)
     }
     /// Exact answer memo: `key` digests every input that determines a deterministic (greedy) model answer.
-    pub fn answer(&mut self, key: &str) -> Option<(String, String, String)> {
-        self.rows(&format!("SELECT answer, source, route FROM croc_answer WHERE key='{}'", hex(key.as_bytes()))).into_iter().next().map(|r| (unhex(&r[0]), unhex(&r[1]), unhex(&r[2])))
+    /// TC-008B §9: the stored answer is used only while no fact relevant to `question` was stored after it (newer
+    /// authoritative information is never hidden behind an identical prompt). Returns (answer, source, route).
+    pub fn answer(&mut self, key: &str, question: &str) -> Option<(String, String, String)> {
+        let r = self.rows(&format!("SELECT answer, source, route, at FROM croc_answer WHERE key='{}'", hex(key.as_bytes()))).into_iter().next()?;
+        let at: i64 = r[3].parse().unwrap_or(i64::MAX);
+        if self.search(question, 3, 0.5).iter().any(|f| f.fetched >= at) { return None; }
+        Some((unhex(&r[0]), unhex(&r[1]), unhex(&r[2])))
     }
     pub fn add_answer(&mut self, key: &str, answer: &str, source: &str, route: &str) {
         let k = hex(key.as_bytes());
@@ -201,6 +219,21 @@ impl Memory {
         }
         Ok(())
     }
+    /// The decoded text of a fact in `croc_doc` (replaces an earlier version of the same name).
+    fn put_doc(&mut self, name: &str, text: &str) -> Result<(), String> {
+        let q = |x: &str| x.replace('\'', "''");
+        let id = self.doc_id(name).unwrap_or_else(|| self.rows("SELECT max(id) FROM croc_doc").first().and_then(|r| r[0].parse::<i64>().ok()).unwrap_or(0) + 1);
+        self.db.execute(&format!("DELETE FROM croc_doc WHERE id={id}")).map_err(|e| format!("{e:?}"))?;
+        let title = name.rsplit('/').next().unwrap_or(name);
+        self.db.execute(&format!("INSERT INTO croc_doc VALUES({id},'{}','{}','{}',NULL)", q(name), q(title), q(&format!("{title}\n{text}")))).map(|_| ()).map_err(|e| format!("{e:?}"))
+    }
+    fn doc_id(&mut self, name: &str) -> Option<i64> {
+        self.rows(&format!("SELECT id FROM croc_doc WHERE name='{}'", name.replace('\'', "''"))).first().and_then(|r| r[0].parse().ok())
+    }
+    fn doc_text(&mut self, name: &str) -> Option<String> {
+        let b = self.rows(&format!("SELECT body FROM croc_doc WHERE name='{}'", name.replace('\'', "''"))).into_iter().next()?.remove(0);
+        Some(b.split_once('\n').map(|x| x.1.to_string()).unwrap_or(b))
+    }
     /// Store (or supersede) a fact with provenance and validity (`valid_days` from now).
     pub fn add_fact(&mut self, name: &str, text: &str, source: &str, url: &str, valid_days: i64) -> Result<(), String> {
         let place = Place { map: &self.map, point: &|b: &[u8]| Some(lexical_point(b).to_vec()) };
@@ -208,35 +241,53 @@ impl Memory {
         self.k.import(std::iter::once(Ok::<_, std::io::Error>((name.to_string(), doc.as_bytes()))), &[place], &format!("fact {name} from {source}")).map_err(|e| format!("{e:?}"))?;
         let n = hex(name.as_bytes());
         // append-only history: the superseded version is kept with the time it was replaced
+        let old = self.doc_text(name).map(|t| hex(t.as_bytes())).unwrap_or_default();
         for r in self.rows(&format!("SELECT name, source, url, fetched, valid_until, text FROM croc_fact WHERE name='{n}'")) {
-            self.db.execute(&format!("INSERT INTO croc_fact_hist VALUES('{}','{}','{}',{},{},'{}',{})", r[0], r[1], r[2], r[3], r[4], r[5], now())).map_err(|e| format!("{e:?}"))?;
+            let t = if r[5].is_empty() { old.clone() } else { r[5].clone() };
+            self.db.execute(&format!("INSERT INTO croc_fact_hist VALUES('{}','{}','{}',{},{},'{}',{})", r[0], r[1], r[2], r[3], r[4], t, now())).map_err(|e| format!("{e:?}"))?;
         }
+        self.put_doc(name, text)?;
         self.db.execute(&format!("DELETE FROM croc_fact WHERE name='{n}'")).map_err(|e| format!("{e:?}"))?;
-        self.db.execute(&format!("INSERT INTO croc_fact VALUES('{n}','{}','{}',{},{},'{}')", hex(source.as_bytes()), hex(url.as_bytes()), now(), now() + valid_days * 86400, hex(text.as_bytes()))).map_err(|e| format!("{e:?}"))?;
+        self.db.execute(&format!("INSERT INTO croc_fact VALUES('{n}','{}','{}',{},{},'{}')", hex(source.as_bytes()), hex(url.as_bytes()), now(), now() + valid_days * 86400, "")).map_err(|e| format!("{e:?}"))?;
         Ok(())
     }
     /// Exact fact by name (dictionary lookups), if still valid.
     pub fn fact(&mut self, name: &str) -> Option<Fact> {
         let r = self.rows(&format!("SELECT name, source, url, fetched, valid_until, text FROM croc_fact WHERE name='{}'", hex(name.as_bytes()))).into_iter().next()?;
-        (r[4].parse::<i64>().ok()? > now()).then(|| Fact { name: unhex(&r[0]), source: unhex(&r[1]), url: unhex(&r[2]), fetched: r[3].parse().unwrap_or(0), text: unhex(&r[5]), score: 1.0 })
+        if r[4].parse::<i64>().ok()? <= now() { return None; }
+        let text = if r[5].is_empty() { self.doc_text(name)? } else { unhex(&r[5]) };
+        Some(Fact { name: unhex(&r[0]), source: unhex(&r[1]), url: unhex(&r[2]), fetched: r[3].parse().unwrap_or(0), text, score: 1.0 })
     }
-    /// Retrieval: nearest segments in the lexical atlas of the newest knowledge version, mapped to their documents through the
-    /// provenance graph, reranked by keyword overlap with the query; only valid facts with overlap >= `min_overlap` of the query keywords.
+    /// Retrieval (TC-008B §3): BM25 over the decoded fact texts through RustedDuck `hybrid_search` (lexical channel only, its
+    /// snapshot-bound posting index is reused across queries), exact title matches first; the lexical atlas adds candidates only
+    /// when BM25 returns fewer than `k`. Only valid facts with at least `min_overlap` of the query keywords are returned.
     pub fn search(&mut self, query: &str, k: usize, min_overlap: f64) -> Vec<Fact> {
         let q = keywords(query);
         if q.is_empty() { return vec![]; }
-        let names: Vec<String> = match self.k.view(&self.map.name) {
-            Ok(Some(v)) => v.near(&lexical_point(query.as_bytes()), 4 * k).unwrap_or_default().iter()
-                .flat_map(|c| c.sources.iter().map(|o| o.document.key.name.trim_start_matches(crate::symbol::DOCUMENT).to_string()).collect::<Vec<_>>()).collect(),
-            _ => vec![],
-        };
+        let text: String = query.chars().filter(|c| !c.is_control()).take(2000).collect::<String>().replace('\'', "''");
+        let mut names: Vec<String> = self.rows(&format!(
+            "SELECT id FROM hybrid_search('croc_doc','id','body','emb','{text}','[1]',{},{},'rrf',1,0) ORDER BY rank", 4 * k, 16 * k))
+            .into_iter().filter_map(|r| self.rows(&format!("SELECT name FROM croc_doc WHERE id={}", r[0])).into_iter().next().map(|mut n| n.remove(0))).collect();
+        if names.len() < k {
+            if let Ok(Some(v)) = self.k.view(&self.map.name) {
+                names.extend(v.near(&lexical_point(query.as_bytes()), 4 * k).unwrap_or_default().iter()
+                    .flat_map(|c| c.sources.iter().map(|o| o.document.key.name.trim_start_matches(crate::symbol::DOCUMENT).to_string()).collect::<Vec<_>>()));
+            }
+        }
+        let lq = query.to_lowercase();
         let mut seen = std::collections::HashSet::new();
-        let mut out: Vec<Fact> = names.into_iter().filter(|n| seen.insert(n.clone())).filter_map(|n| self.fact(&n)).map(|mut f| {
+        let mut out: Vec<(bool, usize, Fact)> = names.into_iter().filter(|n| seen.insert(n.clone())).enumerate().filter_map(|(i, n)| self.fact(&n).map(|f| (i, f))).map(|(i, mut f)| {
             let kw = keywords(&format!("{} {}", f.name, f.text));
-            f.score = q.intersection(&kw).count() as f64 / q.len() as f64; f }).filter(|f| f.score >= min_overlap).collect();
-        out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
-        out.truncate(k);
-        out
+            f.score = q.intersection(&kw).count() as f64 / q.len() as f64;
+            let title = f.name.rsplit('/').next().unwrap_or("").to_lowercase();
+            (!title.is_empty() && lq.contains(&title), i, f) }).filter(|x| x.2.score >= min_overlap).collect();
+        out.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1))); // exact title, then BM25 rank, then atlas order
+        out.into_iter().take(k).map(|x| x.2).collect()
+    }
+    /// Execution receipt of one request (TC-008B §10, §13): route, model calls, tokens, queue/wall/CPU time, memory, energy
+    /// where measured; JSON text, append-only.
+    pub fn add_receipt(&mut self, json: &str) {
+        let _ = self.db.execute(&format!("INSERT INTO croc_receipt VALUES({},'{}')", now(), hex(json.as_bytes())));
     }
     pub fn add_turn(&mut self, conv: &str, role: &str, text: &str) {
         let seq = self.rows(&format!("SELECT count(*) FROM croc_turn WHERE conv='{}'", hex(conv.as_bytes()))).first().and_then(|r| r[0].trim_start_matches("Count(").trim_end_matches(')').parse::<i64>().ok()).unwrap_or(0);
@@ -270,8 +321,23 @@ mod tests {
         assert_eq!(m.rows("SELECT name, text FROM croc_fact_hist").len(), 1, "superseded fact kept");
         assert!(m.fact("wiki/de/Gold").unwrap().text.contains("hat die Ordnungszahl"));
         m.add_answer("k1", "48.500 Euro", "Text", "5 document");
-        assert_eq!(m.answer("k1").map(|a| a.0), Some("48.500 Euro".to_string()));
-        assert_eq!(m.rows("SELECT v FROM croc_meta WHERE k='schema'")[0][0], "4");
+        assert_eq!(m.answer("k1", "Was kostet das Dach?").map(|a| a.0), Some("48.500 Euro".to_string()));
+        assert_eq!(m.rows("SELECT v FROM croc_meta WHERE k='schema'")[0][0], "5");
+        let h = m.rows("SELECT text FROM croc_fact_hist");
+        assert!(unhex(&h[0][0]).contains("chemisches Element"), "history keeps the superseded text");
+        assert!(m.rows("SELECT name FROM croc_fact WHERE text <> ''").is_empty(), "fact text stored once, in croc_doc");
+        // TC-008B §3: identifiers and short acronyms are found by BM25 over decoded text, exact title first
+        m.add_fact("ops/P-7", "Pumpe P-7 hat den Wartungsintervall 90 Tage.", "Handbuch", "", 30).unwrap();
+        m.add_fact("ops/P-17", "Pumpe P-17 hat den Wartungsintervall 30 Tage.", "Handbuch", "", 30).unwrap();
+        let p = m.search("Wartungsintervall von P-7", 2, 0.3);
+        assert_eq!(p.first().map(|f| f.name.as_str()), Some("ops/P-7"), "{:?}", p.iter().map(|f| &f.name).collect::<Vec<_>>());
+        // TC-008B §9: a cached answer never overrides a newer authoritative fact
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        m.add_answer("k2", "60 Tage", "Text", "5 document");
+        assert!(m.answer("k2", "Wartungsintervall von P-7").is_some());
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        m.add_fact("ops/P-7", "Pumpe P-7 hat den Wartungsintervall 120 Tage.", "Handbuch", "", 30).unwrap();
+        assert!(m.answer("k2", "Wartungsintervall von P-7").is_none(), "newer fact invalidates the memo");
         assert_eq!(m.intents().len(), crate::intent::seed().len());
         m.add_intent_map("ggt von # und #", "gcd", "test");
         assert_eq!(m.intent_map("ggt von # und #").as_deref(), Some("gcd"));

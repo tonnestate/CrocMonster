@@ -460,18 +460,26 @@ impl Knowledge {
             batch.place(&map, segment, &atlas::lexical_point(&bytes[range.clone()]))?;
         }
         self.commit(batch, name)?;
-        // Term evidence first (TC-008 acceptance): the lexical atlas places near-identical boilerplate sections closer to the
-        // question than the one section stating the asked fact, so segments are ranked by the question's terms weighted by
-        // their rarity in this document (idf); atlas neighbours only fill the remaining places. The question itself is skipped.
-        let qk = crate::context::keywords(query);
-        let segs: Vec<(Range<usize>, std::collections::HashSet<String>)> = doc.segments.iter()
-            .filter(|(r, _)| String::from_utf8_lossy(&bytes[r.clone()]).trim() != query.trim())
-            .map(|(r, _)| (r.clone(), crate::context::keywords(&String::from_utf8_lossy(&bytes[r.clone()])))).collect();
-        let n = segs.len() as f64;
-        let idf = |w: &String| (n / segs.iter().filter(|s| s.1.contains(w)).count().max(1) as f64).ln();
-        let mut scored: Vec<(f64, Range<usize>)> = segs.iter().map(|(r, ks)| (qk.iter().filter(|w| ks.contains(*w)).map(idf).sum::<f64>(), r.clone()))
-            .filter(|x| x.0 > 0.0).collect();
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.start.cmp(&b.1.start)));
+        // Term evidence first (TC-008 acceptance; TC-008B §3): the lexical atlas places near-identical boilerplate sections
+        // closer to the question than the one section stating the asked fact, so segments are ranked by RustedDuck BM25
+        // (`hybrid_search`, lexical channel only) over their decoded text; atlas neighbours only fill the remaining places.
+        // The question itself is skipped.
+        let mut seg = rustedduck::database::Database::default();
+        let quote = |t: &str| t.replace('\'', "''");
+        let mut rows = vec![];
+        for (i, (r, _)) in doc.segments.iter().enumerate() {
+            let t = String::from_utf8_lossy(&bytes[r.clone()]);
+            if t.trim() != query.trim() { rows.push(format!("({i},'{}',NULL)", quote(&t))); }
+        }
+        let q: String = query.chars().filter(|c| !c.is_control()).take(2000).collect();
+        let bm25 = |seg: &mut rustedduck::database::Database| -> Option<Vec<rustedduck::hybrid::HybridHit>> {
+            seg.execute("CREATE TABLE seg(id BIGINT, body VARCHAR, emb DOUBLE[])").ok()?;
+            for chunk in rows.chunks(256) { seg.execute(&format!("INSERT INTO seg VALUES {}", chunk.join(","))).ok()?; }
+            let o = rustedduck::hybrid::HybridOptions { limit: k.max(1), prefetch: (4 * k).max(16), lexical_weight: 1.0, semantic_weight: 0.0, ..Default::default() };
+            seg.hybrid_search("seg", "id", "body", "emb", &q, &[1.0], o).ok()
+        };
+        let scored: Vec<(f64, Range<usize>)> = if rows.is_empty() { vec![] } else { bm25(&mut seg).unwrap_or_default() }.into_iter()
+            .filter(|h| h.lexical_score.is_some_and(|x| x > 0.0)).map(|h| (h.score, doc.segments[h.id as usize].0.clone())).collect();
         let mut hits: Vec<(Range<usize>, Vec<u8>)> = scored.into_iter().take(k).map(|(_, r)| (r.clone(), bytes[r].to_vec())).collect();
         let view = self.view(&map.name)?.ok_or(Error::Corrupt)?;
         // Source-aware (TC-007G item 5): the document filter runs inside the nearest search, so the k nearest segments of

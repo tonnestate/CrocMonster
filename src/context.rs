@@ -60,10 +60,20 @@ pub struct Entry { pub phrase: String, pub canon: String }
 #[derive(Debug, Default)]
 pub struct Receipt {
     pub source_units: usize, pub cir_units: usize, pub kept_units: usize, pub dup_removed: usize,
+    /// TC-008B §6: lossless exact duplicates vs lossy near-duplicate merges, and near-duplicates kept apart because they differ
+    /// in a number or a negation (contradictory statements are never merged).
+    pub exact_dups: usize, pub near_merged: usize, pub contradictions_kept: usize,
     pub source_tokens: usize, pub compiled_tokens: usize, pub substitutions: Vec<String>, pub substitution_saved: usize,
     pub expandable: Vec<String>, pub fidelity_ok: bool, pub missing_numbers: Vec<String>, pub procedure: Option<String>,
 }
 
+/// Negation words of a text (German and English), compared before two near-duplicates are merged.
+fn negations(s: &str) -> Vec<String> {
+    const NEG: [&str; 16] = ["nicht", "kein", "keine", "keinen", "keiner", "keinem", "keines", "nie", "niemals", "ohne", "not", "no", "never", "none", "without", "nor"];
+    let mut v: Vec<String> = s.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| NEG.contains(w) || w.ends_with("n't")).map(str::to_string).collect();
+    v.sort();
+    v
+}
 fn numbers(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -104,12 +114,17 @@ pub fn compile(task: &str, units: Vec<Unit>, procedures: &[Procedure], dict: &[E
     for u in units {
         if u.text.is_empty() { continue; }
         let ku = keywords(&u.text);
-        if let Some(e) = cir.iter_mut().find(|e| e.text.to_lowercase() == u.text.to_lowercase() || jaccard(&keywords(&e.text), &ku) >= 0.85) {
+        let exact = cir.iter().position(|e| e.text.to_lowercase() == u.text.to_lowercase());
+        let near = exact.or_else(|| cir.iter().position(|e| jaccard(&keywords(&e.text), &ku) >= 0.85));
+        if let Some(i) = near.filter(|&i| exact.is_some() || (numbers(&cir[i].text) == numbers(&u.text) && negations(&cir[i].text) == negations(&u.text))) {
+            let e = &mut cir[i];
+            if exact.is_some() { r.exact_dups += 1 } else { r.near_merged += 1 }
             if u.crit < e.crit { e.crit = u.crit; }
             e.refs.extend(u.refs);
             r.dup_removed += 1;
             continue;
         }
+        if near.is_some() { r.contradictions_kept += 1; }
         cir.push(u);
     }
     r.cir_units = cir.len();
@@ -185,6 +200,21 @@ mod tests {
         assert!(txt.contains("330") && txt.contains("2024") && !txt.contains("Hallo"), "{txt}");
         assert!(r.fidelity_ok);
         assert!(r.substitutions.is_empty(), "word count is unchanged by the substitution, so it must not apply");
+        assert_eq!((r.exact_dups, r.near_merged), (0, 1));
+    }
+    #[test]
+    fn contradictory_near_duplicates_are_kept_apart() { // TC-008B §6
+        let count = |s: &str| s.split_whitespace().count();
+        let us = vec![Unit::new("a", "fact", "Das Ventil V-3 ist im Normalbetrieb geöffnet und wird täglich geprüft."),
+            Unit::new("b", "fact", "Das Ventil V-3 ist im Normalbetrieb nicht geöffnet und wird täglich geprüft."),
+            Unit::new("c", "fact", "Die Pumpe P-7 hat den Wartungsintervall 90 Tage laut Handbuch Ausgabe."),
+            Unit::new("d", "fact", "Die Pumpe P-7 hat den Wartungsintervall 120 Tage laut Handbuch Ausgabe."),
+            Unit::new("e", "fact", "Die Pumpe P-7 hat den Wartungsintervall 120 Tage laut Handbuch Ausgabe.")];
+        let procs = vec![Procedure { id: "p".into(), triggers: vec!["Wartungsintervall Pumpe".into()], steps: vec!["Schritt: Intervall aus dem Handbuch lesen".into()] }];
+        let (txt, r) = compile("Welcher Wartungsintervall gilt für P-7 und ist V-3 geöffnet?", us, &procs, &[], 200, &count);
+        assert_eq!((r.exact_dups, r.near_merged, r.contradictions_kept), (1, 0, 2), "{r:?}");
+        assert!(txt.contains("nicht geöffnet") && txt.contains("90") && txt.contains("120") && txt.contains("Handbuch lesen"), "{txt}");
+        assert_eq!(r.procedure.as_deref(), Some("p"));
     }
     #[test]
     fn long_history_keeps_the_relevant_paragraph() { // TC-006 c1

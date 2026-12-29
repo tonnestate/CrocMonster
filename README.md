@@ -22,6 +22,7 @@ crocmonster ask "Wie viele Primzahlen gibt es zwischen 10 und 30?"
 crocmonster ask "Nenne ein Synonym für fröhlich"      # dictionary route, no model call
 crocmonster import-lexicon openthesaurus.txt --source openthesaurus   # optional synonym sets (LGPL, not shipped)
 crocmonster models               # weights found in <data>/models
+crocmonster assess changes.csv   # incremental reassessment after observation changes (RustedDuck dependency graph)
 ```
 
 Requests are first matched against native intents (`src/intent.rs`): grammar patterns compiled into one DFA, typed
@@ -54,6 +55,13 @@ checked against the text) → model without reasoning → bounded reasoning. Def
 Settings live in `<data>/config.env` (written once by `install.sh`: port, bind address, budget). The mechanisms and their sources are listed
 in `INTEGRATION.md`; third-party notices in `THIRD-PARTY.md`. RustedDuck stays an independent product and
 is used here through its public crate interface.
+
+TC-008B (29 December 2026) recombined existing RustedDuck capabilities into the product instead of adding algorithms: facts
+and document segments are ranked by RustedDuck BM25 over decoded text; `crocmonster assess` reassesses operating-state
+memberships incrementally on RustedDuck's dependency graph and states whether a new decision is required or the evidence is
+insufficient (`Unknown`); the context compiler receives verified procedures and never merges statements that differ in a
+number or a negation; cheap requests are answered between generated tokens, identical concurrent requests are computed once.
+Details, correctness conditions, evidence and what is unmeasured: INTEGRATION.md, section TC-008B.
 
 ## Vision: powerful artificial intelligence without GPUs
 

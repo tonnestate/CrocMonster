@@ -19,7 +19,11 @@ pub struct Use { pub prompt: usize, pub reused: usize, pub generated: usize, pub
 /// not bytes: a restore is one copy, not a parse; at most CROC_SNAPS (default 6), least recently used first out.
 pub struct Llm { e: engine::Engine, t: tok::Tok, st: engine::State, lg: Vec<f32>, eog: Vec<u32>, pbuf: Vec<u8>, poff: Vec<u32>,
                  pub n_vocab: usize, pub hist: Vec<i32>, pub snaps: Vec<(Vec<i32>, engine::State)>, pub total: Use,
-                 dfas: std::collections::HashMap<String, dense::DFA<Vec<u32>>> }
+                 dfas: std::collections::HashMap<String, dense::DFA<Vec<u32>>>,
+                 /// TC-008B: end of the request; prompt processing and generation stop there (set by the caller per request)
+                 pub deadline: Option<Instant>,
+                 /// TC-008B: compute the confidence only for callers that consume it (the probe); otherwise one vocabulary pass less per token
+                 pub want_conf: bool }
 
 impl Llm {
     /// `lib`, `n_ctx`, `batch` are ignored (llama reference arguments); threads come from the engine's own settings.
@@ -30,7 +34,7 @@ impl Llm {
         let (mut pbuf, mut poff) = (Vec::new(), vec![0u32]);
         for i in 0..t.text.len() as u32 { pbuf.extend(t.decode(&[i])); poff.push(pbuf.len() as u32); }
         let e = engine::Engine::load(model);
-        Ok(Llm { n_vocab: e.n_vocab, e, t, st: engine::State::new(), lg: Vec::new(), eog, pbuf, poff, hist: Vec::new(), snaps: Vec::new(), total: Use::default(), dfas: Default::default() })
+        Ok(Llm { n_vocab: e.n_vocab, e, t, st: engine::State::new(), lg: Vec::new(), eog, pbuf, poff, hist: Vec::new(), snaps: Vec::new(), total: Use::default(), dfas: Default::default(), deadline: None, want_conf: true })
     }
     pub fn encode(&self, s: &str) -> Vec<i32> { self.t.encode(s).into_iter().map(|x| x as i32).collect() }
     pub fn count(&self, s: &str) -> usize { self.t.encode(s).len() }
@@ -52,12 +56,18 @@ impl Llm {
         if self.snaps.len() >= cap { self.snaps.remove(0); }
         self.snaps.push((self.hist.clone(), self.st.clone()));
     }
-    fn eval(&mut self, toks: &[i32]) {
+    /// False when the deadline ended prompt processing between chunks (the history then holds what was evaluated).
+    fn eval(&mut self, toks: &[i32]) -> bool {
         // prompt chunk: every chunk reads the routed experts' weights once (MoE grouping), so fewer, larger chunks = fewer weight passes
         let n = std::env::var("CROC_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512usize).max(1); // TC-007: 512 vs 64 on a 540-token prompt: 90.0 vs 116.1 s, same continuation
-        for ch in toks.chunks(n) { let c: Vec<u32> = ch.iter().map(|&x| x as u32).collect(); self.lg = self.e.eval(&c, &mut self.st, &mut |_, _, _| {}); }
-        self.hist.extend(toks);
+        for ch in toks.chunks(n) {
+            if self.late() { return false; }
+            let c: Vec<u32> = ch.iter().map(|&x| x as u32).collect(); self.lg = self.e.eval(&c, &mut self.st, &mut |_, _, _| {});
+            self.hist.extend(ch);
+        }
+        true
     }
+    fn late(&self) -> bool { self.deadline.is_some_and(|d| Instant::now() >= d) }
     /// Bring the context to exactly `toks`: continue when the history is a prefix, else restore the longest stored state that is
     /// a strict prefix (the recurrent layers cannot be cut back), else start from zero. At least one token is evaluated so the
     /// logits belong to the last prompt token.
@@ -73,7 +83,7 @@ impl Llm {
         u.reused = self.hist.len();
         let rest = toks[self.hist.len()..].to_vec();
         if rest.is_empty() { return Err("empty prompt".into()); }
-        self.eval(&rest);
+        if !self.eval(&rest) { return Err("deadline reached during prompt processing".into()); }
         u.prompt = rest.len();
         u.prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
         self.total.prompt += u.prompt; self.total.reused += u.reused; self.total.prompt_ms += u.prompt_ms;
@@ -95,11 +105,14 @@ impl Llm {
             None => dense::Builder::new().configure(dense::Config::new().match_kind(MatchKind::All)).build(g).map_err(|e| format!("grammar: {e}"))? }) };
         let mut ds: Option<StateID> = dfa.as_ref().map(|d| d.start_state(&start::Config::new().anchored(Anchored::Yes))).transpose().map_err(|e| format!("grammar start: {e}"))?;
         let t0 = Instant::now();
-        let (mut out, mut lp) = (Vec::<i32>::new(), 0f64);
+        let (mut out, mut lp, mut text) = (Vec::<i32>::new(), 0f64, Vec::<u8>::new());
         for _ in 0..max {
+            if self.late() { break; }
             let l = &self.lg;
-            let mx = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            lp -= l.iter().map(|&v| ((v - mx) as f64).exp()).sum::<f64>().ln(); // confidence as in the reference (E1-56)
+            if self.want_conf { // confidence as in the reference (E1-56), only when the caller consumes it
+                let mx = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                lp -= l.iter().map(|&v| ((v - mx) as f64).exp()).sum::<f64>().ln();
+            }
             let pick = match (&dfa, ds) {
                 (None, _) => l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |a, (i, &v)| if v > a.1 { (i, v) } else { a }).0,
                 (Some(d), Some(s)) => {
@@ -109,30 +122,56 @@ impl Llm {
                     let ok = |t: usize| if self.eog.contains(&(t as u32)) { done.then_some((t, s)) } else { walk(t).map(|x| (t, x)) };
                     // the unconstrained argmax usually fits the grammar: sort the vocabulary only when it does not
                     let best = l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |a, (i, &v)| if v > a.1 { (i, v) } else { a }).0;
-                    let Some((t, nx)) = ok(best).or_else(|| { let mut order: Vec<usize> = (0..l.len()).collect();
-                        order.sort_unstable_by(|&a, &b| l[b].partial_cmp(&l[a]).unwrap_or(std::cmp::Ordering::Equal));
-                        order.into_iter().find_map(ok) }) else { break };
+                    // otherwise the tokens in descending logit order until one fits: a heap built in O(V) and popped only as far as
+                    // needed, instead of sorting the whole vocabulary (ties: lower token id first, deterministic)
+                    let Some((t, nx)) = ok(best).or_else(|| next_fitting(l, ok)) else { break };
                     ds = Some(nx); t
                 }
                 _ => break,
             };
             if self.eog.contains(&(pick as u32)) { break; }
             out.push(pick as i32);
-            self.eval(&[pick as i32]);
-            if stop(&self.decode(&out)) { break; }
+            text.extend_from_slice(self.piece(pick as i32)); // the text grows by one piece; not decoded again from the start
+            if !self.eval(&[pick as i32]) { break; }
+            if stop(&String::from_utf8_lossy(&text)) { break; }
         }
         if let (Some(g), Some(d)) = (grammar, dfa) { self.dfas.insert(g.to_string(), d); }
         u.generated = out.len();
-        u.conf = (lp / (out.len() + 1) as f64).exp();
+        u.conf = if self.want_conf { (lp / (out.len() + 1) as f64).exp() } else { f64::NAN };
         u.gen_ms = t0.elapsed().as_secs_f64() * 1e3;
         self.total.generated += u.generated; self.total.gen_ms += u.gen_ms;
         Ok((self.decode(&out), u))
     }
 }
 
+/// The first token, in descending logit order (ties: lower id first), for which `ok` holds: the order a full descending sort
+/// gives, found by popping a heap built in O(V) only until a token fits.
+fn next_fitting<T>(l: &[f32], mut ok: impl FnMut(usize) -> Option<T>) -> Option<T> {
+    #[derive(PartialEq)]
+    struct K(f32, usize);
+    impl Eq for K {}
+    impl PartialOrd for K { fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(o)) } }
+    impl Ord for K { fn cmp(&self, o: &Self) -> std::cmp::Ordering { self.0.total_cmp(&o.0).then(o.1.cmp(&self.1)) } }
+    let mut h = std::collections::BinaryHeap::from(l.iter().enumerate().map(|(i, &v)| K(v, i)).collect::<Vec<_>>());
+    while let Some(K(_, i)) = h.pop() { if let Some(x) = ok(i) { return Some(x); } }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn heap_selection_matches_the_full_descending_order() {
+        let l: Vec<f32> = (0..5000u32).map(|i| ((i.wrapping_mul(2654435761) >> 7) % 997) as f32 * 0.01 - 3.0).collect();
+        let mut order: Vec<usize> = (0..l.len()).collect();
+        order.sort_by(|&a, &b| l[b].total_cmp(&l[a]).then(a.cmp(&b)));
+        for k in [0usize, 1, 7, 400, 4999] {
+            let allowed: std::collections::HashSet<usize> = order[k..].iter().copied().step_by(3).collect();
+            let want = order.iter().copied().find(|t| allowed.contains(t));
+            assert_eq!(next_fitting(&l, |t| allowed.contains(&t).then_some(t)), want);
+        }
+        assert_eq!(next_fitting(&l, |_| None::<usize>), None);
+    }
     #[test]
     fn program_grammar_accepts_programs_and_rejects_prose() {
         let d = dense::Builder::new().configure(dense::Config::new().match_kind(MatchKind::All)).build(PROGRAM_GRAMMAR).unwrap();

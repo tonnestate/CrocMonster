@@ -222,6 +222,16 @@ impl Solver {
     }
 
     /// Record of a stored template, if any.
+    /// Verified capabilities as context procedures (TC-008B §6): each confirmed skeleton whose template carries the verified
+    /// status becomes one procedure (triggers: the skeleton's words; step: the checked template). Candidates are never offered.
+    pub fn procedures(&mut self) -> Vec<crate::context::Procedure> {
+        let idx = self.cap.get_text(NEAR_INDEX).map(|x| x.0).unwrap_or_default();
+        idx.split('\u{1e}').filter(|c| !c.is_empty()).filter_map(|sk| {
+            let (payload, domain) = self.cap.get_text(sk)?;
+            (domain == VERIFIED).then(|| crate::context::Procedure { id: sk.to_string(), triggers: vec![sk.replace('#', " ")],
+                steps: vec![format!("Verifizierter Rechenweg für \"{sk}\": {}", split_guards(&payload).1)] })
+        }).collect()
+    }
     pub fn record_of(&mut self, text: &str) -> Option<String> { self.cap.get_text(&format!("{}#record", skeleton(text))).map(|x| x.0) }
 
     /// Promotes the candidate template of `text` when an independent procedure (`how`, e.g. a native intent) computed the
