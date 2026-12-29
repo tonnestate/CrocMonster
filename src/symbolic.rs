@@ -201,6 +201,20 @@ impl Capabilities {
         m.into_iter().collect()
     }
 
+    /// Moves every text capability of domain `from` to domain `to` (same class, payload kept, `note` appended to the
+    /// evidence). Nothing is deleted. Returns the number of rows moved.
+    pub fn move_domain(&mut self, from: &str, to: &str, note: &str) -> Result<usize, String> {
+        if ![to, note].iter().all(|s| plain(s)) { return Err("text outside the allowed character set".into()); }
+        let e = |r: Result<_, rustedduck::database::DatabaseError>| r.map(|_| ()).map_err(|x| format!("{x:?}"));
+        let Ok(rustedduck::database::ResultSet::Rows { rows, .. }) = self.db.execute(&format!("SELECT class, formula, evidence FROM croc_capability WHERE domain='{from}'")) else { return Ok(0) };
+        for r in &rows {
+            let [rustedduck::database::Value::Text(c), rustedduck::database::Value::Text(f), rustedduck::database::Value::Text(ev)] = r.as_slice() else { continue };
+            e(self.db.execute(&format!("DELETE FROM croc_capability WHERE class='{c}'")))?;
+            e(self.db.execute(&format!("INSERT INTO croc_capability VALUES('{c}','{f}','{to}','{ev}; {note}')")))?;
+        }
+        Ok(rows.len())
+    }
+
     /// Retires one text capability (by its class text), kept as in `retire_text`. False if it is not stored.
     pub fn retire_one(&mut self, class_text: &str, reason: &str) -> Result<bool, String> {
         if !plain(reason) { return Err("text outside the allowed character set".into()); }

@@ -142,6 +142,8 @@ impl St {
                         let (a, b) = (calc::evaluate(&u.nums[0]).and_then(|x| x.integer()), calc::evaluate(&u.nums[1]).and_then(|x| x.integer()));
                         if let (Some(a), Some(b)) = (a, b) { if let Some(e) = calc::func("primes", &[Q { num: a + 1, den: 1 }, Q { num: b - 1, den: 1 }]) { if e != v { note = format!(" (Grenzen eingeschlossen; ohne die Grenzen: {e})"); } } }
                     }
+                    // TC-007G: a deterministic intent answer is an independent reading; it promotes a candidate template of this task
+                    if let Some(sv) = self.sv.as_mut() { if sv.validate_with(task, v, &format!("native intent {name} ({prog})")) { st.steps.push("candidate template validated by this intent".into()); } }
                     return Some((format!("{}{note}", fmt_value(v, Some(&sql))), format!("Intent „{name}“ ({how}) → {prog} → RustedDuck (SQL)")));
                 }
                 // free-text intents: the slot is the request's own words after the matched prefix
@@ -379,6 +381,7 @@ impl St {
                         st.route = "2 word problem".into();
                         st.steps.push(format!("one well-typed reading; program: {}", w.program.replace('\n', "; ")));
                         st.steps.push(format!("units {uc:?}; sql: {}", sql.lines().last().unwrap_or("").chars().take(160).collect::<String>()));
+                        if let Some(sv) = self.sv.as_mut() { if sv.validate_with(&task, v, "typed word composition") { st.steps.push("candidate template validated by the typed reading".into()); } }
                         return (format!("{} {}", fmt_value(v, Some(&sql)), w.unit), format!("Typisierte Zusammensetzung ({}) → RustedDuck (SQL)", w.program.replace('\n', "; ")));
                     }
                     st.steps.push(format!("typed reading rejected (sql {v}, calc {c}, units {uc:?})"));

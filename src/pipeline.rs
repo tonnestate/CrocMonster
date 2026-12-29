@@ -149,6 +149,10 @@ fn words(sk: &str) -> std::collections::HashSet<String> {
 }
 
 const NEAR_INDEX: &str = "#near-index";
+/// Template domains: verified = independently validated, reused without a model call; candidate = agreement only.
+const VERIFIED: &str = "crocformal";
+const CANDIDATE: &str = "crocformal-candidate";
+const SCHEMA: &str = "#capability-schema-2";
 
 /// Agreement of two templates and its kind: an exact proof in the rational fragment (`exact::same`), otherwise agreement
 /// at 8 fixed pseudo-random points (evidence). A proved difference rejects even when the points agree.
@@ -176,21 +180,70 @@ fn split_guards(payload: &str) -> (Vec<(usize, Q)>, &str) {
 
 impl Solver {
     pub fn open(dir: &str) -> Result<Self, String> {
-        Ok(Solver { last_sql: None, cap: Capabilities::open(dir).map_err(|e| format!("{e:?}"))?, pool: HashMap::new(), tiebreak: std::env::var("CROC_F3").is_ok_and(|v| v == "1") })
+        let mut s = Solver { last_sql: None, cap: Capabilities::open(dir).map_err(|e| format!("{e:?}"))?, pool: HashMap::new(), tiebreak: std::env::var("CROC_F3").is_ok_and(|v| v == "1") };
+        // TC-007G: templates stored before the validation step rest on agreement of formalizations only; they become
+        // candidates once (kept, not deleted) and are promoted only by an independent reading
+        if s.cap.get_text(SCHEMA).is_none() {
+            s.cap.move_domain(VERIFIED, CANDIDATE, "reclassified 2026-12-29 as candidate: agreement of formalizations only, original task not recorded")?;
+            s.cap.put_text(SCHEMA, "verified = independently validated; candidate = agreement only", "crocformal-schema", "capability schema 2")?;
+        }
+        Ok(s)
     }
 
-    /// Stored capability only (no model call): the confirmed template of the task's skeleton, if its guards hold.
+    /// Independent reading of a task (TC-007G): the typed word composition (deterministic, no model) gives the same unique
+    /// value and the template is unit-consistent. Agreement between formalizations is not such a reading.
+    fn independent(text: &str, p: &crate::formal::Program, v: Q) -> Option<String> {
+        if crate::units::check(text, p) == crate::units::Verdict::Inconsistent { return None; }
+        match crate::word::solve(text) {
+            crate::word::Outcome::Unique(w) if w.value == v => Some(format!("typed word composition: {}", w.program.replace('\n', "; "))),
+            _ => None,
+        }
+    }
+
+    /// Writes the record of a stored template: original task, parameter contract, validation evidence, status.
+    fn record(&mut self, sk: &str, text: &str, payload: &str, status: &str, evidence: &str) {
+        let (guards, _) = split_guards(payload);
+        let g: Vec<String> = guards.iter().map(|(j, q)| format!("slot {j} = {q}")).collect();
+        let rec = format!("status: {status}\ntask: {text}\ncontract: {} slots; guards [{}]; unit signature [{}]; units consistent\nevidence: {evidence}",
+            numbers(text).len(), g.join(", "), signature(sk).join(", "));
+        let _ = self.cap.put_text(&format!("{sk}#record"), &rec, "crocformal-record", status);
+    }
+
+    /// Record of a stored template, if any.
+    pub fn record_of(&mut self, text: &str) -> Option<String> { self.cap.get_text(&format!("{}#record", skeleton(text))).map(|x| x.0) }
+
+    /// Promotes the candidate template of `text` when an independent procedure (`how`, e.g. a native intent) computed the
+    /// same value for this task. True if promoted.
+    pub fn validate_with(&mut self, text: &str, value: Q, how: &str) -> bool {
+        let sk = skeleton(text);
+        let Some((payload, domain)) = self.cap.get_text(&sk) else { return false };
+        if domain != CANDIDATE { return false; }
+        let Some(v) = instantiate(split_guards(&payload).1, text).and_then(|p| crate::sqlexec::execute(&p)).map(|x| x.0) else { return false };
+        if v != value { return false; }
+        self.store(&sk, &payload, VERIFIED, text, &format!("validated by {how}"));
+        true
+    }
+
+    /// Stored capability only (no model call): the verified template of the task's skeleton, if its applicability
+    /// conditions hold (guards, slot count, unit consistency). A candidate answers only when the independent reading of
+    /// this task agrees; it is then promoted to verified.
     pub fn lookup(&mut self, text: &str) -> Option<Q> {
         self.last_sql = None;
         let nums = numbers(text);
         let sk = skeleton(text);
-        let (payload, _) = self.cap.get_text(&sk).or_else(|| self.cap.get_text(&format!("~{}", canon(&sk))))?;
+        let (payload, domain) = self.cap.get_text(&sk).or_else(|| self.cap.get_text(&format!("~{}", canon(&sk))))?;
         let (guards, tpl) = split_guards(&payload);
         if !guards.iter().all(|(j, q)| nums.get(*j) == Some(q)) { return None; }
         // E1-59: the stored template runs in RustedDuck as SQL; calc.rs cross-checks
         let p = instantiate(tpl, text)?;
         let (v, sql) = crate::sqlexec::execute(&p)?;
-        (p.eval().map(|x| x.0) == Some(v)).then(|| { self.last_sql = Some(sql); v })
+        if p.eval().map(|x| x.0) != Some(v) || crate::units::check(text, &p) == crate::units::Verdict::Inconsistent { return None; }
+        if domain != VERIFIED {
+            let how = Self::independent(text, &p, v)?;
+            self.store(&sk, &payload, VERIFIED, text, &how);
+        }
+        self.last_sql = Some(sql);
+        Some(v)
     }
 
     /// A confirmed template of a reworded skeleton: same slot count and unit signature, content-word overlap >= 1/2.
@@ -204,10 +257,23 @@ impl Solver {
         Some(self.cap.get_text(&best)?.0)
     }
 
-    /// Stores a confirmed template under its skeleton, its cosmetic form and the reword index.
-    fn confirm(&mut self, sk: &str, payload: &str, evidence: &str) {
-        let _ = self.cap.put_text(sk, payload, "crocformal", evidence);
-        let _ = self.cap.put_text(&format!("~{}", canon(sk)), payload, "crocformal", evidence);
+    /// Stores a template confirmed by agreeing formalizations: verified if this task has an independent reading with the
+    /// same value, otherwise a candidate (reused only after independent validation).
+    fn confirm(&mut self, sk: &str, payload: &str, evidence: &str, text: &str) {
+        let how = instantiate(split_guards(payload).1, text).and_then(|p| { let v = crate::sqlexec::execute(&p)?.0; Self::independent(text, &p, v) });
+        match how {
+            Some(h) => self.store(sk, payload, VERIFIED, text, &format!("{evidence}; {h}")),
+            None => self.store(sk, payload, CANDIDATE, text, &format!("{evidence}; no independent reading yet")),
+        }
+    }
+
+    /// Stores a template with its status under its skeleton, its cosmetic form, its record and the reword index.
+    fn store(&mut self, sk: &str, payload: &str, domain: &str, text: &str, evidence: &str) {
+        let status = if domain == VERIFIED { "verified" } else { "candidate" };
+        let plain: String = evidence.chars().filter(|c| c.is_ascii_alphanumeric() || " _.,:;=+*/<>()|-".contains(*c)).collect();
+        let _ = self.cap.put_text(sk, payload, domain, &plain);
+        let _ = self.cap.put_text(&format!("~{}", canon(sk)), payload, domain, &plain);
+        self.record(sk, text, payload, status, evidence);
         let old = self.cap.get_text(NEAR_INDEX).map(|x| x.0).unwrap_or_default();
         let mut idx: Vec<&str> = old.split('\u{1e}').filter(|c| !c.is_empty() && *c != sk).collect();
         idx.push(sk);
@@ -249,6 +315,14 @@ impl Solver {
                         _ => "formalization-only" } }
                 }
             };
+            // record the original task where the conversation memory knows it; promote on an independent reading
+            let src = texts.iter().find(|t| skeleton(t) == sk).cloned();
+            let domain = self.cap.get_text(sk).map(|x| x.1).unwrap_or_default();
+            if verdict == "independent" && domain == CANDIDATE { self.store(sk, &payload, VERIFIED, src.as_deref().unwrap_or(&text), "semantic audit: typed word composition agrees"); }
+            else if let (Some(t), true) = (&src, self.cap.get_text(&format!("{sk}#record")).is_none()) {
+                let status = if domain == VERIFIED { "verified" } else { "candidate" };
+                self.record(sk, t, &payload, status, &format!("semantic audit: {verdict}; stored before records"));
+            }
             out.push((sk.to_string(), verdict, format!("{text} -> {}", run.map_or("no value".into(), |(v, _)| v.to_string()))));
         }
         out
@@ -287,7 +361,7 @@ impl Solver {
                     && check(v1, x1.unused.as_deref().unwrap_or(&[]));
                 if agree {
                     self.last_sql = run.map(|r| r.1);
-                    self.confirm(&sk, &payload, &format!("reworded task: one checked formalization and a confirmed template {}", kind.as_deref().unwrap_or("")));
+                    self.confirm(&sk, &payload, &format!("reworded task: one checked formalization and a stored template {}", kind.as_deref().unwrap_or("")), text);
                     return (Some(v1), Source::Model { calls: 1 });
                 }
             }
@@ -332,7 +406,7 @@ impl Solver {
             }
         }
         let changed = (pool.len() != before).then(|| pool.clone());
-        if let Some((payload, kind)) = confirmed { self.confirm(&sk, &payload, &format!("two checked formalizations {kind}")); }
+        if let Some((payload, kind)) = confirmed { self.confirm(&sk, &payload, &format!("two checked formalizations {kind}"), text); }
         if let Some(p) = changed { save_pool(&mut self.cap, &sk, &p); }
         if ok {
             (value, Source::Model { calls })
@@ -363,6 +437,9 @@ mod tests {
             if p.contains("Lege zuerst") { format!("x = {a}; y = {b}; answer = x*y + x") } else { format!("answer = {a}*({b}+1)") }
         };
         for (a, b) in [(7, 12), (9, 15)] { s.answer(&format!("Ein Paket wiegt {a} kg, es gibt {b} Pakete und noch eins."), &mut model); }
+        // agreement alone leaves a candidate; an independent procedure validates it
+        assert!(s.record_of("Ein Paket wiegt 9 kg, es gibt 15 Pakete und noch eins.").is_some_and(|r| r.starts_with("status: candidate")));
+        assert!(s.validate_with("Ein Paket wiegt 9 kg, es gibt 15 Pakete und noch eins.", Q { num: 144, den: 1 }, "test reading"));
         // cosmetic variant: no call
         let mut never = |_: &str| -> String { panic!("model called for a cosmetic variant") };
         let (v, src) = s.answer("ein paket  wiegt 2 kg, es gibt 3 Pakete und noch eins", &mut never);
@@ -372,9 +449,8 @@ mod tests {
         let mut one = |p: &str| -> String { calls += 1; let n = numbers(p); format!("answer = {}*({}+1)", n[0].integer().unwrap(), n[1].integer().unwrap()) };
         let (v, src) = s.answer("Jedes Paket wiegt 4 kg; wir haben 5 Pakete und noch eins dazu.", &mut one);
         assert_eq!((v.and_then(|q| q.integer()), src, calls), (Some(24), Source::Model { calls: 1 }, 1));
-        // the reworded skeleton is now known: no call
-        let (v, src) = s.answer("Jedes Paket wiegt 6 kg; wir haben 2 Pakete und noch eins dazu.", &mut never);
-        assert_eq!((v.and_then(|q| q.integer()), src), (Some(18), Source::Capability));
+        // the reworded skeleton is stored, but only as a candidate (its evidence is agreement)
+        assert!(s.lookup("Jedes Paket wiegt 6 kg; wir haben 2 Pakete und noch eins dazu.").is_none());
         // swapped roles: the fresh formalization is not equivalent, so the normal two-call path decides
         let mut calls = 0;
         let mut swap = |p: &str| -> String { calls += 1; let n = numbers(p); format!("answer = {}*({}+1)", n[1].integer().unwrap(), n[0].integer().unwrap()) };
@@ -394,7 +470,7 @@ mod tests {
         let mut s = Solver::open(&path).unwrap();
         let texts = std::env::var("CROC_CAP_TEXTS").ok().and_then(|d| crate::memory::Memory::open(&d).ok()).map(|mut m| m.user_texts()).unwrap_or_default();
         let rows = s.audit(&texts);
-        eprintln!("templates stored: {}, audited (source text known): {}, source texts: {}", s.cap.count("crocformal"), rows.len(), texts.len());
+        eprintln!("templates (rows incl. normal forms): verified {}, candidate {}, records {}; audited (source text known): {}, source texts: {}", s.cap.count(VERIFIED), s.cap.count(CANDIDATE), s.cap.count("crocformal-record"), rows.len(), texts.len());
         let mut n = std::collections::BTreeMap::new();
         for (sk, v, ex) in &rows { *n.entry(*v).or_insert(0) += 1; if *v != "independent" && *v != "formalization-only" { eprintln!("{v}: {sk} | {ex}"); } }
         eprintln!("audit: {n:?} of {}", rows.len());
@@ -435,6 +511,27 @@ mod tests {
     }
 
     #[test]
+    fn stored_templates_become_candidates_once_and_are_kept() {
+        let dir = std::env::temp_dir().join(format!("croc-pipeline-m-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let t = "Ein Kino hat 12 Reihen mit je 20 Plätzen. Wie viele Plätze gibt es?";
+        {   // a template stored before the validation step (domain crocformal, no record)
+            let mut c = Capabilities::open(dir.to_str().unwrap()).unwrap();
+            let tpl = template(t, &Program::parse("answer = 12*20").unwrap()).unwrap();
+            c.put_text(&skeleton(t), &tpl, VERIFIED, "two checked formalizations").unwrap();
+        }
+        let mut s = Solver::open(dir.to_str().unwrap()).unwrap();
+        assert_eq!((s.cap.count(VERIFIED), s.cap.count(CANDIDATE)), (0, 1), "reclassified, not deleted");
+        // the independent typed reading validates it on its next use: verified, answered without a model
+        assert_eq!(s.lookup("Ein Kino hat 5 Reihen mit je 7 Plätzen. Wie viele Plätze gibt es?").and_then(|q| q.integer()), Some(35));
+        assert_eq!((s.cap.count(VERIFIED), s.cap.count(CANDIDATE)), (2, 0));
+        drop(s);
+        let mut s = Solver::open(dir.to_str().unwrap()).unwrap();
+        assert_eq!(s.cap.count(VERIFIED), 2, "the reclassification runs once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn second_instance_is_answered_without_model() {
         let dir = std::env::temp_dir().join(format!("croc-pipeline-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -448,10 +545,20 @@ mod tests {
         let t1 = "Ein Paket wiegt 7 kg, es gibt 12 Pakete und noch eins.";
         let (v, src) = s.answer(t1, &mut model);
         assert_eq!((v.and_then(|q| q.integer()), src), (Some(91), Source::Model { calls: 2 }));
+        // no independent reading of "und noch eins": a candidate, so the model is asked again
         let t2 = "Ein Paket wiegt 9 kg, es gibt 15 Pakete und noch eins.";
-        let mut never = |_: &str| -> String { panic!("model called for a known structure") };
-        let (v, src) = s.answer(t2, &mut never);
-        assert_eq!((v.and_then(|q| q.integer()), src), (Some(144), Source::Capability));
+        let (v, src) = s.answer(t2, &mut model);
+        assert_eq!((v.and_then(|q| q.integer()), src), (Some(144), Source::Model { calls: 2 }));
+        // with an independent typed reading the confirmed template is verified at once and reused without a model
+        let mut prod = |p: &str| -> String { let n = numbers(p); let (a, b) = (n[0].integer().unwrap(), n[1].integer().unwrap());
+            if p.contains("Lege zuerst") { format!("r = {a}; p = {b}; answer = r*p") } else { format!("answer = {a}*{b}") } };
+        let (v, _) = s.answer("Ein Kino hat 12 Reihen mit je 20 Plätzen. Wie viele Plätze gibt es?", &mut prod);
+        assert_eq!(v.and_then(|q| q.integer()), Some(240));
+        let k = "Ein Kino hat 15 Reihen mit je 30 Plätzen. Wie viele Plätze gibt es?";
+        assert!(s.record_of(k).is_some_and(|r| r.starts_with("status: verified") && r.contains("task: Ein Kino hat 12 Reihen") && r.contains("typed word composition")));
+        let mut never = |_: &str| -> String { panic!("model called for a verified structure") };
+        let (v, src) = s.answer(k, &mut never);
+        assert_eq!((v.and_then(|q| q.integer()), src), (Some(450), Source::Capability));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -477,6 +584,8 @@ mod tests {
             assert_eq!(s.answer(&t(5, 33, 6), &mut model).0.and_then(|q| q.integer()), Some(30));
         }
         let mut s = Solver::open(dir.to_str().unwrap()).unwrap();
+        assert!(s.lookup(&t(4, 51, 9)).is_none(), "a candidate is not reused without validation");
+        assert!(s.validate_with(&t(4, 51, 9), Q { num: 36, den: 1 }, "test reading"));
         let mut never = |_: &str| -> String { panic!("model called for a known structure") };
         let (v, src) = s.answer(&t(4, 51, 9), &mut never);
         assert_eq!((v.and_then(|q| q.integer()), src), (Some(36), Source::Capability));
@@ -496,6 +605,7 @@ mod tests {
         };
         let (v, _) = s.answer("Betrag 200 Euro, 2 Jahre, 10 Prozent.", &mut model);
         assert_eq!(v.and_then(|q| q.integer()), Some(242));
+        assert!(s.validate_with("Betrag 200 Euro, 2 Jahre, 10 Prozent.", Q { num: 242, den: 1 }, "test reading"));
         let mut never = |_: &str| -> String { panic!("model called for a known structure") };
         let (v, src) = s.answer("Betrag 300 Euro, 2 Jahre, 10 Prozent.", &mut never);
         assert_eq!((v.and_then(|q| q.integer()), src), (Some(363), Source::Capability));
