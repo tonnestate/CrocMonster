@@ -3,7 +3,9 @@
 //! A template whose statements use only numbers, slots `$k`, earlier bindings, `+ - * /`, parentheses and integer
 //! powers denotes a rational function of the slots. Two such templates are expanded into normal form `num/den`
 //! (polynomials over Q with checked i128 arithmetic) and compared by the polynomial identity `n1*d2 == n2*d1`.
-//! `Some(true)` is a proof that they are the same rational function; `Some(false)` a proof that they differ;
+//! `Some(true)` is a proof that they are the same rational function; `Some(false)` a proof that they differ. `decide` adds
+//! the domain: every divisor met while evaluating gives a condition `p != 0`; equal functions with equal written conditions are
+//! `Exact`, otherwise `Conditional` (equal wherever all conditions hold), contracts (`nonzero $k`) discharge conditions;
 //! `None` = outside the fragment (functions, counts, comparisons, overflow), where only the pseudo-random agreement of
 //! `formal::equivalent` remains, which is evidence and not a proof.
 
@@ -29,6 +31,20 @@ impl Poly {
             if v.num == 0 { m.remove(e); } else { m.insert(e.clone(), v); }
         }
         Some(Poly(m))
+    }
+    /// scaled so that the coefficient of the largest monomial is 1 (same zero set)
+    fn monic(&self) -> Poly { let Some((_, &l)) = self.0.iter().next_back() else { return self.clone() }; match l.inv() { Some(il) => Poly(self.0.iter().filter_map(|(e, q)| Some((e.clone(), q.mul(il)?))).collect()), None => self.clone() } }
+    fn vars(&self) -> Vec<usize> { let mut v: Vec<usize> = self.0.keys().flat_map(|e| e.iter().enumerate().filter(|(_, &x)| x > 0).map(|(i, _)| i)).collect(); v.sort(); v.dedup(); v }
+    fn show(&self) -> String {
+        let mut out = String::new();
+        for (e, q) in self.0.iter().rev() {
+            let mono: Vec<String> = e.iter().enumerate().filter(|(_, &x)| x > 0).map(|(i, &x)| if x == 1 { format!("${i}") } else { format!("${i}^{x}") }).collect();
+            let neg = q.num < 0; let a = Q { num: q.num.abs(), den: q.den };
+            let coef = if mono.is_empty() || a != ONE { a.to_string() } else { String::new() };
+            let t = [coef, mono.join("*")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("*");
+            out += &if out.is_empty() { format!("{}{t}", if neg { "-" } else { "" }) } else { format!(" {} {t}", if neg { '-' } else { '+' }) };
+        }
+        if out.is_empty() { "0".into() } else { out }
     }
     fn neg(&self) -> Option<Poly> { Some(Poly(self.0.iter().map(|(e, q)| Some((e.clone(), q.neg()?))).collect::<Option<_>>()?)) }
     fn mul(&self, o: &Poly) -> Option<Poly> {
@@ -56,9 +72,15 @@ impl Rat {
     fn neg(&self) -> Option<Rat> { Some(Rat(self.0.neg()?, self.1.clone())) }
 }
 
-struct P<'a> { b: &'a [u8], i: usize, env: &'a HashMap<String, Rat> }
+struct P<'a> { b: &'a [u8], i: usize, env: &'a HashMap<String, Rat>, conds: Vec<Poly> }
 
 impl P<'_> {
+    /// a divisor: the program is defined only where its numerator is not zero (a constant zero makes it undefined)
+    fn cond(&mut self, n: &Poly) -> Option<()> {
+        if n.0.is_empty() { return None; }
+        if !(n.0.len() == 1 && n.0.contains_key(&vec![])) { let m = n.monic(); if !self.conds.contains(&m) { self.conds.push(m); } }
+        Some(())
+    }
     fn peek(&self) -> Option<u8> { self.b.get(self.i).copied() }
     fn expr(&mut self, d: u32) -> Option<Rat> {
         if d > 64 { return None; }
@@ -72,6 +94,7 @@ impl P<'_> {
             if c == b'*' && self.b.get(self.i + 1) == Some(&b'*') { break; }
             self.i += 1;
             let f = self.power(d)?;
+            if c == b'/' { self.cond(&f.0)?; }
             v = if c == b'*' { v.mul(&f)? } else { v.mul(&f.inv()?)? };
         }
         Some(v)
@@ -88,7 +111,7 @@ impl P<'_> {
         if e > 16 { return None; }
         let mut v = Rat(Poly::c(ONE), Poly::c(ONE));
         for _ in 0..e { v = v.mul(&base)?; }
-        if neg { v.inv() } else { Some(v) }
+        if neg { self.cond(&base.0)?; v.inv() } else { Some(v) }
     }
     fn factor(&mut self, d: u32) -> Option<Rat> {
         match self.peek()? {
@@ -117,22 +140,76 @@ impl P<'_> {
 }
 
 /// Normal form of the template's `answer` (None outside the fragment).
-fn rat(tpl: &str) -> Option<Rat> {
-    let mut env: HashMap<String, Rat> = HashMap::new();
+fn rat(tpl: &str) -> Option<Rat> { rat_dom(tpl).map(|x| x.0) }
+
+/// Normal form plus the domain conditions: every divisor numerator met while evaluating the template must be non-zero.
+fn rat_dom(tpl: &str) -> Option<(Rat, Vec<Poly>)> {
+    let mut env: HashMap<String, Rat> = HashMap::new(); let mut conds: Vec<Poly> = Vec::new();
     for st in tpl.split([';', '\n']).map(str::trim).filter(|s| !s.is_empty()) {
         let (name, e) = st.split_once('=')?;
         let (name, e) = (name.trim(), e.trim());
         if e.starts_with('=') || !name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') { return None; }
         let src: Vec<u8> = e.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
-        let mut p = P { b: &src, i: 0, env: &env };
+        let mut p = P { b: &src, i: 0, env: &env, conds: std::mem::take(&mut conds) };
         let v = p.expr(0)?;
         if p.i != src.len() { return None; }
+        conds = p.conds;
         env.insert(name.to_string(), v);
     }
-    env.remove("answer")
+    Some((env.remove("answer")?, conds))
+}
+
+/// Three kinds of result, kept apart (TC-007F item 2). Only `Exact` and `Conditional` are proofs; agreement at sample
+/// points (`formal::equivalent`) is never turned into either.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Equiv {
+    /// identical rational functions with the same written domain conditions
+    Exact,
+    /// identical rational functions; equal wherever every listed condition holds. `only_a`/`only_b`: conditions written by one
+    /// side only (a singularity that simplification removed or introduced); `domain_only`: slots the value does not depend on
+    Conditional { conditions: Vec<String>, only_a: Vec<String>, only_b: Vec<String>, domain_only: Vec<usize> },
+    /// different rational functions: they differ on a dense subset of the common domain (proof)
+    Different,
+    /// outside the rational fragment
+    Unknown,
+}
+
+/// Decide equivalence with domains. `nonzero`: slots a contract guarantees to be non-zero; a condition that is exactly
+/// such a slot (up to a constant factor) is discharged.
+pub fn decide(t1: &str, t2: &str, nonzero: &[usize]) -> Equiv {
+    let (Some((a, ca)), Some((b, cb))) = (rat_dom(t1), rat_dom(t2)) else { return Equiv::Unknown };
+    if a.1 .0.is_empty() || b.1 .0.is_empty() { return Equiv::Unknown; }
+    let (Some(l), Some(r)) = (a.0.mul(&b.1), b.0.mul(&a.1)) else { return Equiv::Unknown };
+    if l != r { return Equiv::Different; }
+    let discharged = |c: &Poly| nonzero.iter().any(|&k| *c == Poly::var(k));
+    let ca: Vec<Poly> = ca.into_iter().filter(|c| !discharged(c)).collect();
+    let cb: Vec<Poly> = cb.into_iter().filter(|c| !discharged(c)).collect();
+    let only_a: Vec<String> = ca.iter().filter(|c| !cb.contains(c)).map(|c| format!("{} != 0", c.show())).collect();
+    let only_b: Vec<String> = cb.iter().filter(|c| !ca.contains(c)).map(|c| format!("{} != 0", c.show())).collect();
+    // same written conditions: the domains are equal, so the functions are equal on all of it
+    if only_a.is_empty() && only_b.is_empty() { return Equiv::Exact; }
+    let mut all: Vec<String> = ca.iter().chain(cb.iter().filter(|c| !ca.contains(c))).map(|c| format!("{} != 0", c.show())).collect(); all.dedup();
+    let mut dvars: Vec<usize> = ca.iter().chain(&cb).flat_map(|c| c.vars()).collect(); dvars.sort(); dvars.dedup();
+    // a slot that cancels from the normal form can still restrict the domain
+    let nf = normal_vars(&a);
+    Equiv::Conditional { conditions: all, only_a, only_b, domain_only: dvars.into_iter().filter(|v| !nf.contains(v)).collect() }
+}
+
+/// Slots the rational function really depends on: a slot whose substitution by two different constants leaves
+/// num*den' = num'*den unchanged is not a dependency. Checked exactly with the constants 2 and 3.
+fn normal_vars(a: &Rat) -> Vec<usize> {
+    let mut vs = a.0.vars(); vs.extend(a.1.vars()); vs.sort(); vs.dedup();
+    vs.into_iter().filter(|&k| {
+        let at = |p: &Poly, c: i128| -> Option<Poly> { let mut r = Poly(BTreeMap::new()); for (e, q) in &p.0 { let x = e.get(k).copied().unwrap_or(0); let mut e2 = e.clone(); if k < e2.len() { e2[k] = 0; } let e2 = Poly::norm(&e2); let f = (0..x).try_fold(ONE, |acc, _| acc.mul(Q { num: c, den: 1 }))?; r = r.add(&Poly(BTreeMap::from([(e2, q.mul(f)?)])))?; } Some(r) };
+        match (at(&a.0, 2), at(&a.1, 2), at(&a.0, 3), at(&a.1, 3)) {
+            (Some(n2), Some(d2), Some(n3), Some(d3)) => match (n2.mul(&d3), n3.mul(&d2)) { (Some(x), Some(y)) => x != y, _ => true },
+            _ => true,
+        }
+    }).collect()
 }
 
 /// Exact decision in the rational fragment: Some(true) proved identical rational functions, Some(false) proved different.
+/// Same rational function (ignoring domains; see `decide` for the domain-aware verdict).
 pub fn same(t1: &str, t2: &str) -> Option<bool> {
     let (a, b) = (rat(t1)?, rat(t2)?);
     if a.1 .0.is_empty() || b.1 .0.is_empty() { return None; }
@@ -141,7 +218,7 @@ pub fn same(t1: &str, t2: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::same;
+    use super::{decide, same, Equiv};
 
     #[test]
     fn decides_the_rational_fragment_exactly() {
@@ -152,5 +229,26 @@ mod tests {
         assert_eq!(same("answer = $0*($1+1)", "answer = $1*($0+1)"), Some(false));
         assert_eq!(same("answer = 0.25 * $0", "answer = $0 / 4"), Some(true));
         assert_eq!(same("answer = primes($0, $1)", "answer = primes($0, $1)"), None);
+    }
+
+    #[test]
+    fn keeps_domains_and_conditions_apart() {
+        assert_eq!(decide("answer = $0 * ($1 + 1)", "answer = $0*$1 + $0", &[]), Equiv::Exact);
+        assert_eq!(decide("answer = $0 / $1", "a = 1 / $1; answer = $0 * a", &[]), Equiv::Exact);
+        // simplification removes the singularity $0 = $1
+        match decide("answer = ($0^2 - $1^2) / ($0 - $1)", "answer = $0 + $1", &[]) {
+            Equiv::Conditional { only_a, only_b, .. } => { assert_eq!(only_a, vec!["$0 - $1 != 0".to_string()]); assert!(only_b.is_empty()); }
+            e => panic!("{e:?}"),
+        }
+        // x * y / y = x except at y = 0; slot 1 only restricts the domain
+        match decide("answer = $0 * $1 / $1", "answer = $0", &[]) {
+            Equiv::Conditional { domain_only, .. } => assert_eq!(domain_only, vec![1]),
+            e => panic!("{e:?}"),
+        }
+        // a contract "nonzero $1" discharges the condition
+        assert_eq!(decide("answer = $0 * $1 / $1", "answer = $0", &[1]), Equiv::Exact);
+        assert_eq!(decide("answer = $0 / $1", "answer = $1 / $0", &[]), Equiv::Different);
+        assert_eq!(decide("answer = $0 / 0", "answer = $0", &[]), Equiv::Unknown);
+        assert_eq!(decide("answer = sqrt($0)", "answer = sqrt($0)", &[]), Equiv::Unknown);
     }
 }

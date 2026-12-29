@@ -105,6 +105,25 @@ fn word_unit(w: &str) -> Option<(Vecq, bool)> {
     })
 }
 
+/// Unit of a word as (base-dimension exponents, scale to the base unit, soft money flag), for the typed word-problem
+/// composer (`word.rs`); same table as `word_unit`, so both products of a unit word agree.
+pub(crate) fn unit_of(w: &str) -> Option<(std::collections::BTreeMap<u32, i32>, Q, bool)> {
+    let (v, soft) = word_unit(w)?;
+    let mut dims = std::collections::BTreeMap::new();
+    let mut scale = q(1, 1);
+    for (c, e) in &v {
+        if e.den != 1 { return None; }
+        match c {
+            Coord::Dim(d) => { dims.insert(*d as u32, e.num as i32); }
+            Coord::Prime(p) => {
+                let pk = (0..e.num.unsigned_abs()).try_fold(q(1, 1), |a, _| a.mul(q(*p as i128, 1)))?;
+                scale = scale.mul(if e.num < 0 { pk.inv()? } else { pk })?;
+            }
+        }
+    }
+    Some((dims, scale, soft))
+}
+
 /// Number tokens of the text with byte ranges, in the order of `formal::numbers`.
 fn number_spans(text: &str) -> Vec<(Q, usize, usize)> {
     crate::formal::number_spans(text)
@@ -144,7 +163,11 @@ fn target(text: &str) -> Option<Vecq> {
     for i in 0..w.len().saturating_sub(1) {
         let a = w[i].to_lowercase();
         if a == "viele" || a == "vielen" || a == "viel" || a == "wieviel" || a == "wieviele" || a == "in" {
-            if let Some((u, false)) = word_unit(w[i + 1]) {
+            if let Some((mut u, false)) = word_unit(w[i + 1]) {
+                // "in Meter pro Minute": a rate
+                if let (Some(p), Some(y)) = (w.get(i + 2), w.get(i + 3)) {
+                    if p.eq_ignore_ascii_case("pro") || p.eq_ignore_ascii_case("je") { if let Some((d, _)) = word_unit(y) { add_into(&mut u, &d, q(-1, 1))?; } }
+                }
                 return Some(u);
             }
         }

@@ -83,6 +83,7 @@ fn level_of(route: &str) -> &'static str {
     let r = route;
     if r.contains("intent next") || r.contains("exact sequence fit") { return "L3 algebraic identity (exact polynomial fit)"; }
     if r.contains("knowledge") || r.contains("recall") || r.contains("remember") || r.contains("dictionary") && !r.contains("operation") || r.starts_with("memo") || r.contains("web") { "L2 semantic evidence" }
+    else if r.contains("word problem") { "L4 executable capability (typed composition)" }
     else if r.starts_with('1') || r.starts_with('2') || r.starts_with('3') { "L4 executable capability" }
     else if r.contains("document") { "L1 compressed context" }
     else if r.starts_with('6') { "L0 model tokens and states" }
@@ -347,6 +348,11 @@ impl St {
             let core = w.trim_end_matches(|c: char| c.is_whitespace() || ",.?!;:".contains(c));
             lex_num.iter().find(|(p, _)| *p == core.to_lowercase()).map(|(_, d)| format!("{d}{}", &w[core.len()..])).unwrap_or_else(|| w.to_string()) }).collect();
         let task = cut(&canon);
+        // the word-problem route keeps the indefinite article ("ein Liter kostet", "eine Wanne"): it is not a quantity there
+        let task_w = cut(&q.split_inclusive(|c: char| c.is_whitespace() || ",.?!;:".contains(c)).map(|w| {
+            let core = w.trim_end_matches(|c: char| c.is_whitespace() || ",.?!;:".contains(c)); let lc = core.to_lowercase();
+            if lc.starts_with("ein") { return w.to_string(); }
+            lex_num.iter().find(|(p, _)| *p == lc).map(|(_, d)| format!("{d}{}", &w[core.len()..])).unwrap_or_else(|| w.to_string()) }).collect::<String>());
         let low = task.to_lowercase();
         // 1 verified capability
         if let Some(sv) = self.sv.as_mut() {
@@ -356,6 +362,27 @@ impl St {
         }
         // 2 native intents (grammar DFA, typed slots, contracts), before the operation dictionary
         if let Some(r) = self.intent(msgs, &task, q, st) { return r; }
+        // 2 typed word problem: quantities, units, rates and signs composed into one program (word.rs); no model call
+        match crocmonster::word::solve(&task_w) {
+            crocmonster::word::Outcome::Unique(w) => if let Some(p) = formal::Program::parse(&w.program) {
+                if let (Some((v, sql)), Some((c, _))) = (crocmonster::sqlexec::execute(&p), p.eval()) {
+                    let uc = crocmonster::units::check(&task_w, &p);
+                    if v == c && v == w.value && uc != crocmonster::units::Verdict::Inconsistent {
+                        st.route = "2 word problem".into();
+                        st.steps.push(format!("one well-typed reading; program: {}", w.program.replace('\n', "; ")));
+                        st.steps.push(format!("units {uc:?}; sql: {}", sql.lines().last().unwrap_or("").chars().take(160).collect::<String>()));
+                        return (format!("{} {}", fmt_value(v, Some(&sql)), w.unit), format!("Typisierte Zusammensetzung ({}) → RustedDuck (SQL)", w.program.replace('\n', "; ")));
+                    }
+                    st.steps.push(format!("typed reading rejected (sql {v}, calc {c}, units {uc:?})"));
+                }
+            },
+            crocmonster::word::Outcome::Ambiguous(c) => {
+                st.steps.push(format!("{} well-typed readings with different values ({}); not executed", c.len(), c.iter().map(|x| x.1.to_string()).collect::<Vec<_>>().join(", ")));
+                if !self.m.available() { st.route = "2 word problem: ambiguous".into();
+                    return (format!("Die Aufgabe lässt mehrere Lesarten mit passenden Einheiten zu (Ergebnisse {}). Welche Größe ist gemeint?", c.iter().map(|x| x.1.to_string()).collect::<Vec<_>>().join(", ")), "Typisierte Zusammensetzung: mehrdeutig".into()); }
+            }
+            crocmonster::word::Outcome::None => {}
+        }
         // 2 operation dictionary: one operation term, matching number of arguments, no further arithmetic in the request
         let ops: Vec<(String, String)> = self.mem.as_mut().map(|m| m.lexicon("operation")).unwrap_or_default();
         let found: std::collections::BTreeSet<&str> = ops.iter().filter(|(p, _)| low.contains(p.as_str())).map(|(_, o)| o.as_str()).collect();

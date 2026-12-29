@@ -152,11 +152,12 @@ const NEAR_INDEX: &str = "#near-index";
 
 /// Agreement of two templates and its kind: an exact proof in the rational fragment (`exact::same`), otherwise agreement
 /// at 8 fixed pseudo-random points (evidence). A proved difference rejects even when the points agree.
-fn agrees(a: &str, b: &str, slots: usize) -> Option<&'static str> {
-    match crate::exact::same(a, b) {
-        Some(true) => Some("proved: identical rational functions (exact normal form)"),
-        Some(false) => None,
-        None => equivalent(a, b, slots, 8).then_some("agree at 8 fixed pseudo-random points (evidence, not a proof)"),
+fn agrees(a: &str, b: &str, slots: usize) -> Option<String> {
+    match crate::exact::decide(a, b, &[]) {
+        crate::exact::Equiv::Exact => Some("proved: identical rational functions on the same domain (exact normal form)".into()),
+        crate::exact::Equiv::Conditional { conditions, .. } => Some(format!("proved under conditions: identical wherever {} (exact normal form)", conditions.join(", "))),
+        crate::exact::Equiv::Different => None,
+        crate::exact::Equiv::Unknown => equivalent(a, b, slots, 8).then(|| "agree at 8 fixed pseudo-random points (evidence, not a proof)".into()),
     }
 }
 
@@ -240,7 +241,7 @@ impl Solver {
                     && check(v1, x1.unused.as_deref().unwrap_or(&[]));
                 if agree {
                     self.last_sql = run.map(|r| r.1);
-                    self.confirm(&sk, &payload, &format!("reworded task: one checked formalization and a confirmed template {}", kind.unwrap_or("")));
+                    self.confirm(&sk, &payload, &format!("reworded task: one checked formalization and a confirmed template {}", kind.as_deref().unwrap_or("")));
                     return (Some(v1), Source::Model { calls: 1 });
                 }
             }
@@ -270,13 +271,13 @@ impl Solver {
         let mut confirmed = None;
         'acc: for x in [&x1, &x2] {
             if let (Some(t), true) = (&x.tpl, (x.covered || dual) && x.value.is_some()) {
-                let kinds: Vec<(&'static str, &Vec<Q>)> = pool.iter().filter_map(|(old, n)| agrees(old, t, slots).map(|k| (k, n))).collect();
+                let kinds: Vec<(String, &Vec<Q>)> = pool.iter().filter_map(|(old, n)| agrees(old, t, slots).map(|k| (k, n))).collect();
                 let agree: Vec<&Vec<Q>> = kinds.iter().map(|x| x.1).collect();
                 if !agree.is_empty() {
                     let guards: String = unread(t, slots).into_iter()
                         .filter(|&j| agree.iter().all(|n| n.get(j) == nums.get(j)))
                         .map(|j| format!("#guard {j} {} {}\n", nums[j].num, nums[j].den)).collect();
-                    confirmed = Some((format!("{guards}{t}"), kinds[0].0));
+                    confirmed = Some((format!("{guards}{t}"), kinds[0].0.clone()));
                     break 'acc;
                 }
                 pool.push((t.clone(), nums.clone()));
