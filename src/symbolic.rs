@@ -72,22 +72,6 @@ pub fn library(features: usize) -> Vec<Term> {
     out
 }
 
-fn det(m: &[Vec<i128>]) -> i128 {
-    match m.len() {
-        1 => m[0][0],
-        2 => m[0][0] * m[1][1] - m[0][1] * m[1][0],
-        3 => {
-            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-                + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
-        }
-        _ => unreachable!("k <= 3"),
-    }
-}
-
-fn gcd(a: i128, b: i128) -> i128 {
-    if b == 0 { a.abs() } else { gcd(b, a % b) }
-}
-
 /// Best formula with at most `max_terms` terms: most rows reproduced exactly,
 /// then fewer terms. Returns (formula, rows matched).
 pub fn fit(rows: &[(Vec<i64>, i64)], max_terms: usize) -> Option<(Formula, usize)> {
@@ -114,20 +98,14 @@ pub fn fit(rows: &[(Vec<i64>, i64)], max_terms: usize) -> Option<(Formula, usize
                 if tried > 3 * n { break; }
                 tried += 1;
                 let m: Vec<Vec<i128>> = idx.iter().map(|&r| s.iter().map(|&t| lib[t].eval(&rows[r].0)).collect()).collect();
-                let d = det(&m);
-                if d == 0 { continue; }
-                let mut num = Vec::with_capacity(k);
-                for col in 0..k {
-                    let mut mc = m.clone();
-                    for (i, &r) in idx.iter().enumerate() { mc[i][col] = rows[r].1 as i128; }
-                    num.push(det(&mc));
-                }
-                let g = num.iter().fold(d, |g, &v| gcd(g, v));
-                let sign = if d < 0 { -1 } else { 1 };
+                // Cramer's rule via RustedDuck's checked, fraction-free solver (reduced, denominator > 0, verified against m, b)
+                let rhs: Vec<i128> = idx.iter().map(|&r| rows[r].1 as i128).collect();
+                let mut work = 4096;
+                let Some(x) = rustedduck::tensor::solve_exact_linear(&m, &rhs, &mut work) else { continue };
                 let f = Formula {
                     terms: s.iter().map(|&t| lib[t].clone()).collect(),
-                    num: num.iter().map(|&v| sign * v / g).collect(),
-                    den: sign * d / g,
+                    num: x.numerators().to_vec(),
+                    den: x.denominator(),
                 };
                 let hits = rows.iter().filter(|(x, y)| f.matches(x, *y)).count();
                 let better = match &best {

@@ -132,6 +132,24 @@ fn save_pool(cap: &mut Capabilities, sk: &str, pool: &[(String, Vec<Q>)]) {
     let _ = cap.put_text(&format!("{sk}#cand"), &recs.join("\u{1e}"), "crocformal-cand", "unconfirmed checked formalizations");
 }
 
+/// Cosmetic form of a skeleton (case, whitespace, final punctuation): the same task text, same slots, same order.
+fn canon(sk: &str) -> String {
+    sk.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(['?', '.', '!', ' ']).to_string()
+}
+
+/// Unit signature: the word after each slot, in order (`# kg`, `# %`).
+fn signature(sk: &str) -> Vec<String> {
+    canon(sk).split('#').skip(1)
+        .map(|r| r.split(|c: char| !c.is_alphanumeric() && c != '%').find(|w| !w.is_empty()).unwrap_or("").to_string())
+        .collect()
+}
+
+fn words(sk: &str) -> std::collections::HashSet<String> {
+    canon(sk).split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 4).map(str::to_string).collect()
+}
+
+const NEAR_INDEX: &str = "#near-index";
+
 /// Guard lines `#guard j num den` (prefix of the stored payload) and the template after them.
 fn split_guards(payload: &str) -> (Vec<(usize, Q)>, &str) {
     let mut g = Vec::new();
@@ -154,13 +172,36 @@ impl Solver {
     pub fn lookup(&mut self, text: &str) -> Option<Q> {
         self.last_sql = None;
         let nums = numbers(text);
-        let (payload, _) = self.cap.get_text(&skeleton(text))?;
+        let sk = skeleton(text);
+        let (payload, _) = self.cap.get_text(&sk).or_else(|| self.cap.get_text(&format!("~{}", canon(&sk))))?;
         let (guards, tpl) = split_guards(&payload);
         if !guards.iter().all(|(j, q)| nums.get(*j) == Some(q)) { return None; }
         // E1-59: the stored template runs in RustedDuck as SQL; calc.rs cross-checks
         let p = instantiate(tpl, text)?;
         let (v, sql) = crate::sqlexec::execute(&p)?;
         (p.eval().map(|x| x.0) == Some(v)).then(|| { self.last_sql = Some(sql); v })
+    }
+
+    /// A confirmed template of a reworded skeleton: same slot count and unit signature, content-word overlap >= 1/2.
+    /// Only a candidate: it is used when one fresh formalization is equivalent to it on 8 random points.
+    fn near(&mut self, sk: &str) -> Option<String> {
+        let (idx, _) = self.cap.get_text(NEAR_INDEX)?;
+        let (sig, w) = (signature(sk), words(sk));
+        let best = idx.split('\u{1e}').filter(|c| *c != sk && signature(c) == sig)
+            .map(|c| { let v = words(c); (v.intersection(&w).count() as f64 / v.union(&w).count().max(1) as f64, c) })
+            .filter(|(j, _)| *j >= 0.5).max_by(|a, b| a.0.total_cmp(&b.0))?.1.to_string();
+        Some(self.cap.get_text(&best)?.0)
+    }
+
+    /// Stores a confirmed template under its skeleton, its cosmetic form and the reword index.
+    fn confirm(&mut self, sk: &str, payload: &str, evidence: &str) {
+        let _ = self.cap.put_text(sk, payload, "crocformal", evidence);
+        let _ = self.cap.put_text(&format!("~{}", canon(sk)), payload, "crocformal", evidence);
+        let old = self.cap.get_text(NEAR_INDEX).map(|x| x.0).unwrap_or_default();
+        let mut idx: Vec<&str> = old.split('\u{1e}').filter(|c| !c.is_empty() && *c != sk).collect();
+        idx.push(sk);
+        let keep = idx.len().saturating_sub(256);
+        let _ = self.cap.put_text(NEAR_INDEX, &idx[keep..].join("\u{1e}"), "crocformal-index", "confirmed skeletons");
     }
 
     pub fn answer(&mut self, text: &str, model: &mut dyn FnMut(&str) -> String) -> (Option<Q>, Source) {
@@ -178,6 +219,21 @@ impl Solver {
         let x1 = formalize(text, &model(&prompt_f1(text)));
         // E1-59: without a tie-break, a first formalization with no value can never be accepted; skip the second call
         if x1.value.is_none() && !self.tiebreak { return (None, Source::Abstain { calls: 1 }); }
+        // TC-007 item 6: a reworded task reuses a confirmed template when this formalization is equivalent to it
+        if let (Some(v1), Some(t1), true) = (x1.value, x1.tpl.as_ref(), x1.covered && x1.ops && x1.units != crate::units::Verdict::Inconsistent) {
+            if let Some(payload) = self.near(&sk) {
+                let (guards, tpl) = split_guards(&payload);
+                let run = instantiate(tpl, text).and_then(|p| crate::sqlexec::execute(&p).map(|(v, sql)| (v, sql, p.eval().map(|x| x.0))));
+                let agree = guards.iter().all(|(j, q)| nums.get(*j) == Some(q)) && equivalent(tpl, t1, nums.len(), 8)
+                    && run.as_ref().is_some_and(|(v, _, e)| *v == v1 && *e == Some(v1))
+                    && check(v1, x1.unused.as_deref().unwrap_or(&[]));
+                if agree {
+                    self.last_sql = run.map(|r| r.1);
+                    self.confirm(&sk, &payload, "reworded task: one checked formalization equivalent to a confirmed template on 8 random points");
+                    return (Some(v1), Source::Model { calls: 1 });
+                }
+            }
+        }
         let x2 = formalize(text, &model(&prompt_f2(text)));
         let slots = nums.len();
         // E1-59: a program that uses none of the text numbers is a model-asserted constant, not a computation; never accepted or learned
@@ -200,6 +256,7 @@ impl Solver {
         }
         let pool = self.pool.get_mut(&sk).unwrap();
         let before = pool.len();
+        let mut confirmed = None;
         'acc: for x in [&x1, &x2] {
             if let (Some(t), true) = (&x.tpl, (x.covered || dual) && x.value.is_some()) {
                 let agree: Vec<&Vec<Q>> = pool.iter().filter(|(old, _)| equivalent(old, t, slots, 8)).map(|(_, n)| n).collect();
@@ -207,16 +264,15 @@ impl Solver {
                     let guards: String = unread(t, slots).into_iter()
                         .filter(|&j| agree.iter().all(|n| n.get(j) == nums.get(j)))
                         .map(|j| format!("#guard {j} {} {}\n", nums[j].num, nums[j].den)).collect();
-                    let _ = self.cap.put_text(&sk, &format!("{guards}{t}"), "crocformal", "two checked formalizations agree on 8 random points");
+                    confirmed = Some(format!("{guards}{t}"));
                     break 'acc;
                 }
                 pool.push((t.clone(), nums.clone()));
             }
         }
-        if pool.len() != before {
-            let p = pool.clone();
-            save_pool(&mut self.cap, &sk, &p);
-        }
+        let changed = (pool.len() != before).then(|| pool.clone());
+        if let Some(payload) = confirmed { self.confirm(&sk, &payload, "two checked formalizations agree on 8 random points"); }
+        if let Some(p) = changed { save_pool(&mut self.cap, &sk, &p); }
         if ok {
             (value, Source::Model { calls })
         } else {
@@ -233,6 +289,37 @@ mod tests {
     fn umlaut_spellings_name_the_same_binding() {
         let f = formalize("360 Liter, 110 Liter, 10 pro Minute", "fuellmenge = 360 - 110; answer = füllmenge / 10");
         assert_eq!(f.value.and_then(|q| q.integer()), Some(25));
+    }
+
+    #[test]
+    fn reworded_task_reuses_the_template_with_one_call() {
+        let dir = std::env::temp_dir().join(format!("croc-pipeline-r-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Solver::open(dir.to_str().unwrap()).unwrap();
+        let mut model = |p: &str| -> String {
+            let n = numbers(p);
+            let (a, b) = (n[0].integer().unwrap(), n[1].integer().unwrap());
+            if p.contains("Lege zuerst") { format!("x = {a}; y = {b}; answer = x*y + x") } else { format!("answer = {a}*({b}+1)") }
+        };
+        for (a, b) in [(7, 12), (9, 15)] { s.answer(&format!("Ein Paket wiegt {a} kg, es gibt {b} Pakete und noch eins."), &mut model); }
+        // cosmetic variant: no call
+        let mut never = |_: &str| -> String { panic!("model called for a cosmetic variant") };
+        let (v, src) = s.answer("ein paket  wiegt 2 kg, es gibt 3 Pakete und noch eins", &mut never);
+        assert_eq!((v.and_then(|q| q.integer()), src), (Some(8), Source::Capability));
+        // reworded: one call that agrees with the stored template
+        let mut calls = 0;
+        let mut one = |p: &str| -> String { calls += 1; let n = numbers(p); format!("answer = {}*({}+1)", n[0].integer().unwrap(), n[1].integer().unwrap()) };
+        let (v, src) = s.answer("Jedes Paket wiegt 4 kg; wir haben 5 Pakete und noch eins dazu.", &mut one);
+        assert_eq!((v.and_then(|q| q.integer()), src, calls), (Some(24), Source::Model { calls: 1 }, 1));
+        // the reworded skeleton is now known: no call
+        let (v, src) = s.answer("Jedes Paket wiegt 6 kg; wir haben 2 Pakete und noch eins dazu.", &mut never);
+        assert_eq!((v.and_then(|q| q.integer()), src), (Some(18), Source::Capability));
+        // swapped roles: the fresh formalization is not equivalent, so the normal two-call path decides
+        let mut calls = 0;
+        let mut swap = |p: &str| -> String { calls += 1; let n = numbers(p); format!("answer = {}*({}+1)", n[1].integer().unwrap(), n[0].integer().unwrap()) };
+        let (_, src) = s.answer("Wir haben 3 kg je Paket, insgesamt 8 Pakete und noch eins dabei.", &mut swap);
+        assert_ne!(src, Source::Model { calls: 1 });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -99,7 +99,7 @@ impl L<'_> {
             }
             "median" if !args.is_empty() && args.len() <= 1000 => { // own query: values scaled to a common denominator, ordered in SQL
                 let v: Vec<Q> = args.iter().map(|x| evaluate_with(x, self.val)).collect::<Option<_>>()?;
-                let l = v.iter().try_fold(1i128, |l, q| { let g = gcd_i(l, q.den); (l / g).checked_mul(q.den) })?;
+                let l = v.iter().try_fold(1i128, |l, q| { let g = crate::calc::gcd(l, q.den).max(1); (l / g).checked_mul(q.den) })?;
                 let ks: Vec<String> = v.iter().map(|q| Some(format!("(CAST({} AS HUGEINT))", q.num.checked_mul(l / q.den)?))).collect::<Option<_>>()?;
                 let (take, off) = if v.len() % 2 == 1 { (1, v.len() / 2) } else { (2, v.len() / 2 - 1) };
                 let q = format!("SELECT sum(k) FROM (SELECT k FROM (VALUES {}) t(k) ORDER BY k LIMIT {take} OFFSET {off}) u", ks.join(", "));
@@ -148,7 +148,6 @@ impl L<'_> {
 /// SQL product that drops factors equal to 1 (keeps expressions under RustedDuck's size cap).
 fn m(a: &str, b: &str) -> String { match (a, b) { ("1", x) | (x, "1") => x.to_string(), _ => format!("({a}*{b})") } }
 
-fn gcd_i(a: i128, b: i128) -> i128 { if b == 0 { a.abs().max(1) } else { gcd_i(b, a % b) } }
 
 fn lower_with(e: &str, env: &dyn Fn(&str) -> Option<R>, val: &dyn Fn(&str) -> Option<Q>) -> Option<(R, Vec<String>)> {
     let b: Vec<u8> = e.bytes().filter(|c| !c.is_ascii_whitespace()).collect();

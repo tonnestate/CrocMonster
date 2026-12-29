@@ -16,9 +16,16 @@ only where needed, the neural model. Which art runs where: [INTEGRATION.md](INTE
 ```
 ./install.sh                     # cargo build --release --locked, installs ~/.local/bin/crocmonster
 crocmonster serve --model Qwen3.6-35B-A3B-GQ3T.gguf    # web app + API on http://127.0.0.1:8098/
+crocmonster serve                # without weights: exact math, learned programs, dictionary, knowledge
 crocmonster ask "Wie viele Primzahlen gibt es zwischen 10 und 30?"
+crocmonster ask "Nenne ein Synonym für fröhlich"      # dictionary route, no model call
+crocmonster import-lexicon openthesaurus.txt --source openthesaurus   # optional synonym sets (LGPL, not shipped)
 crocmonster models               # weights found in <data>/models
 ```
+
+The model is optional and loads on its first neural use (`CROC_PRELOAD=1` loads it at start). Dictionary questions
+(synonym, antonym, definition, translation, plural, declension, tense) are answered from local lexical tables; a missing
+word is fetched once from Wiktionary and stored with its source.
 
 Data directory (`--data`, `$CROC_DATA`, default `~/.local/share/crocmonster`): `cap/` verified capabilities, `mem/`
 knowledge and conversation memory, `state/` persisted inference states, `models/` weights (separate files), optional
