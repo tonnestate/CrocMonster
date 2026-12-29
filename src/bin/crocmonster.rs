@@ -10,19 +10,12 @@
 //!   6 model probe without reasoning; if unsure: structured web retrieval -> stored -> model with context; else bounded reasoning
 //! CROC_ROUTER=0 = baseline: the same engine answers every request directly with Qwen reasoning (max_tokens, default 1024).
 //!   crocmind <libcroc_llama.so> <model.gguf> [port=8098]   env: CROC_CAPDIR, CROC_MEMDIR, CROC_STATEDIR, CROC_KEY, CROC_ADAPT (τ=0.92)
-#[path = "../tools/llm.rs"] mod llm;
-#[path = "../tools/web.rs"] mod web;
+use crocmonster::{e1 as llm, web};
 use crocmonster::{calc::Q, context, formal, memory::Memory, pipeline::{Solver, Source}, statecache::{Manifest, StateCache, STATE_HEADER}};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 
-const GRAMMAR: &str = r#"root ::= (stmt sep)* ans
-stmt ::= name ws "=" ws rhs
-ans ::= "answer" ws "=" ws rhs
-sep ::= ";" ws | "\n"
-rhs ::= [^;\n]+
-name ::= [a-z_] [a-z0-9_]*
-ws ::= " "?"#;
+const GRAMMAR: &str = llm::PROGRAM_GRAMMAR;
 
 #[derive(Default, Clone, Debug)]
 struct Stats { calls: usize, prompt: usize, reused: usize, generated: usize, prompt_ms: f64, gen_ms: f64, route: String, steps: Vec<String> }
@@ -30,7 +23,22 @@ impl Stats {
     fn add(&mut self, u: &llm::Use) { self.calls += 1; self.prompt += u.prompt; self.reused += u.reused; self.generated += u.generated; self.prompt_ms += u.prompt_ms; self.gen_ms += u.gen_ms; }
 }
 
-struct St { m: llm::Llm, sv: Option<Solver>, mem: Option<Memory>, sc: Option<StateCache>, base: Option<(String, String, String, String)>, router: bool, tau: f64 }
+/// Live event stream of one request (web app): status lines, thinking and answer deltas; a failed write = client cancelled.
+#[derive(Default)]
+struct Live { c: Option<std::net::TcpStream>, kind: Option<&'static str>, sent: usize, gone: bool }
+impl Live {
+    fn ev(&mut self, v: Value) { if let Some(c) = self.c.as_mut() { if write!(c, "data: {v}\n\n").and_then(|_| c.flush()).is_err() { self.gone = true; self.c = None; } } }
+    fn status(&mut self, t: &str) { self.ev(json!({"type": "status", "text": t})); }
+    fn delta(&mut self, t: &str) {
+        let Some(k) = self.kind else { return };
+        if t.len() <= self.sent || !t.is_char_boundary(self.sent) { return; }
+        let d = t[self.sent..].to_string(); self.sent = t.len();
+        match (k, d.split_once("</think>")) { ("thinking", Some((a, b))) => { self.ev(json!({"type": "thinking", "delta": a})); self.kind = Some("content"); self.ev(json!({"type": "content", "delta": b.trim_start()})); }
+                                              _ => self.ev(json!({"type": k, "delta": d})) }
+    }
+}
+
+struct St { live: Live, m: llm::Llm, sv: Option<Solver>, mem: Option<Memory>, sc: Option<StateCache>, base: Option<(String, String, String, String)>, router: bool, tau: f64 }
 
 fn cpu_s() -> f64 { std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| { let f: Vec<&str> = s.rsplit(')').next()?.split_whitespace().collect(); Some((f[11].parse::<f64>().ok()? + f[12].parse::<f64>().ok()?) / 100.0) }).unwrap_or(0.0) }
 fn hwm_mb() -> f64 { std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())).unwrap_or(0.0) / 1024.0 }
@@ -64,7 +72,10 @@ impl St {
         if let Some(s) = sys { toks = self.m.encode(&format!("<|im_start|>system\n{s}<|im_end|>\n")); if persist { self.block(&toks, st); } }
         toks.extend(self.m.encode(&format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n{}", if think { "<think>\n" } else { "<think>\n\n</think>\n\n" })));
         let g = grammar.is_some();
-        let r = self.m.generate(&toks, max, grammar, &mut |t: &str| g && t.lines().last().is_some_and(|l| l.trim_start().starts_with("answer")) && (t.ends_with('\n') || t.ends_with(';')));
+        if self.live.gone { return (String::new(), llm::Use::default()); }
+        self.live.sent = 0;
+        let (m, live) = (&mut self.m, &mut self.live);
+        let r = m.generate(&toks, max, grammar, &mut |t: &str| { live.delta(t); live.gone || (g && t.lines().last().is_some_and(|l| l.trim_start().starts_with("answer")) && (t.ends_with('\n') || t.ends_with(';'))) });
         let (txt, u) = r.unwrap_or_default();
         if g { eprintln!("crocmind-formal: {}", txt.replace('\n', " ⏎ ")); }
         st.add(&u);
@@ -72,11 +83,16 @@ impl St {
     }
     /// Bounded reasoning: at most `budget` thinking tokens, then the reasoning is closed and the answer follows (≤ 192 tokens).
     fn think(&mut self, user: &str, sys: Option<&str>, budget: usize, st: &mut Stats) -> String {
+        self.live.status("Denke nach (begrenzt) …"); self.live.kind = Some("thinking");
         let (t1, _) = self.ask(sys, false, user, true, budget, None, st);
+        self.live.kind = Some("content");
         if let Some((_, a)) = t1.split_once("</think>") { if !a.trim().is_empty() { return a.trim().to_string(); } }
         let mut toks = self.m.hist.clone();
         if !t1.contains("</think>") { toks.extend(self.m.encode("\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n")); }
-        let (a, u) = self.m.generate(&toks, 192, None, &mut |_| false).unwrap_or_default();
+        self.live.sent = 0;
+        let (m, live) = (&mut self.m, &mut self.live);
+        let (a, u) = m.generate(&toks, 192, None, &mut |t| { live.delta(t); live.gone }).unwrap_or_default();
+        self.live.kind = None;
         st.add(&u);
         a.trim().to_string()
     }
@@ -142,6 +158,7 @@ impl St {
         let words = ["wie viel", "wieviel", "how many", "how much", "berechne", "rechne", "calculate", "compute", "uhr", "minuten", "stunden", "durchschnitt", "average", "kostet", "cost"];
         let signal = nums.len() >= 2 || !found.is_empty() || (nums.len() == 1 && (words.iter().any(|w| low.contains(w)) || MORE.iter().any(|w| low.contains(w))));
         if signal && self.sv.is_some() {
+            self.live.status("Übersetze die Aufgabe in ein Rechenprogramm (RustedDuck rechnet exakt) …");
             let mut sv = self.sv.take().unwrap();
             let (v, src) = sv.answer(&task, &mut |p| { let block = p.strip_prefix(task.as_str()).unwrap_or(p).trim_start().to_string(); let g = (std::env::var("CROC_GRAMMAR").as_deref() != Ok("0")).then_some(GRAMMAR); self.ask(Some(&block), true, &task, false, 160, g, st).0 });
             let sql = sv.last_sql.clone();
@@ -188,7 +205,9 @@ impl St {
             let (body, r) = context::compile(&question, us, &[], &dict, 500, &|x: &str| s.m.count(x));
             st.steps.push(format!("facts compiled: {} -> {} tokens", r.source_tokens, r.compiled_tokens));
             let sys = format!("Beantworte die Frage knapp und nur anhand dieser Fakten.{}\n{body}", sys_ctx.as_ref().map(|c| format!("\n{c}")).unwrap_or_default());
+            s.live.status("Formuliere die Antwort aus den Fakten …"); s.live.kind = Some("content");
             let (a, _) = s.ask(Some(&sys), false, &question, false, 160, None, st);
+            s.live.kind = None;
             let srcs: Vec<String> = facts.iter().map(|f| format!("{} {}", f.source, f.url)).collect();
             (format!("{a}\n\nQuelle: {}", srcs.join("; ")), how.to_string())
         };
@@ -253,7 +272,7 @@ fn main() {
     let port = a.get(3).cloned().unwrap_or("8098".into());
     let t0 = std::time::Instant::now();
     let m = llm::Llm::load(&a[1], &a[2], 8192, 4, 256).expect("model");
-    eprintln!("crocmind: model loaded in {:.1} s", t0.elapsed().as_secs_f64());
+    eprintln!("crocmonster: model loaded in {:.1} s", t0.elapsed().as_secs_f64());
     let router = std::env::var("CROC_ROUTER").map(|v| v != "0").unwrap_or(true);
     let sv = std::env::var("CROC_CAPDIR").ok().filter(|_| router).map(|d| Solver::open(&d).expect("CROC_CAPDIR"));
     let mem = std::env::var("CROC_MEMDIR").ok().filter(|_| router).map(|d| Memory::open(&d).expect("CROC_MEMDIR"));
@@ -261,13 +280,13 @@ fn main() {
     let base = sc.as_mut().map(|sc| {
         let w = sc.weights_digest(std::path::Path::new(&a[2])).expect("weights digest");
         let mut h = blake3::Hasher::new(); for t in 0..m.n_vocab as i32 { h.update(&m.piece(t)); h.update(b"\0"); }
-        let mut b = blake3::Hasher::new(); for f in [a[1].as_str(), "/root/q4/ext/bitnet-croc/build-croc/bin/libllama.so", "/root/q4/ext/bitnet-croc/build-croc/bin/libggml-cpu.so", &std::env::var("LD_PRELOAD").unwrap_or_default()] { if let Ok(x) = std::fs::read(f) { b.update(&x); } }
-        let exec = format!("n_ctx=8192 n_batch=256 threads=4 CROC_FA_TILE_MIN={} CROC_VDOT={}", std::env::var("CROC_FA_TILE_MIN").unwrap_or_default(), std::env::var("CROC_VDOT").unwrap_or_default());
+        let mut b = blake3::Hasher::new(); for f in llm::backend_files(&a[1]).iter().map(String::as_str) { if let Ok(x) = std::fs::read(f) { b.update(&x); } }
+        let exec = format!("backend={} n_ctx=8192 n_batch=256 threads=4 CROC_FA_TILE_MIN={} CROC_VDOT={}", llm::NAME, std::env::var("CROC_FA_TILE_MIN").unwrap_or_default(), std::env::var("CROC_VDOT").unwrap_or_default());
         (w, h.finalize().to_hex().to_string(), b.finalize().to_hex().to_string(), exec)
     });
     let tau = std::env::var("CROC_ADAPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.92);
-    let mut s = St { m, sv, mem, sc, base, router, tau };
-    eprintln!("crocmind: ready in {:.1} s (router {router})", t0.elapsed().as_secs_f64());
+    let mut s = St { live: Live::default(), m, sv, mem, sc, base, router, tau };
+    eprintln!("crocmonster: ready in {:.1} s (router {router})", t0.elapsed().as_secs_f64());
     let l = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
     for c in l.incoming() {
         let Ok(mut c) = c else { continue };
@@ -278,6 +297,11 @@ fn main() {
         loop { let mut h = String::new(); if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" { break; }
                let hl = h.to_ascii_lowercase(); if let Some(v) = hl.strip_prefix("content-length:") { len = v.trim().parse().unwrap_or(0); }
                if hl.starts_with("authorization:") { auth = h[14..].trim().trim_start_matches("Bearer ").trim().to_string(); } }
+        // bundled web app (no key: Apache or the operator protects the site; the API below needs CROC_KEY when set)
+        let asset = match path.as_str() { "/" | "/index.html" => Some(("text/html; charset=utf-8", include_str!("../../assets/index.html"))),
+            "/logo.svg" => Some(("image/svg+xml", include_str!("../../assets/logo.svg"))), "/favicon.svg" | "/favicon.ico" => Some(("image/svg+xml", include_str!("../../assets/favicon.svg"))), _ => None };
+        if path == "/banner.png" { let b: &[u8] = include_bytes!("../../assets/banner.png"); let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nCache-Control: max-age=86400\r\nConnection: close\r\n\r\n", b.len()).and_then(|_| c.write_all(b)); continue; }
+        if let Some((ct, a)) = asset { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{a}", a.len()); continue; }
         if let Ok(k) = std::env::var("CROC_KEY") { if path != "/health" && auth != k { let _ = write!(c, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); continue; } }
         let mut b = vec![0u8; len]; let _ = r.read_exact(&mut b);
         let body: Value = serde_json::from_slice(&b).unwrap_or(json!({}));
@@ -287,24 +311,28 @@ fn main() {
             "/v1/chat/completions" => {
                 let msgs: Vec<(String, String)> = body["messages"].as_array().cloned().unwrap_or_default().iter().map(|m| (m["role"].as_str().unwrap_or("user").to_string(), m["content"].as_str().unwrap_or("").to_string())).collect();
                 let (ts, c0) = (std::time::Instant::now(), cpu_s());
+                let events = body["croc_events"].as_bool().unwrap_or(false);
+                if events { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n"); s.live = Live { c: c.try_clone().ok(), ..Live::default() }; }
                 let (ans, src, st) = s.chat(&msgs, body["max_tokens"].as_u64().unwrap_or(1024) as usize);
                 let (wall, cpu) = (ts.elapsed().as_secs_f64(), cpu_s() - c0);
                 let foot = format!("\n\n---\n⏱ {wall:.1} s · {} Modellaufrufe · {} Eingabe-Token ausgewertet ({} wiederverwendet) · {} erzeugt · {}{}", st.calls, st.prompt, st.reused, st.generated, st.route, if src.is_empty() { String::new() } else { format!(" · {src}") });
                 let croc = json!({"route": st.route, "source": src, "model_calls": st.calls, "prompt_tokens": st.prompt, "reused_tokens": st.reused, "generated_tokens": st.generated,
                                   "prompt_ms": st.prompt_ms, "gen_ms": st.gen_ms, "wall_s": wall, "cpu_s": cpu, "peak_rss_mb": hwm_mb(), "steps": st.steps});
-                eprintln!("crocmind: {croc}");
+                eprintln!("crocmonster: {croc}");
                 let content = format!("{ans}{foot}");
+                if events { s.live.ev(json!({"type": "done", "answer": ans, "croc": croc})); if let Some(mut lc) = s.live.c.take() { let _ = write!(lc, "data: [DONE]\n\n"); } s.live = Live::default(); continue; }
                 if body["stream"].as_bool().unwrap_or(false) {
                     let ev = json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": null}]});
                     let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {ev}\n\ndata: {}\n\ndata: [DONE]\n\n", json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}));
                     continue;
                 }
-                json!({"object": "chat.completion", "model": "crocmind", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
+                json!({"object": "chat.completion", "model": "crocmonster", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
                        "usage": {"prompt_tokens": st.prompt + st.reused, "completion_tokens": st.generated}, "answer": ans, "croc": croc})
             }
             _ => json!({"error": "not found"}),
         };
         let o = out.to_string();
-        let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{o}", o.len());
+        let code = if out.get("error").is_some() { "404 Not Found" } else { "200 OK" };
+        let _ = write!(c, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{o}", o.len());
     }
 }

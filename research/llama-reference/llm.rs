@@ -38,6 +38,18 @@ fns! {
     cm_perf: fn(*mut c_void, *mut f64);
 }
 
+/// Program grammar of the formalization step (GBNF for the llama.cpp sampler; tools/e1.rs has the same language as a regex).
+pub const PROGRAM_GRAMMAR: &str = r#"root ::= (stmt sep)* ans
+stmt ::= name ws "=" ws rhs
+ans ::= "answer" ws "=" ws rhs
+sep ::= ";" ws | "\n"
+rhs ::= [^;\n]+
+name ::= [a-z_] [a-z0-9_]*
+ws ::= " "?"#;
+pub const NAME: &str = "llama.cpp-reference";
+/// Files whose change invalidates stored states: the shim, the llama/ggml libraries, the preloaded hook.
+pub fn backend_files(lib: &str) -> Vec<String> { vec![lib.into(), "/root/q4/ext/bitnet-croc/build-croc/bin/libllama.so".into(), "/root/q4/ext/bitnet-croc/build-croc/bin/libggml-cpu.so".into(), std::env::var("LD_PRELOAD").unwrap_or_default()] }
+
 /// Counters for one request: prompt tokens actually evaluated, tokens reused from memory, generated tokens, times.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Use { pub prompt: usize, pub reused: usize, pub generated: usize, pub prompt_ms: f64, pub gen_ms: f64, pub conf: f64 }

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 160" role="img" aria-label="CrocMonster">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#b6ff5c"/><stop offset=".5" stop-color="#2fd36b"/><stop offset="1" stop-color="#0a7a43"/></linearGradient>
+    <linearGradient id="h" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2f2b"/><stop offset="1" stop-color="#0d100e"/></linearGradient>
+  </defs>
+  <!-- head and long snout -->
+  <path d="M40 92 C40 62 70 50 100 54 L176 62 C196 64 208 74 206 86 C204 98 190 104 172 104 L104 110 C70 114 40 112 40 92 Z" fill="url(#g)"/>
+  <!-- jaw line and teeth -->
+  <path d="M96 96 L196 90" stroke="#064d2a" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <path d="M110 95 l4 7 4-7 M126 94 l4 7 4-7 M142 93 l4 7 4-7 M158 92 l4 7 4-7 M174 91 l4 6 4-6" fill="#f4f7ef" stroke="#f4f7ef" stroke-width="1"/>
+  <!-- nostrils and scales -->
+  <circle cx="194" cy="72" r="3" fill="#064d2a"/><circle cx="186" cy="70" r="2" fill="#064d2a"/>
+  <path d="M60 78 q6-6 12 0 M74 74 q6-6 12 0 M64 92 q6-6 12 0" stroke="#0a7a43" stroke-width="2" fill="none"/>
+  <!-- sunglasses -->
+  <path d="M78 66 L150 66" stroke="#0d100e" stroke-width="4"/>
+  <rect x="86" y="62" width="30" height="16" rx="6" fill="#0d100e"/><rect x="120" y="62" width="30" height="16" rx="6" fill="#0d100e"/>
+  <path d="M91 66 l8 0" stroke="#5cff9d" stroke-width="2" stroke-linecap="round" opacity=".8"/>
+  <!-- fedora -->
+  <path d="M44 52 C60 42 120 40 146 48 C150 50 148 54 142 54 L50 58 C42 58 40 55 44 52 Z" fill="url(#h)"/>
+  <path d="M62 50 C62 24 76 14 96 14 C116 14 128 24 128 48 Z" fill="url(#h)"/>
+  <path d="M62 44 L128 42 L128 50 L62 52 Z" fill="#2fd36b"/>
+  <!-- toothpick and gold chain -->
+  <path d="M200 92 L216 100" stroke="#d8b46a" stroke-width="3" stroke-linecap="round"/>
+  <path d="M58 112 q30 22 64 4" stroke="#e6c35c" stroke-width="4" fill="none" stroke-dasharray="5 3"/>
+</svg>

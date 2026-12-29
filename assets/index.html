@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CrocMonster</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<style>
+:root { --bg:#0b0f0c; --panel:#121914; --line:#1f2a22; --text:#e6efe7; --mute:#8aa391; --g1:#b6ff5c; --g2:#2fd36b; --g3:#0a7a43; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif; display:flex; height:100vh; }
+aside { width:260px; background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; }
+.brand { display:flex; align-items:center; gap:10px; padding:14px; border-bottom:1px solid var(--line); }
+.brand img { width:64px; }
+.brand b { font-size:20px; background:linear-gradient(90deg,var(--g1),var(--g2),var(--g3)); -webkit-background-clip:text; background-clip:text; color:transparent; }
+#new { margin:12px; padding:9px; border-radius:10px; border:1px solid var(--g3); background:linear-gradient(90deg,#123d25,#0e2a1a); color:var(--g1); cursor:pointer; font-weight:600; }
+#convs { overflow:auto; flex:1; }
+.conv { padding:9px 14px; cursor:pointer; color:var(--mute); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; border-left:3px solid transparent; }
+.conv.on, .conv:hover { color:var(--text); border-left-color:var(--g2); background:#16211a; }
+.conv .x { float:right; opacity:.5; }
+main { flex:1; display:flex; flex-direction:column; min-width:0; }
+#log { flex:1; overflow:auto; padding:22px 8%; }
+.msg { margin:0 0 18px; }
+.who { font-size:12px; color:var(--mute); margin-bottom:3px; }
+.user .body { background:#16211a; border:1px solid var(--line); border-radius:12px; padding:10px 14px; display:inline-block; max-width:100%; white-space:pre-wrap; }
+.bot .body { padding:2px 0; }
+.body pre { background:#070a08; border:1px solid var(--line); border-radius:8px; padding:10px; overflow:auto; }
+.body code { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:13px; }
+.body :not(pre)>code { background:#16211a; padding:1px 5px; border-radius:5px; }
+.body img { max-width:100%; border-radius:8px; }
+.math { font-family:"Cambria Math","STIX Two Math",serif; color:var(--g1); }
+.think { color:var(--mute); font-size:13px; border-left:2px solid var(--g3); padding-left:10px; white-space:pre-wrap; max-height:160px; overflow:auto; }
+.status { color:var(--g2); font-size:13px; }
+.meta { margin-top:8px; font-size:12px; color:var(--mute); display:flex; flex-wrap:wrap; gap:6px; }
+.chip { border:1px solid var(--line); border-radius:999px; padding:2px 9px; }
+.chip.route { border-color:var(--g3); color:var(--g1); background:#0f2618; }
+details { font-size:12px; color:var(--mute); margin-top:6px; }
+details pre { white-space:pre-wrap; word-break:break-all; }
+form { display:flex; gap:10px; padding:14px 8%; border-top:1px solid var(--line); background:var(--panel); }
+textarea { flex:1; resize:none; height:56px; background:#0b0f0c; color:var(--text); border:1px solid var(--line); border-radius:12px; padding:10px; font:inherit; }
+button.go { width:110px; border:0; border-radius:12px; font-weight:700; cursor:pointer; color:#04140a; background:linear-gradient(135deg,var(--g1),var(--g2) 55%,var(--g3)); }
+button.go.stop { background:#3a1414; color:#ffb4b4; }
+.empty { text-align:center; color:var(--mute); margin-top:12vh; }
+.empty img { width:220px; }
+@media (max-width:760px) { aside { display:none; } #log, form { padding-left:12px; padding-right:12px; } }
+.empty .banner{width:min(720px,92%);height:auto;border-radius:14px;box-shadow:0 0 40px rgba(57,255,20,.18);margin-bottom:12px}
+</style>
+</head>
+<body>
+<aside>
+  <div class="brand"><img src="logo.svg" alt=""><b>CrocMonster</b></div>
+  <button id="new">+ Neues Gespräch</button>
+  <div id="convs"></div>
+</aside>
+<main>
+  <div id="log"></div>
+  <form id="f"><textarea id="q" placeholder="Frage stellen … (Enter senden, Umschalt+Enter neue Zeile)"></textarea><button class="go" id="go">Senden</button></form>
+</main>
+<script>
+// CrocMonster web app: talks only to the integrated pipeline (POST v1/chat/completions, croc_events stream).
+const $ = s => document.querySelector(s);
+const KEY = "crocmonster.convs";
+let convs = JSON.parse(localStorage.getItem(KEY) || "[]"), cur = null, ctl = null;
+const save = () => localStorage.setItem(KEY, JSON.stringify(convs));
+const esc = s => s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+function md(src) { // small Markdown renderer: code fences, inline code, math, bold/italic, headings, lists, links, images
+  const blocks = []; let s = src.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, l, c) => { blocks.push(`<pre><code>${esc(c)}</code></pre>`); return `\u0000${blocks.length - 1}\u0000`; });
+  s = esc(s);
+  s = s.replace(/\$\$([\s\S]+?)\$\$/g, '<div class="math">$1</div>').replace(/\\\[([\s\S]+?)\\\]/g, '<div class="math">$1</div>')
+       .replace(/\\\((.+?)\\\)/g, '<span class="math">$1</span>').replace(/(^|[^\w$])\$([^$\n]+?)\$(?!\w)/g, '$1<span class="math">$2</span>');
+  s = s.replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/(^|\s)\*(\S.*?)\*(?=\s|$)/g, "$1<i>$2</i>");
+  s = s.replace(/!\[([^\]]*)\]\(((?:https?:|data:image\/)[^)\s]+)\)/g, '<img alt="$1" src="$2">').replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  s = s.replace(/^#{1,4} (.*)$/gm, "<h4>$1</h4>").replace(/^(?:[-*] .*(?:\n|$))+/gm, m => "<ul>" + m.trim().split("\n").map(l => `<li>${l.slice(2)}</li>`).join("") + "</ul>");
+  s = s.replace(/\n{2,}/g, "<br><br>").replace(/\n/g, "<br>");
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => blocks[i]);
+}
+function meta(c) {
+  if (!c) return "";
+  const chips = [`<span class="chip route">${esc(c.route || "")}</span>`];
+  if (c.source) chips.push(`<span class="chip">${esc(c.source)}</span>`);
+  chips.push(`<span class="chip">${c.model_calls} Modellaufrufe</span>`, `<span class="chip">${(c.wall_s ?? 0).toFixed(2)} s</span>`,
+             `<span class="chip">${c.prompt_tokens} + ${c.reused_tokens} wiederverwendet → ${c.generated_tokens} Token</span>`,
+             `<span class="chip">CPU ${(c.cpu_s ?? 0).toFixed(1)} s</span>`, `<span class="chip">RAM ${Math.round(c.peak_rss_mb || 0)} MB</span>`);
+  const steps = (c.steps || []).length ? `<details><summary>Rechenweg und Quellen</summary><pre>${esc(c.steps.join("\n"))}</pre></details>` : "";
+  return `<div class="meta">${chips.join("")}</div>${steps}`;
+}
+function render() {
+  $("#convs").innerHTML = convs.map((c, i) => `<div class="conv ${c === cur ? "on" : ""}" data-i="${i}">${esc(c.title)}<span class="x" data-del="${i}">✕</span></div>`).join("");
+  const log = $("#log");
+  if (!cur || !cur.msgs.length) { log.innerHTML = `<div class="empty"><img class="banner" src="banner.png" alt="CrocMonster"><p>Rechnet exakt, wo gerechnet werden kann. Denkt nur, wo es nötig ist.</p></div>`; return; }
+  log.innerHTML = cur.msgs.map(m => m.role === "user"
+    ? `<div class="msg user"><div class="who">Du</div><div class="body">${esc(m.content)}</div></div>`
+    : `<div class="msg bot"><div class="who">CrocMonster</div>${m.think ? `<div class="think">${esc(m.think)}</div>` : ""}${m.status ? `<div class="status">${esc(m.status)}</div>` : ""}<div class="body">${md(m.content || "")}</div>${meta(m.croc)}</div>`).join("");
+  log.scrollTop = log.scrollHeight;
+}
+$("#convs").onclick = e => { if (e.target.dataset.del) { convs.splice(+e.target.dataset.del, 1); cur = convs[0] || null; save(); render(); return; }
+  const d = e.target.closest(".conv"); if (d) { cur = convs[+d.dataset.i]; render(); } };
+$("#new").onclick = () => { cur = null; render(); $("#q").focus(); };
+$("#q").onkeydown = e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#f").requestSubmit(); } };
+$("#f").onsubmit = async e => {
+  e.preventDefault();
+  if (ctl) { ctl.abort(); return; }
+  const text = $("#q").value.trim(); if (!text) return;
+  if (!cur) { cur = { title: text.slice(0, 48), msgs: [] }; convs.unshift(cur); }
+  cur.msgs.push({ role: "user", content: text }); $("#q").value = "";
+  const bot = { role: "assistant", content: "", status: "…" }; cur.msgs.push(bot); save(); render();
+  ctl = new AbortController(); $("#go").textContent = "Abbrechen"; $("#go").classList.add("stop");
+  try {
+    const r = await fetch("v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, signal: ctl.signal,
+      body: JSON.stringify({ messages: cur.msgs.filter(m => m !== bot).map(m => ({ role: m.role, content: m.content })), stream: true, croc_events: true }) });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = "";
+    for (;;) { const { value, done } = await rd.read(); if (done) break; buf += dec.decode(value, { stream: true });
+      let i; while ((i = buf.indexOf("\n\n")) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 2);
+        if (!line.startsWith("data: ")) continue; const ev = JSON.parse(line.slice(6));
+        if (ev.type === "status") bot.status = ev.text;
+        else if (ev.type === "thinking") bot.think = (bot.think || "") + ev.delta;
+        else if (ev.type === "content") bot.content += ev.delta;
+        else if (ev.type === "done") { bot.content = ev.answer; bot.croc = ev.croc; bot.status = ""; }
+        render(); } }
+  } catch (err) { bot.status = err.name === "AbortError" ? "abgebrochen" : "Fehler: " + err.message; }
+  ctl = null; $("#go").textContent = "Senden"; $("#go").classList.remove("stop"); save(); render();
+};
+cur = convs[0] || null; render();
+</script>
+</body>
+</html>

@@ -557,6 +557,26 @@ impl State {
     pub fn new() -> State { State { pos: 0, conv: vec![vec![0f32; 3 * 8192]; NL], ssm: vec![vec![0f32; HV * SD * SD]; NL], k: vec![Vec::new(); NL / 4], v: vec![Vec::new(); NL / 4] } }
     /// rewind to n tokens: only possible to 0 (recurrent state), or keep as is
     pub fn reset(&mut self) { *self = State::new(); }
+    /// TC-007: state as bytes for the persistent state cache: pos, then every conv/ssm/k/v vector as (u64 length, f32 LE values).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = (self.pos as u64).to_le_bytes().to_vec();
+        for v in self.conv.iter().chain(&self.ssm).chain(&self.k).chain(&self.v) { b.extend((v.len() as u64).to_le_bytes()); for x in v { b.extend(x.to_le_bytes()); } }
+        b
+    }
+    /// Inverse of `to_bytes`; None when the layout does not match this engine (other model or truncated file).
+    pub fn from_bytes(b: &[u8]) -> Option<State> {
+        let mut s = State::new(); let mut i = 0usize;
+        let mut u64r = |i: &mut usize| -> Option<usize> { let x = u64::from_le_bytes(b.get(*i..*i + 8)?.try_into().ok()?) as usize; *i += 8; Some(x) };
+        s.pos = u64r(&mut i)?;
+        let kv = s.pos * NKV * HD;
+        for (j, v) in s.conv.iter_mut().chain(s.ssm.iter_mut()).chain(s.k.iter_mut()).chain(s.v.iter_mut()).enumerate() {
+            let n = u64r(&mut i)?;
+            if j < 2 * NL { if n != v.len() { return None; } } else if n != kv { return None; }
+            let raw = b.get(i..i + 4 * n)?; i += 4 * n;
+            *v = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        }
+        (i == b.len()).then_some(s)
+    }
 }
 /// E1-22: recurrent-state checkpoint for draft verification (conv + ssm copied, KV cache truncated on restore: it is append-only).
 pub struct Snap { pos: usize, conv: Vec<Vec<f32>>, ssm: Vec<Vec<f32>> }
