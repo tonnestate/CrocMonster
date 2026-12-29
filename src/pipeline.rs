@@ -270,8 +270,10 @@ impl Solver {
         let before = pool.len();
         let mut confirmed = None;
         'acc: for x in [&x1, &x2] {
-            if let (Some(t), true) = (&x.tpl, (x.covered || dual) && x.value.is_some()) {
-                let kinds: Vec<(String, &Vec<Q>)> = pool.iter().filter_map(|(old, n)| agrees(old, t, slots).map(|k| (k, n))).collect();
+            // a candidate must compute (TC-006); a candidate of the same instance (same text numbers) from an earlier request is the same request asked
+            // again, and under deterministic decoding the same output: it never counts as the second, independent formalization
+            if let (Some(t), true) = (&x.tpl, (x.covered || dual) && x.value.is_some() && computes(x)) {
+                let kinds: Vec<(String, &Vec<Q>)> = pool.iter().enumerate().filter(|(i, (_, n))| *i >= before || *n != nums).map(|(_, e)| e).filter_map(|(old, n)| agrees(old, t, slots).map(|k| (k, n))).collect();
                 let agree: Vec<&Vec<Q>> = kinds.iter().map(|x| x.1).collect();
                 if !agree.is_empty() {
                     let guards: String = unread(t, slots).into_iter()
@@ -332,6 +334,39 @@ mod tests {
         let mut swap = |p: &str| -> String { calls += 1; let n = numbers(p); format!("answer = {}*({}+1)", n[1].integer().unwrap(), n[0].integer().unwrap()) };
         let (_, src) = s.answer("Wir haben 3 kg je Paket, insgesamt 8 Pakete und noch eins dabei.", &mut swap);
         assert_ne!(src, Source::Model { calls: 1 });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Maintenance (TC-007G): retire stored templates that perform no operation (confirmed before the pool required one).
+    /// CROC_CAP_AUDIT=<capability db> lists them; CROC_CAP_RETIRE=1 also retires them (the server must be stopped).
+    #[test]
+    #[ignore]
+    fn audit_templates_without_operation() {
+        let Ok(path) = std::env::var("CROC_CAP_AUDIT") else { return };
+        let mut cap = crate::symbolic::Capabilities::open(&path).unwrap();
+        let computes = |payload: &str| { let t: String = payload.lines().filter(|l| !l.starts_with("#guard")).collect::<Vec<_>>().join("\n");
+            crate::formal::Program::parse(&t.replace('$', "")).map_or(true, |p| { let live = p.live(); p.stmts.iter().enumerate().any(|(k, (_, e))| live.contains(&k) && (e.contains(['+', '*', '/', '^', '(', '[']) || e.trim_start_matches('-').contains('-'))) }) };
+        if std::env::var("CROC_CAP_RETIRE").as_deref() == Ok("1") {
+            for p in cap.retire_text("crocformal", "template performs no operation", computes).unwrap() { eprintln!("retired: {p:?}"); }
+        } else { eprintln!("audit only; set CROC_CAP_RETIRE=1 to retire"); }
+    }
+
+    #[test]
+    fn asking_the_same_instance_again_confirms_nothing() {
+        let dir = std::env::temp_dir().join(format!("croc-pipeline-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Solver::open(dir.to_str().unwrap()).unwrap();
+        // deterministic model: style 1 computes a*b, style 2 something else; asking twice repeats style 1 exactly
+        let mut model = |p: &str| -> String { let n = numbers(p); let (a, b) = (n[0].integer().unwrap(), n[1].integer().unwrap());
+            if p.contains("Lege zuerst") { format!("answer = {a}+{b}") } else { format!("answer = {a}*{b}") } };
+        let t = "Ein Regal hat 4 Böden mit je 6 Büchern.";
+        let _ = s.answer(t, &mut model);
+        let _ = s.answer(t, &mut model);
+        assert!(s.lookup(t).is_none(), "a repeated identical request is not a second formalization");
+        let mut echo = |_: &str| -> String { "answer = 1".into() }; // no operation: never a candidate
+        let e = "Erkläre in 1 Satz, was 1 Primzahlzwilling ist.";
+        let _ = s.answer(e, &mut echo); let _ = s.answer(e, &mut echo);
+        assert!(s.lookup(e).is_none(), "a template without an operation is never stored");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

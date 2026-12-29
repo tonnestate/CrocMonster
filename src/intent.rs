@@ -13,7 +13,8 @@
 
 use crate::calc::Q;
 use regex_automata::{dfa::{dense, Automaton}, Anchored, Input, MatchKind, PatternSet};
-use std::collections::HashSet;
+use rustedduck::sparse_vector::{SparseIndex, SparseLimits, SparseVector};
+use std::collections::{BTreeSet, HashSet};
 
 /// One stored pattern of an intent (table `croc_intent`).
 #[derive(Clone, Debug, PartialEq)]
@@ -90,7 +91,13 @@ pub fn normalize(text: &str, vocab: &HashSet<String>, syn: &mut dyn FnMut(&str) 
     Utterance { form: w.join(" "), raw, nums, subs }
 }
 
-pub struct Recognizer { rows: Vec<Row>, dfa: dense::DFA<Vec<u32>>, pub vocab: HashSet<String> }
+pub struct Recognizer { rows: Vec<Row>, dfa: dense::DFA<Vec<u32>>, pub vocab: HashSet<String>, memory: Option<SparseIndex> }
+
+/// Content words of a form or example (at least four letters).
+fn content(f: &str) -> HashSet<String> { f.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 4).map(str::to_string).collect() }
+/// Deterministic address of a word (FNV-1a); a collision only widens the candidate set, which is then checked exactly.
+fn addr(w: &str) -> u32 { w.bytes().fold(0x811c9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x01000193)) }
+fn hashed(ws: &HashSet<String>) -> Vec<u32> { let mut d: Vec<u32> = ws.iter().map(|w| addr(w)).collect(); d.sort_unstable(); d.dedup(); d }
 
 fn escape(s: &str) -> String { s.chars().map(|c| if "\\.+*?()|[]{}^$#&-~".contains(c) { format!("\\{c}") } else { c.to_string() }).collect() }
 
@@ -104,7 +111,11 @@ impl Recognizer {
             .build_many(&pats).map_err(|e| e.to_string())?;
         let vocab = rows.iter().flat_map(|r| r.pattern.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 4).map(str::to_string).collect::<Vec<_>>())
             .chain(VERB.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 4).map(str::to_string)).collect();
-        Ok(Recognizer { rows, dfa, vocab })
+        // conditional memory (Engram-style hashed lookup, no trained embedding): example words -> rows, in RustedDuck's sparse index
+        let mut ids = Vec::new(); let mut co = Vec::new();
+        for (i, r) in rows.iter().enumerate().filter(|(_, r)| !r.example.is_empty()) { ids.push(i as i64); co.extend(hashed(&content(&r.example)).into_iter().map(|d| (i as i64, d, 1.0))); }
+        let memory = SparseIndex::new(ids, co, SparseLimits::default()).ok();
+        Ok(Recognizer { rows, dfa, vocab, memory })
     }
     pub fn row(&self, i: usize) -> &Row { &self.rows[i] }
     pub fn rows(&self) -> &[Row] { &self.rows }
@@ -130,12 +141,15 @@ impl Recognizer {
     /// Lightweight reading for an utterance no grammar accepts: the intent whose example shares the most content words
     /// (at least half of the example's content words occur) and the same number of slots. A proposal for the user only, never an execution.
     pub fn suggest(&self, form: &str) -> Option<&Row> {
-        let words = |f: &str| f.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 4).map(str::to_string).collect::<HashSet<_>>();
-        let (w, n) = (words(form), form.matches('#').count());
+        let (w, n) = (content(form), form.matches('#').count());
         if w.is_empty() { return None; }
-        self.rows.iter().filter(|r| !r.example.is_empty() && crate::formal::number_spans(&r.example).len() == n)
-            .map(|r| { let e = words(&r.example); (e.intersection(&w).count() as f64 / e.len().max(1) as f64, r) })
-            .filter(|(j, _)| *j >= 0.5).max_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1)
+        // gate first: only rows with the same number of slots are eligible (no excluded row is scored)
+        let allowed: BTreeSet<i64> = self.rows.iter().enumerate().filter(|(_, r)| !r.example.is_empty() && crate::formal::number_spans(&r.example).len() == n).map(|(i, _)| i as i64).collect();
+        let q = SparseVector::new(hashed(&w).into_iter().map(|d| (d, 1.0)).collect(), usize::MAX).ok()?;
+        let hits = self.memory.as_ref()?.search_filtered(&q, allowed.len().max(1), Some(&allowed), usize::MAX).ok()?.hits;
+        // exact score on the candidates: shared words / example words >= 1/2, compared in integers
+        hits.iter().map(|h| { let r = &self.rows[h.id as usize]; let e = content(&r.example); (e.intersection(&w).count(), e.len().max(1), h.id, r) })
+            .filter(|&(k, m, _, _)| 2 * k >= m).max_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1)).then(b.2.cmp(&a.2))).map(|x| x.3)
     }
 }
 

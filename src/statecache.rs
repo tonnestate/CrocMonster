@@ -306,9 +306,10 @@ impl StateCache {
         // recipes and at most the byte budget of unique blocks are kept, the cheapest to recompute (then the oldest) go first.
         let probe_ms: std::collections::HashMap<String, u64> = rows.iter().filter_map(|r| {
             let (f, p) = (unhex(&r[1])?, unhex(&r[2])?);
-            Some((f, p.strip_prefix("ms=").and_then(|v| v.parse().ok()).unwrap_or(u64::MAX))) }).collect();
+            // a row without a measured cost (older format) is evicted first, never kept over a measured recipe
+            Some((f, p.strip_prefix("ms=").and_then(|v| v.parse().ok()).unwrap_or(0))) }).collect();
         let mut files: Vec<(u64, std::time::SystemTime, String)> = known.iter().filter_map(|f| std::fs::metadata(self.dir.join(f)).and_then(|m| m.modified()).ok()
-            .map(|t| (probe_ms.get(f).copied().unwrap_or(u64::MAX), t, f.clone()))).collect();
+            .map(|t| (probe_ms.get(f).copied().unwrap_or(0), t, f.clone()))).collect();
         files.sort();
         let unique = |files: &[(u64, std::time::SystemTime, String)]| -> u64 {
             let mut seen = std::collections::HashSet::new(); let mut n = 0u64;
@@ -380,6 +381,18 @@ mod tests {
         assert_eq!(c.load("cm-a.state").unwrap(), a); assert_eq!(c.load("cm-c.state").unwrap(), b);
         let blk = std::fs::read_dir(d.join("blocks")).unwrap().next().unwrap().unwrap().path(); std::fs::write(&blk, b"x").unwrap();
         assert!(c.load("cm-a.state").is_err() || c.load("cm-c.state").is_err(), "a damaged block is detected");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn measured_recipe_outlives_unmeasured_rows() {
+        let d = std::env::temp_dir().join(format!("cm-evict-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let mut c = StateCache::open(&d).unwrap();
+        let mut st = STATE_HEADER.to_vec(); st.extend_from_slice(b"legacy");
+        for i in 0..KEEP { let f = format!("cm-old{i}.state"); std::fs::write(d.join(&f), &st).unwrap(); c.record(&Manifest { tokens: vec![i as u32], ..manifest() }, &f, "[probe]").unwrap(); }
+        c.store("cm-new.state", &st).unwrap(); c.record(&Manifest { tokens: vec![99], ..manifest() }, "cm-new.state", "ms=52000").unwrap();
+        c.prune().unwrap();
+        assert!(d.join("cm-new.state").is_file() && c.load("cm-new.state").unwrap() == st, "the measured recipe and its blocks stay");
         let _ = std::fs::remove_dir_all(&d);
     }
 

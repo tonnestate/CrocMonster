@@ -30,6 +30,7 @@ const LITER: u8 = 2;
 const EURO: u8 = 3;
 const GRAM: u8 = 4;
 const YEAR: u8 = 5;
+const DOLLAR: u8 = 6;
 
 fn q(n: i128, d: i128) -> Q {
     Q { num: n, den: d }
@@ -84,23 +85,24 @@ fn word_unit(w: &str) -> Option<(Vecq, bool)> {
             add_into(&mut v, &unit(Some(SEC), q(3600, 1)), q(-1, 1))?;
             (v, false)
         }
-        _ if pre("stunde") || w == "std" || w == "h" => (unit(Some(SEC), q(3600, 1)), false),
+        _ if pre("stunde") || pre("hour") || w == "std" || w == "h" || w == "hrs" => (unit(Some(SEC), q(3600, 1)), false),
         _ if pre("minute") || w == "min" => (unit(Some(SEC), q(60, 1)), false),
-        _ if pre("sekunde") || w == "s" => (unit(Some(SEC), q(1, 1)), false),
-        _ if w == "tag" || w == "tage" || w == "tagen" || w == "tages" => (unit(Some(SEC), q(86400, 1)), false),
-        _ if pre("woche") => (unit(Some(SEC), q(604800, 1)), false),
-        _ if pre("monat") => (unit(Some(YEAR), q(1, 12)), false),
-        _ if w == "jahr" || w == "jahre" || w == "jahren" || w == "jahres" => (unit(Some(YEAR), q(1, 1)), false),
-        _ if pre("kilometer") || w == "km" => (unit(Some(METER), q(1000, 1)), false),
-        _ if pre("zentimeter") || w == "cm" => (unit(Some(METER), q(1, 100)), false),
-        _ if pre("meter") || w == "m" => (unit(Some(METER), q(1, 1)), false),
-        _ if pre("milliliter") || w == "ml" => (unit(Some(LITER), q(1, 1000)), false),
-        _ if pre("liter") || w == "l" => (unit(Some(LITER), q(1, 1)), false),
-        _ if pre("kilogramm") || w == "kg" => (unit(Some(GRAM), q(1000, 1)), false),
-        _ if pre("gramm") || w == "g" => (unit(Some(GRAM), q(1, 1)), false),
+        _ if pre("sekunde") || w == "second" || w == "seconds" || w == "sec" || w == "s" => (unit(Some(SEC), q(1, 1)), false),
+        _ if w == "tag" || w == "tage" || w == "tagen" || w == "tages" || w == "day" || w == "days" => (unit(Some(SEC), q(86400, 1)), false),
+        _ if pre("woche") || w == "week" || w == "weeks" => (unit(Some(SEC), q(604800, 1)), false),
+        _ if pre("monat") || w == "month" || w == "months" => (unit(Some(YEAR), q(1, 12)), false),
+        _ if w == "jahr" || w == "jahre" || w == "jahren" || w == "jahres" || w == "year" || w == "years" => (unit(Some(YEAR), q(1, 1)), false),
+        _ if pre("kilometer") || pre("kilometre") || w == "km" => (unit(Some(METER), q(1000, 1)), false),
+        _ if pre("zentimeter") || pre("centimet") || w == "cm" => (unit(Some(METER), q(1, 100)), false),
+        _ if pre("meter") || pre("metre") || w == "m" => (unit(Some(METER), q(1, 1)), false),
+        _ if pre("milliliter") || pre("millilitre") || w == "ml" => (unit(Some(LITER), q(1, 1000)), false),
+        _ if pre("liter") || pre("litre") || w == "l" => (unit(Some(LITER), q(1, 1)), false),
+        _ if pre("kilogram") || w == "kg" => (unit(Some(GRAM), q(1000, 1)), false),
+        _ if pre("gram") || w == "g" => (unit(Some(GRAM), q(1, 1)), false),
         _ if pre("euro") || w == "€" => (unit(Some(EURO), q(1, 1)), true),
+        _ if pre("dollar") || w == "$" => (unit(Some(DOLLAR), q(1, 1)), true),
         _ if pre("cent") => (unit(Some(EURO), q(1, 100)), true),
-        _ if pre("prozent") || w == "%" => (unit(None, q(1, 100)), false),
+        _ if pre("prozent") || pre("percent") || w == "%" => (unit(None, q(1, 100)), false),
         _ => return None,
     })
 }

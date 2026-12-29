@@ -380,6 +380,29 @@ fn delta_layer(m: &M, il: usize, xs: &Cols, st: &mut State, tb: &Tabs) -> Cols {
     if hacc_on() { hacc('O', il, &outs); } let r = mm(&m.l(il, "ssm_out.weight"), &outs, tb); dt_add(2, t0); r
 }
 
+/// Softmax attention over the F16 cache with grouped-query sharing (TC-007G item 5): each K and V row is read once per KV
+/// head and used by its NH/NKV query heads. Every output element receives the same f32 operations in the same order as the
+/// per-head loop (dot in index order, max, exp, sum in t order, (e/z)*v accumulated in t order), so results are bitwise equal.
+fn gqa_attend(q: &[f32], kc: &[f32], vc: &[f32], n: usize) -> Vec<f32> {
+    const G: usize = NH / NKV;
+    let mut o = vec![0f32; NH * HD];
+    for kh in 0..NKV {
+        let mut sc = vec![[0f32; G]; n];
+        for (t, s) in sc.iter_mut().enumerate() { let k = &kc[(t * NKV + kh) * HD..][..HD];
+            for g in 0..G { let qh = &q[(kh * G + g) * HD..][..HD]; s[g] = qh.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / 16.0; } }
+        let mut c = vec![[0f32; G]; n];
+        for g in 0..G {
+            let mx = sc.iter().map(|s| s[g]).fold(f32::NEG_INFINITY, f32::max);
+            for (t, s) in sc.iter().enumerate() { c[t][g] = (s[g] - mx).exp(); }
+            let z: f32 = c.iter().map(|e| e[g]).sum();
+            for e in c.iter_mut() { e[g] /= z; }
+        }
+        for (t, w) in c.iter().enumerate() { let v = &vc[(t * NKV + kh) * HD..][..HD];
+            for g in 0..G { let oh = &mut o[(kh * G + g) * HD..][..HD]; for j in 0..HD { oh[j] += w[g] * v[j]; } } }
+    }
+    o
+}
+
 fn attn_layer(m: &M, il: usize, xs: &Cols, pos0: usize, st: &mut State, tb: &Tabs) -> Cols {
     let qfs = mm(&m.l(il, "attn_q.weight"), xs, tb);            // per head: 256 q | 256 gate
     let kfs = mm(&m.l(il, "attn_k.weight"), xs, tb);
@@ -397,16 +420,8 @@ fn attn_layer(m: &M, il: usize, xs: &Cols, pos0: usize, st: &mut State, tb: &Tab
             let mut r = rms(&kf[h * HD..(h + 1) * HD], kn.f32s()); rope(&mut r);
             st.k[ai].extend(r.iter().map(|&v| f16r(v))); st.v[ai].extend(vf[h * HD..(h + 1) * HD].iter().map(|&v| f16r(v)));
         }
-        let n = pos + 1; let mut o = vec![0f32; NH * HD];
-        for h in 0..NH {
-            let kh = h / (NH / NKV);
-            let qh = &q[h * HD..(h + 1) * HD]; // tiled FA (ops.cpp:8741) keeps Q in F32; K/V come from the F16 cache
-            let sc: Vec<f32> = (0..n).map(|t| { let k = &st.k[ai][(t * NKV + kh) * HD..][..HD]; qh.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / 16.0 }).collect();
-            let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let e: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect(); let z: f32 = e.iter().sum();
-            for t in 0..n { let v = &st.v[ai][(t * NKV + kh) * HD..][..HD]; for j in 0..HD { o[h * HD + j] += e[t] / z * v[j]; } }
-            for j in 0..HD { o[h * HD + j] *= sigm(qf[h * 2 * HD + HD + j]); }
-        }
+        let mut o = gqa_attend(&q, &st.k[ai], &st.v[ai], pos + 1);
+        for h in 0..NH { for j in 0..HD { o[h * HD + j] *= sigm(qf[h * 2 * HD + HD + j]); } }
         outs.push(o);
     }
     if hacc_on() { hacc('O', il, &outs); } mm(&m.l(il, "attn_output.weight"), &outs, tb)
@@ -795,3 +810,33 @@ pub fn rsign(n: usize, seed: u64) -> Vec<f32> { let mut s = 0x9E3779B97F4A7C15u6
 fn rsign_c(seed: u64) -> &'static [f32] { static A: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new(); static B: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
     if seed == 1 { A.get_or_init(|| rsign(2048, 1)) } else { B.get_or_init(|| rsign(512, 2)) } }
 fn rotv(x: &[f32], d: &[f32]) -> Vec<f32> { let mut v: Vec<f32> = x.iter().zip(d).map(|(a, b)| a * b).collect(); fwht(&mut v); let s = 1. / (v.len() as f32).sqrt(); for a in v.iter_mut() { *a *= s; } v }
+
+#[cfg(test)]
+mod gqa_tests {
+    use super::*;
+    /// The previous per-head loop, kept as the reference.
+    fn per_head(q: &[f32], kc: &[f32], vc: &[f32], n: usize) -> Vec<f32> {
+        let mut o = vec![0f32; NH * HD];
+        for h in 0..NH {
+            let kh = h / (NH / NKV);
+            let qh = &q[h * HD..(h + 1) * HD];
+            let sc: Vec<f32> = (0..n).map(|t| { let k = &kc[(t * NKV + kh) * HD..][..HD]; qh.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / 16.0 }).collect();
+            let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let e: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect(); let z: f32 = e.iter().sum();
+            for t in 0..n { let v = &vc[(t * NKV + kh) * HD..][..HD]; for j in 0..HD { o[h * HD + j] += e[t] / z * v[j]; } }
+        }
+        o
+    }
+    #[test]
+    fn gqa_sharing_is_bitwise_identical() {
+        let mut s = 7u64;
+        let mut r = |a: f32| { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); f16r(((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * a) };
+        for (n, a) in [(1usize, 2.0f32), (37, 2.0), (300, 30.0)] {
+            let q: Vec<f32> = (0..NH * HD).map(|_| r(a)).collect();
+            let k: Vec<f32> = (0..n * NKV * HD).map(|_| r(a)).collect();
+            let v: Vec<f32> = (0..n * NKV * HD).map(|_| r(4.0)).collect();
+            let (x, y) = (gqa_attend(&q, &k, &v, n), per_head(&q, &k, &v, n));
+            assert!(x.iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()), "n={n}");
+        }
+    }
+}

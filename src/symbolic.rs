@@ -196,6 +196,26 @@ impl Capabilities {
         m.into_iter().collect()
     }
 
+    /// Retires every text capability of `domain` whose payload fails `keep`: the row is kept unchanged under the class
+    /// `<class>-retired` with domain `retired` and the reason appended to its evidence, so lookups no longer find it and
+    /// nothing is deleted. Returns the retired payloads.
+    pub fn retire_text(&mut self, domain: &str, reason: &str, keep: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
+        if !plain(reason) { return Err("text outside the allowed character set".into()); }
+        let e = |r: Result<_, rustedduck::database::DatabaseError>| r.map(|_| ()).map_err(|x| format!("{x:?}"));
+        let Ok(rustedduck::database::ResultSet::Rows { rows, .. }) = self.db.execute(&format!("SELECT class, formula, evidence FROM croc_capability WHERE domain='{domain}'")) else { return Ok(vec![]) };
+        let mut out = Vec::new();
+        for r in rows {
+            let [rustedduck::database::Value::Text(c), rustedduck::database::Value::Text(f), rustedduck::database::Value::Text(ev)] = r.as_slice() else { continue };
+            let bytes: Option<Vec<u8>> = (0..f.len()).step_by(2).map(|i| u8::from_str_radix(f.get(i..i + 2)?, 16).ok()).collect();
+            let Some(payload) = bytes.and_then(|b| String::from_utf8(b).ok()) else { continue };
+            if keep(&payload) { continue; }
+            e(self.db.execute(&format!("DELETE FROM croc_capability WHERE class='{c}'")))?;
+            e(self.db.execute(&format!("INSERT INTO croc_capability VALUES('{c}-retired','{f}','retired','{ev}; retired: {reason}')")))?;
+            out.push(payload);
+        }
+        Ok(out)
+    }
+
     pub fn get_text(&mut self, class_text: &str) -> Option<(String, String)> {
         let class = blake3::hash(class_text.as_bytes()).to_hex().to_string();
         let r = self.db.execute(&format!("SELECT formula, domain FROM croc_capability WHERE class='{class}'")).ok()?;
