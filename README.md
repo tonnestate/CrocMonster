@@ -360,6 +360,7 @@ Next steps:
 
 - [E1 engine report 2026-12-28](reports/E1-ENGINE-REPORT-2026-12-28.md)
 - [E1 audit 2026-12-28](reports/E1-AUDIT-2026-12-28.md)
+- [CPU-only validation 2026-12-29](reports/CPU-VALIDATION-2026-12-29.md): quality, latency, CPU, memory, energy indicator; own engine vs llama.cpp with and without CrocMonster kernels (German)
 - [Architecture](ARCHITECTURE.md)
 - [Development principles](DEVELOPMENT.md)
 - [Memory research](CROCMEMORY.md)

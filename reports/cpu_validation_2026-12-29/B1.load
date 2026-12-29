@@ -1,0 +1,2 @@
+LOAD B1 pid=2079210 load_s=7.428143411 cgroup=<cgroup> preload=CROC_FA_TILE_MIN=1 LD_PRELOAD=<lib>/libcrocpf-vdot.so CROC_PREFETCH=16,2 CROC_VDOT=1 
+STOPPED B1 08:48:44
