@@ -18,6 +18,7 @@ use rustedduck::version::{
 };
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -445,6 +446,30 @@ impl Knowledge {
         let held = self.db.reserve_memory(VIEW)?;
         let graph = Graph::load(&self.db, store, at, &self.directory)?;
         Ok(Some(View { store, at, graph, atlas: Atlas::load(store, at, map)?, _held: held }))
+    }
+
+    /// Selective retrieval from one document: stores it under `name` (paragraph
+    /// segments, addressed in the lexical map; repeating it adds no version),
+    /// then returns up to `k` of its segments nearest to `query`, in document
+    /// order. Segments of other documents are not returned.
+    pub fn retrieve(&mut self, name: &str, bytes: &[u8], query: &str, k: usize) -> Result<Vec<(Range<usize>, Vec<u8>)>, Error> {
+        let mut batch = Batch::default();
+        let doc = batch.document(name, bytes)?;
+        let map = atlas::lexical_map();
+        for (range, segment) in &doc.segments {
+            batch.place(&map, segment, &atlas::lexical_point(&bytes[range.clone()]))?;
+        }
+        self.commit(batch, name)?;
+        let view = self.view(&map.name)?.ok_or(Error::Corrupt)?;
+        // ponytail: over-fetch 4k and filter by source; a per-document map is the upgrade if the store holds many near documents
+        let mut hits: Vec<(Range<usize>, Vec<u8>)> = view
+            .near(&atlas::lexical_point(query.as_bytes()), 4 * k)?
+            .into_iter()
+            .filter_map(|c| c.sources.iter().find(|o| o.document.key == doc.revision.key).map(|o| (o.bytes.clone(), c.content.to_vec())))
+            .take(k)
+            .collect();
+        hits.sort_by_key(|h| h.0.start);
+        Ok(hits)
     }
 }
 

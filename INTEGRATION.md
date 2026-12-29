@@ -1,4 +1,25 @@
-# TC-007 — mechanisms in the production path (2026-12-29, CrocMonster ac4f943)
+# TC-007 — mechanisms in the production path (2026-12-29)
+
+Architectural basis: [CROCMOA.md](CROCMOA.md), CrocMoA — Mixture of Arts, computation principle Adaptive Algebraic Computing (AAC).
+One router (the route order in `src/bin/crocmonster.rs`), one store owner (RustedDuck), no second engine.
+
+| Art (CROCMOA §2, §8) | Owner in code | Where it runs in the product |
+|---|---|---|
+| Deterministic algorithms | `calc.rs` operation dictionary | route 2, no model |
+| Algebraic and symbolic procedures | `formal.rs`, `select.rs`, `compensate.rs`, `symbolic.rs` | routes 1 and 3 |
+| Database operations | `sqlexec.rs` (RustedDuck SQL, exact rationals) | every computed value |
+| L4 executable capabilities | `pipeline.rs` capability store (template after two checked instances) | route 1, no model |
+| L2 semantic evidence, knowledge graph | `knowledge.rs` + `symbol.rs` + `graph.rs` + `atlas.rs` (document segments, sources, lexical addresses) | context stage: retrieval before tokenizing |
+| L2 facts with provenance | `memory.rs` | route 5, dictionary, answer reuse |
+| Adaptive symbol compression | `context.rs` dictionary substitution (only when it saves tokens, fidelity check); content-addressed segments shared between documents | context stage |
+| Neural experts | E1 (`tools/engine.rs`, `tools/e1.rs`) | routes 5 and 6, formalization in 3 |
+| L0 active state | E1 state, prefix snapshots, `statecache.rs` | every model call |
+
+Sparsity levels (CROCMOA §7), as far as they run: weight/channel sparsity (`ENG_CH=0.5`), expert activation (top-k MoE, grouped per batch),
+symbolic compression (context dictionary), knowledge retrieval (`Knowledge::retrieve`), algebraic dependency elimination (T269 compensation),
+data movement (mmap with demand loading, paged expert cache, borrowed MoE columns). Attention sparsity is not used (see below). The effects overlap and
+are not multiplied.
+
 
 Production entry: `src/bin/crocmonster.rs` (`serve`, `ask`), behind Apache `/croc/` as unit `croc-exp`.
 The research reports were spot-checked at the primary source before use (marked ✔).
@@ -19,14 +40,19 @@ The research reports were spot-checked at the primary source before use (marked 
 | 12 | MoE expert grouping (each expert's weights read once per batch) and paged file-backed expert cache with clock eviction | Marmot `moe_ops.c` grouping (same mechanism, already present), vLLM paged memory | `engine.rs` batched eval (`users[e]`), `ECache` (`CROC_ECACHE_MB`) | Prompt batches; cache bounded by the 8 GB slice | every eval | in production (existed before TC-007) |
 | 13 | Grammar-constrained decoding as a byte DFA, compiled once per grammar, argmax-first (vocabulary sorted only when the best token violates the grammar) | regex-automata (MIT/Apache) | `tools/e1.rs` `generate` | Same language as the former GBNF | route 3 formalization | new (ac4f943) |
 | 14 | Channel sparsity, quantized vdot kernels (AVX2), exact R64 reference | E1-48, Q9-33/39 | `engine.rs` | `ENG_CH=0.5` in deployment | every eval | in production |
-| 15 | Retrieval before compression: fragments of the supplied text selected before tokenizing; documents indexed once, content-addressed by their digest, in the knowledge store + lexical atlas; follow-up questions read only the retrieved fragments | selective source retrieval (term extraction, distinct-term ranking, budget) | `crocmonster.rs` context stage, `memory.rs` `search_prefix` | Document fragments are never used for other conversations' knowledge answers | `route` before `context::compile` | new |
+| 15 | Retrieval before compression: the supplied text (earlier messages, paragraphs) is stored as a document of paragraph segments with lexical addresses; only the `k`=6 segments nearest to the question, of this document, are tokenized and compiled | CROCMOA §8 L2; existing integrated path `knowledge.rs` | `Knowledge::retrieve` (`src/knowledge.rs`), test `tests/knowledge.rs` `retrieve_returns_only_relevant_segments_of_the_document` | Repeating a document adds no version; segments are shared between documents; fallback: term overlap | context stage for texts > 1600 bytes | in production |
 | 16 | Exact answer reuse: a model answer is stored under the digest of every input that determines it (weights, tokenizer, binary, engine/router settings, all messages); greedy decoding makes it exact | evidence bound to an input snapshot (reuse only on full match, never partial) | `memory.rs` `croc_answer`, `crocmonster.rs` memo key | Only routes whose inputs are all in the key (document, model without reasoning, bounded reasoning) | `route` before the model routes | new |
 | 17 | Request budget: model calls (CROC_MAX_CALLS, 8) and wall time (CROC_DEADLINE_S, 900 s); exhaustion stops generation and abstains | budget envelope of deterministic task execution | `crocmonster.rs` `Budget` | Never returns a partial answer | `St::ask`, `St::think` | new |
 | 18 | Versioned persistent memory: schema version with additive upgrade on open, append-only history of superseded facts | versioned records, upgrade-on-read, supersession | `memory.rs` `migrate`, `croc_fact_hist` | Refuses a store newer than the program | `Memory::open`, `add_fact` | new |
 | 19 | Larger prompt chunks (CROC_CHUNK, 512): each chunk reads the routed experts once | MoE grouping (12) | `tools/e1.rs` `eval` | 540-token prompt: 90.0 s vs 116.1 s at 64, identical continuation (n=1 each) | every prompt | new |
+| 20 | CPU feature gate for E1: AVX2/FMA/F16C checked at load, the engine is refused instead of executing unsupported instructions | TC-007E §3 | `tools/e1.rs` `Llm::load` | Kernels are AVX2 only; on an SSE2-only CPU the load stops with a clear message instead of an illegal instruction | model load | in production |
+| 21 | Borrowed columns in the MoE grouping (generic `rows_n<X: AsRef<[f32]>, Q: AsRef<[u8]>>`, static dispatch) | TC-007E §1/§2 | `tools/engine.rs` | Saves 2 allocations + copies (8 KiB f32 + quantized row) per token, expert, layer and pass; 32-token prefill: logits bitwise identical, 5.05 s vs 5.13 s (no wall-time claim) | every eval | in production |
+| 22 | Token pieces in one buffer with offsets, `piece()` returns a borrowed slice | TC-007E §1 | `tools/e1.rs` | One allocation instead of one per vocabulary entry; no allocation per decoded token | load, decode, grammar DFA | in production |
 
 Not integrated, with reason (no conjecture treated as proven):
 - FWHT rotation (`engine.rs:763`, ENG_ROT): measured 0.95× (E1-36), stays off.
 - Low-rank/exact factorization of weights: exact rank of the 35B maps is full (q9_qwen36_runtime.md:574-580); GF(2) low-rank (`linear.rs`) applies to GF(2) programs, not to float weights.
 - Paged KV blocks: KV is ~20 KB/token on 10 layers vs ~66 MB recurrent state, so paging KV gives little; the checkpoint mechanism (10) covers the hybrid case.
 - T363 H-S-tight, T395 deterministic construction, T312 general union compression: OPEN in PNP-001, not used.
+- Fat LTO with one codegen unit: logits bitwise identical, 32-token prefill 5.04 s vs 5.10 s (noise), build 14.5 min vs about 1 min; default release profile stays (`Cargo.toml`).
+- Sparse, latent or algebraic attention (CROCMOA §5, §6): needs training or a cheap valid bound on the omitted mass; attention runs on 10 of 40 layers only.

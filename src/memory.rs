@@ -137,10 +137,6 @@ impl Memory {
         out.truncate(k);
         out
     }
-    /// Fragments of one indexed document (`prefix` = "doc/<digest>/"): nearest segments in the lexical atlas, then keyword overlap.
-    pub fn search_prefix(&mut self, query: &str, prefix: &str, k: usize) -> Vec<Fact> {
-        self.search(query, 8 * k, 0.0).into_iter().filter(|f| f.name.starts_with(prefix) && !f.name.ends_with("/meta")).take(k).collect()
-    }
     pub fn add_turn(&mut self, conv: &str, role: &str, text: &str) {
         let seq = self.rows(&format!("SELECT count(*) FROM croc_turn WHERE conv='{}'", hex(conv.as_bytes()))).first().and_then(|r| r[0].trim_start_matches("Count(").trim_end_matches(')').parse::<i64>().ok()).unwrap_or(0);
         let _ = self.db.execute(&format!("INSERT INTO croc_turn VALUES('{}',{seq},'{}','{}',{})", hex(conv.as_bytes()), hex(role.as_bytes()), hex(text.as_bytes()), now()));
@@ -175,10 +171,6 @@ mod tests {
         m.add_answer("k1", "48.500 Euro", "Text", "5 document");
         assert_eq!(m.answer("k1").map(|a| a.0), Some("48.500 Euro".to_string()));
         assert_eq!(m.rows("SELECT v FROM croc_meta WHERE k='schema'")[0][0], "2");
-        m.add_fact("doc/abc/p0", "Das Budget des Projekts beträgt 48.500 Euro.", "mitgegebener Text", "", 30).unwrap();
-        m.add_fact("doc/abc/p1", "Der Termin ist im März.", "mitgegebener Text", "", 30).unwrap();
-        let hits = m.search_prefix("Wie hoch ist das Budget?", "doc/abc/", 1);
-        assert_eq!(hits.first().map(|f| f.name.as_str()), Some("doc/abc/p0"), "document fragment retrieved from the index");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -21,5 +21,8 @@ regex-automata = { version = "=0.4.19", default-features = false, features = ["s
 [dev-dependencies]
 
 
+# TC-007E: lto="fat"+codegen-units=1 measured 2026-12-29: logits bitwise identical, 32-token prefill 5.04 s vs 5.10 s (noise),
+# build 14.5 min vs ~1 min, so the default release profile stays. No target-cpu flag: kernels are selected at run time.
+
 # standalone package: never part of a surrounding workspace (clean install anywhere)
 [workspace]

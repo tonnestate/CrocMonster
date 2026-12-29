@@ -50,7 +50,7 @@ impl Budget {
     fn late(&self) -> bool { self.deadline.is_some_and(|d| std::time::Instant::now() > d) }
 }
 
-struct St { bud: Budget, memo: Option<String>, live: Live, m: llm::Llm, sv: Option<Solver>, mem: Option<Memory>, sc: Option<StateCache>, base: Option<(String, String, String, String)>, router: bool, tau: f64 }
+struct St { bud: Budget, memo: Option<String>, live: Live, m: llm::Llm, sv: Option<Solver>, mem: Option<Memory>, kb: Option<crocmonster::knowledge::Knowledge>, sc: Option<StateCache>, base: Option<(String, String, String, String)>, router: bool, tau: f64 }
 
 fn cpu_s() -> f64 { std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| { let f: Vec<&str> = s.rsplit(')').next()?.split_whitespace().collect(); Some((f[11].parse::<f64>().ok()? + f[12].parse::<f64>().ok()?) / 100.0) }).unwrap_or(0.0) }
 fn hwm_mb() -> f64 { std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())).unwrap_or(0.0) / 1024.0 }
@@ -223,23 +223,21 @@ impl St {
         for (i, (r, c)) in msgs.iter().enumerate().take(msgs.len().saturating_sub(1)) { frags.push((format!("m{i}"), if r == "user" { "history" } else { "observation" }, c.clone())); }
         if long { for (i, p) in q.split("\n\n").enumerate() { if !p.trim().is_empty() { frags.push((format!("p{i}"), "supporting", p.to_string())); } } }
         let bytes: usize = frags.iter().map(|f| f.2.len()).sum();
-        if bytes > 1600 && self.mem.is_some() {
-            let mut h = blake3::Hasher::new(); for f in &frags { h.update(f.2.as_bytes()); h.update(b"\x1e"); }
-            let prefix = format!("doc/{}/", &h.finalize().to_hex()[..16]);
-            let mem = self.mem.as_mut().unwrap();
+        if bytes > 1600 {
             let n0 = frags.len();
-            let hits: Vec<(String, &str, String)> = if mem.fact(&format!("{prefix}meta")).is_some() {
-                mem.search_prefix(&question, &prefix, 6).into_iter().map(|f| (f.name.trim_start_matches(&prefix).to_string(), "supporting", f.text)).collect() } else { Vec::new() };
-            if !hits.is_empty() {
-                st.steps.push(format!("retrieval: {} of {n0} fragments from the document index (RustedDuck), the rest not read", hits.len()));
-                frags = hits;
-            } else {
-                let qk = context::keywords(&question);
-                for f in frags.iter().take(64) { let _ = mem.add_fact(&format!("{prefix}{}", f.0), &f.2, "mitgegebener Text", "", 30); }
-                let _ = mem.add_fact(&format!("{prefix}meta"), &format!("{n0} fragments"), "mitgegebener Text", "", 30);
-                let keep: Vec<(String, &str, String)> = frags.iter().enumerate().filter(|(i, f)| *i + 2 >= n0 || !context::keywords(&f.2).is_disjoint(&qk)).map(|(_, f)| f.clone()).collect();
-                st.steps.push(format!("retrieval: {} of {n0} fragments selected by term overlap before tokenizing; text indexed for follow-up questions", keep.len()));
-                frags = keep;
+            let text = frags.iter().map(|f| f.2.as_str()).collect::<Vec<_>>().join("\n\n") + "\n\n";
+            let name = format!("req/{}", &blake3::hash(text.as_bytes()).to_hex()[..16]);
+            match self.kb.as_mut().map(|kb| kb.retrieve(&name, text.as_bytes(), &question, 6)) {
+                Some(Ok(hits)) if !hits.is_empty() => {
+                    st.steps.push(format!("retrieval: {} of {n0} fragments from the knowledge store (RustedDuck segments, lexical atlas), the rest not tokenized", hits.len()));
+                    frags = hits.into_iter().map(|(r, b)| (format!("b{}", r.start), "supporting", String::from_utf8_lossy(&b).into_owned())).collect();
+                }
+                other => {
+                    if let Some(Err(e)) = other { st.steps.push(format!("knowledge store: {e:?}")); }
+                    let qk = context::keywords(&question);
+                    frags = frags.into_iter().enumerate().filter(|(i, f)| *i + 2 >= n0 || !context::keywords(&f.2).is_disjoint(&qk)).map(|(_, f)| f).collect();
+                    st.steps.push(format!("retrieval: {} of {n0} fragments selected by term overlap before tokenizing", frags.len()));
+                }
             }
         }
         let mut units: Vec<context::Unit> = frags.iter().map(|(id, kind, t)| context::Unit::new(id, kind, t)).collect();
@@ -257,7 +255,7 @@ impl St {
         } else if units.len() > 1 { sys_ctx = Some(msgs[..msgs.len() - 1].iter().map(|(r, c)| format!("{r}: {c}")).collect::<Vec<_>>().join("\n")); }
         // 5 knowledge store
         let kw: Vec<String> = context::keywords(&question).into_iter().collect();
-        let facts: Vec<crocmonster::memory::Fact> = self.mem.as_mut().map(|m| m.search(&question, 6, 0.5)).unwrap_or_default().into_iter().filter(|f| !f.name.starts_with("doc/")).take(3).collect();
+        let facts: Vec<crocmonster::memory::Fact> = self.mem.as_mut().map(|m| m.search(&question, 6, 0.5)).unwrap_or_default().into_iter().take(3).collect();
         let answer_with = |s: &mut St, facts: &[crocmonster::memory::Fact], st: &mut Stats, how: &str| -> (String, String) {
             let mut us: Vec<context::Unit> = facts.iter().enumerate().map(|(i, f)| context::Unit::new(&format!("F{} {}", i + 1, f.source), "fact", &f.text)).collect();
             us.push(context::Unit::new("q", "question", &question));
@@ -391,7 +389,7 @@ fn main() {
     for d in ["cap", "mem", "state", "models"] { let _ = std::fs::create_dir_all(data.join(d)); }
     if cmd == "models" { for m in models(&data) { println!("{}\t{:.1} GB", m.display(), std::fs::metadata(&m).map(|x| x.len() as f64 / 1e9).unwrap_or(0.0)); } return; }
     // explicit directories (CROC_CAPDIR, CROC_MEMDIR, CROC_STATEDIR) keep priority over the data dir
-    for (k, d) in [("CROC_CAPDIR", "cap/capabilities"), ("CROC_MEMDIR", "mem"), ("CROC_STATEDIR", "state")] { if std::env::var(k).is_err() { std::env::set_var(k, data.join(d)); } } // CAPDIR is a RustedDuck database file
+    for (k, d) in [("CROC_CAPDIR", "cap/capabilities"), ("CROC_MEMDIR", "mem"), ("CROC_STATEDIR", "state"), ("CROC_KBDIR", "knowledge")] { if std::env::var(k).is_err() { std::env::set_var(k, data.join(d)); } } // CAPDIR is a RustedDuck database file
     if std::env::var("CROC_KEY").is_err() { if let Ok(k) = std::fs::read_to_string(data.join("api.key")) { if !k.trim().is_empty() { std::env::set_var("CROC_KEY", k.trim()); } } }
     let model = flag(&a, "--model").or_else(|| std::env::var("CROC_MODEL").ok()).or_else(|| models(&data).first().map(|p| p.display().to_string()));
     let Some(model) = model else { eprintln!("no model: put a .gguf file into {}/models or pass --model FILE\n{USAGE}", data.display()); std::process::exit(2) };
@@ -414,7 +412,9 @@ fn main() {
         (w, h.finalize().to_hex().to_string(), b.finalize().to_hex().to_string(), exec)
     });
     let tau = std::env::var("CROC_ADAPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.92);
-    let mut s = St { bud: Budget::default(), memo: None, live: Live::default(), m, sv, mem, sc, base, router, tau };
+    // L2 semantic evidence (CROCMOA §8): documents as paragraph segments with lexical addresses in one RustedDuck version store
+    let kb = std::env::var("CROC_KBDIR").ok().filter(|_| router).and_then(|d| { let _ = std::fs::create_dir_all(&d); crocmonster::knowledge::Knowledge::open(&d).map_err(|e| eprintln!("knowledge store {d}: {e:?}")).ok() });
+    let mut s = St { bud: Budget::default(), memo: None, live: Live::default(), m, sv, mem, kb, sc, base, router, tau };
     eprintln!("crocmonster: ready in {:.1} s (router {router})", t0.elapsed().as_secs_f64());
     if cmd == "ask" {
         let q = a.get(2).cloned().unwrap_or_default();

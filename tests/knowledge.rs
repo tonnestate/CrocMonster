@@ -525,3 +525,21 @@ fn first_storage_format_is_converted_once() {
     drop(k);
     assert_eq!(Knowledge::open(&old.0).unwrap().store().unwrap().commit_count(), versions);
 }
+
+#[test]
+fn retrieve_returns_only_relevant_segments_of_the_document() {
+    let dir = Dir::new("retrieve");
+    let mut k = Knowledge::open(&dir.0).unwrap();
+    let mut batch = Batch::default();
+    add(&mut batch, "other.md", B.as_bytes());
+    k.commit(batch, "other").unwrap();
+    let doc = "Intro about the company.\n\nThe travel budget is 48500 euros per year.\n\nApple trees need regular pruning in winter.\n\nClosing remarks.\n\n";
+    let hits = k.retrieve("req.md", doc.as_bytes(), "travel budget euros year", 1).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(&doc.as_bytes()[hits[0].0.clone()], hits[0].1.as_slice());
+    assert!(String::from_utf8_lossy(&hits[0].1).contains("48500"));
+    // the same request again: no new version, same answer
+    let head = k.head().unwrap();
+    assert_eq!(k.retrieve("req.md", doc.as_bytes(), "travel budget euros year", 1).unwrap(), hits);
+    assert_eq!(k.head().unwrap(), head);
+}

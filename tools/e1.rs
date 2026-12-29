@@ -17,23 +17,30 @@ pub struct Use { pub prompt: usize, pub reused: usize, pub generated: usize, pub
 /// `snaps`: in-memory states at instruction-block boundaries (prefix sharing for a hybrid model: the recurrent layers cannot be
 /// cut back, so reuse needs a checkpoint at the shared prefix; Marmot/SGLang prefix attach, adapted). Kept as engine states,
 /// not bytes: a restore is one copy, not a parse; at most CROC_SNAPS (default 6), least recently used first out.
-pub struct Llm { e: engine::Engine, t: tok::Tok, st: engine::State, lg: Vec<f32>, eog: Vec<u32>, pieces: Vec<Vec<u8>>,
+pub struct Llm { e: engine::Engine, t: tok::Tok, st: engine::State, lg: Vec<f32>, eog: Vec<u32>, pbuf: Vec<u8>, poff: Vec<u32>,
                  pub n_vocab: usize, pub hist: Vec<i32>, pub snaps: Vec<(Vec<i32>, engine::State)>, pub total: Use,
                  dfas: std::collections::HashMap<String, dense::DFA<Vec<u32>>> }
 
 impl Llm {
     /// `lib`, `n_ctx`, `batch` are ignored (llama reference arguments); threads come from the engine's own settings.
     pub fn load(_lib: &str, model: &str, _n_ctx: i32, _threads: i32, _batch: i32) -> Result<Llm, String> {
+        // E1 kernels use AVX2/FMA/F16C (tools/engine.rs, tools/vdot.rs); without them the engine is refused instead of faulting.
+        #[cfg(target_arch = "x86_64")]
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c")) {
+            return Err("E1 needs a CPU with AVX2, FMA and F16C; the deterministic routes run without the model".into());
+        }
         let t = tok::Tok::load(model);
         let eog = [t.eos].into_iter().chain(t.id("<|im_end|>")).chain(t.id("<|endoftext|>")).collect();
-        let pieces: Vec<Vec<u8>> = (0..t.text.len() as u32).map(|i| t.decode(&[i])).collect();
+        // decoded token pieces in one buffer with offsets: one allocation instead of one per vocabulary entry
+        let (mut pbuf, mut poff) = (Vec::new(), vec![0u32]);
+        for i in 0..t.text.len() as u32 { pbuf.extend(t.decode(&[i])); poff.push(pbuf.len() as u32); }
         let e = engine::Engine::load(model);
-        Ok(Llm { n_vocab: e.n_vocab, e, t, st: engine::State::new(), lg: Vec::new(), eog, pieces, hist: Vec::new(), snaps: Vec::new(), total: Use::default(), dfas: Default::default() })
+        Ok(Llm { n_vocab: e.n_vocab, e, t, st: engine::State::new(), lg: Vec::new(), eog, pbuf, poff, hist: Vec::new(), snaps: Vec::new(), total: Use::default(), dfas: Default::default() })
     }
     pub fn encode(&self, s: &str) -> Vec<i32> { self.t.encode(s).into_iter().map(|x| x as i32).collect() }
     pub fn count(&self, s: &str) -> usize { self.t.encode(s).len() }
-    pub fn piece(&self, t: i32) -> Vec<u8> { self.pieces.get(t as usize).cloned().unwrap_or_default() }
-    pub fn decode(&self, toks: &[i32]) -> String { String::from_utf8_lossy(&toks.iter().flat_map(|&t| self.piece(t)).collect::<Vec<u8>>()).into_owned() }
+    pub fn piece(&self, t: i32) -> &[u8] { let t = t as usize; if t + 1 < self.poff.len() { &self.pbuf[self.poff[t] as usize..self.poff[t + 1] as usize] } else { &[] } }
+    pub fn decode(&self, toks: &[i32]) -> String { String::from_utf8_lossy(&toks.iter().flat_map(|&t| self.piece(t).iter().copied()).collect::<Vec<u8>>()).into_owned() }
     pub fn is_eog(&self, t: i32) -> bool { self.eog.contains(&(t as u32)) }
     pub fn state(&self) -> Vec<u8> { self.st.to_bytes() }
     /// Adopt a persisted state for `toks` and keep it as a snapshot.
@@ -102,7 +109,7 @@ impl Llm {
                 (None, _) => l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |a, (i, &v)| if v > a.1 { (i, v) } else { a }).0,
                 (Some(d), Some(s)) => {
                     let done = d.is_match_state(d.next_eoi_state(s));
-                    let walk = |t: usize| -> Option<StateID> { let p = self.pieces.get(t)?; if p.is_empty() { return None; }
+                    let walk = |t: usize| -> Option<StateID> { let p = self.piece(t as i32); if p.is_empty() { return None; }
                         let mut x = s; for &b in p { x = d.next_state(x, b); if d.is_dead_state(x) || d.is_quit_state(x) { return None; } } Some(x) };
                     let ok = |t: usize| if self.eog.contains(&(t as u32)) { done.then_some((t, s)) } else { walk(t).map(|x| (t, x)) };
                     // the unconstrained argmax usually fits the grammar: sort the vocabulary only when it does not

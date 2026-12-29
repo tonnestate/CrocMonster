@@ -254,17 +254,18 @@ type Cols = Vec<Vec<f32>>;
 
 /// rows r0..r1 of W times NC columns; returns (r1-r0) x nc row-major. Quantized types use the register-blocked multi kernels
 /// (bit-identical per column to the single-column call).
-fn rows_n(w: &T, xf: &[Vec<f32>], xq: &[Vec<u8>], r0: usize, r1: usize, tb: &Tabs) -> Vec<f32> {
+// generic over borrowed or owned columns (static dispatch): the MoE grouping passes references, no column copies
+fn rows_n<X: AsRef<[f32]>, Q: AsRef<[u8]>>(w: &T, xf: &[X], xq: &[Q], r0: usize, r1: usize, tb: &Tabs) -> Vec<f32> {
     let (nb, nc) = (w.n0 / 256, xf.len());
     let mut out = vec![0f32; (r1 - r0) * nc];
     for r in r0..r1 {
         let row = w.row(r); let o = &mut out[(r - r0) * nc..][..nc];
-        if w.ty == 0 { let wr = unsafe { std::slice::from_raw_parts(row as *const f32, w.n0) }; for c in 0..nc { o[c] = unsafe { dotg(wr, &xf[c]) }; } continue; }
-        if w.ty == 23 { for c in 0..nc { o[c] = iq4xs_dot(nb, row, xq[c].as_ptr()); } continue; }
+        if w.ty == 0 { let wr = unsafe { std::slice::from_raw_parts(row as *const f32, w.n0) }; for c in 0..nc { o[c] = unsafe { dotg(wr, xf[c].as_ref()) }; } continue; }
+        if w.ty == 23 { for c in 0..nc { o[c] = iq4xs_dot(nb, row, xq[c].as_ref().as_ptr()); } continue; }
         let mut c = 0;
         while c < nc {
             let take = (nc - c).min(4);
-            macro_rules! go { ($n:literal) => {{ let ys: [*const u8; $n] = std::array::from_fn(|k| xq[c + k].as_ptr()); let mut v = [0f32; $n];
+            macro_rules! go { ($n:literal) => {{ let ys: [*const u8; $n] = std::array::from_fn(|k| xq[c + k].as_ref().as_ptr()); let mut v = [0f32; $n];
                 unsafe { match w.ty { 14 => vdot::q6k_multi::<$n>(nb, row, &ys, &mut v), 18 => vdot::iq3_multi::<$n>(nb, row, &ys, &mut v, &tb.g3, &tb.sg),
                     22 => vdot::iq2s_multi::<$n>(nb, row, &ys, &mut v, &iqtables::IQ2S_GRID), 21 => vdot::iq3s_multi::<$n>(nb, row, &ys, &mut v, &iqtables::IQ3S_GRID), 8 => if q80ref() { vdot::q80_multi::<$n>(w.n0 / 32, row, &ys, &mut v) } else { vdot::q80_multi_v::<$n>(w.n0 / 32, row, &ys, &mut v) }, t => panic!("type {t}") } }
                 o[c..c + $n].copy_from_slice(&v); }} }
@@ -442,7 +443,7 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
         let sc: Vec<std::sync::Mutex<Vec<f32>>> = (0..n).map(|_| std::sync::Mutex::new(Vec::new())).collect();
         par(nthr().min(work.len()), &|ti| { let nth = nthr().min(work.len());
             for &e in work.iter().skip(ti).step_by(nth) { let u = &users[e];
-                let cx: Vec<Vec<f32>> = u.iter().map(|&(t, _)| xs_e[t].clone()).collect(); let cq: Vec<Vec<u8>> = u.iter().map(|&(t, _)| xq[t].clone()).collect();
+                let cx: Vec<&[f32]> = u.iter().map(|&(t, _)| &xs_e[t][..]).collect(); let cq: Vec<&[u8]> = u.iter().map(|&(t, _)| &xq[t][..]).collect();
                 let (g, up, dd) = match ecr { Some(c) => { let t = c.get(il, e); (t[0], t[1], t[2]) } None => { let t = m.xe(il, [gt, ut, dt], e); (t[0], t[1], t[2]) } }; let nv = if chn { Some(dnorm(il, e, &dd)) } else { None };
                 let gv = rows_n(&g, &cx, &cq, 0, FF, tb); let uv = rows_n(&up, &cx, &cq, 0, FF, tb); let nc = u.len();
                 for (c, &(t, k)) in u.iter().enumerate() { let w = sel[t][k].1; let nn = |r: usize| nv.as_ref().map_or(1.0, |v| v[r]); let v: Vec<f32> = (0..FF).map(|r| nn(r) * if chg { silu(gv[r * nc + c]).abs() * w } else { (silu(gv[r * nc + c]) * uv[r * nc + c]).abs() * w }).collect(); let v: Vec<f32> = if grp > 1 { v.chunks(grp).map(|c| c.iter().sum()).collect() } else { v }; sc[t].lock().unwrap().extend(v); } *gu[e].lock().unwrap() = Some((gv, uv)); } });
@@ -454,8 +455,8 @@ fn moe(m: &M, il: usize, xs: &Cols, tb: &Tabs, ec: Option<(&std::sync::Mutex<ECa
             let mut r = Vec::new();
             for &e in work.iter().skip(ti).step_by(nth) {
                 let u = &users[e];
-                let cx: Vec<Vec<f32>> = u.iter().map(|&(t, _)| xs_e[t].clone()).collect();
-                let cq: Vec<Vec<u8>> = u.iter().map(|&(t, _)| xq[t].clone()).collect();
+                let cx: Vec<&[f32]> = u.iter().map(|&(t, _)| &xs_e[t][..]).collect();
+                let cq: Vec<&[u8]> = u.iter().map(|&(t, _)| &xq[t][..]).collect();
                 let (g, up, d) = match ecr { Some(c) => { let t = c.get(il, e); (t[0], t[1], t[2]) } None => { let t = m.xe(il, [gt, ut, dt], e); (t[0], t[1], t[2]) } };
                 let (gv, uv) = match gu.get(e).and_then(|m| m.lock().unwrap().take()) { Some(p) => p, None => (rows_n(&g, &cx, &cq, 0, FF, tb), rows_n(&up, &cx, &cq, 0, FF, tb)) };
                 let nc = u.len();

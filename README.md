@@ -8,6 +8,11 @@ CrocMonster is one installable program: a customized Qwen3.6-35B-A3B system on t
 RustedDuck (Rust database technology; upstream engine plus our exact mathematical kernels) embedded as its computing,
 knowledge and memory layer. No Python, no separate inference backend, no external service is required.
 
+Architecture: **CrocMoA — Mixture of Arts** ([CROCMOA.md](CROCMOA.md)), computation principle **Adaptive Algebraic Computing (AAC)**.
+Unlike a mixture of neural experts, each request is routed across deterministic algorithms, algebraic and symbolic procedures,
+database operations, stored verified capabilities, a knowledge graph with document segments, adaptive symbol compression and,
+only where needed, the neural model. Which art runs where: [INTEGRATION.md](INTEGRATION.md).
+
 ```
 ./install.sh                     # cargo build --release --locked, installs ~/.local/bin/crocmonster
 crocmonster serve --model Qwen3.6-35B-A3B-GQ3T.gguf    # web app + API on http://127.0.0.1:8098/
