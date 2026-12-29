@@ -38,7 +38,19 @@ impl Live {
     }
 }
 
-struct St { live: Live, m: llm::Llm, sv: Option<Solver>, mem: Option<Memory>, sc: Option<StateCache>, base: Option<(String, String, String, String)>, router: bool, tau: f64 }
+/// Request budget (budget-envelope pattern of deterministic task execution): model calls and wall time per request; when it
+/// is exhausted the running generation stops and the request abstains instead of returning a partial answer.
+#[derive(Default)]
+struct Budget { calls: usize, max_calls: usize, deadline: Option<std::time::Instant>, hit: bool }
+impl Budget {
+    fn new() -> Budget {
+        let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        Budget { max_calls: env("CROC_MAX_CALLS", 8) as usize, deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(env("CROC_DEADLINE_S", 900))), ..Budget::default() }
+    }
+    fn late(&self) -> bool { self.deadline.is_some_and(|d| std::time::Instant::now() > d) }
+}
+
+struct St { bud: Budget, memo: Option<String>, live: Live, m: llm::Llm, sv: Option<Solver>, mem: Option<Memory>, sc: Option<StateCache>, base: Option<(String, String, String, String)>, router: bool, tau: f64 }
 
 fn cpu_s() -> f64 { std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| { let f: Vec<&str> = s.rsplit(')').next()?.split_whitespace().collect(); Some((f[11].parse::<f64>().ok()? + f[12].parse::<f64>().ok()?) / 100.0) }).unwrap_or(0.0) }
 fn hwm_mb() -> f64 { std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())).unwrap_or(0.0) / 1024.0 }
@@ -73,9 +85,11 @@ impl St {
         toks.extend(self.m.encode(&format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n{}", if think { "<think>\n" } else { "<think>\n\n</think>\n\n" })));
         let g = grammar.is_some();
         if self.live.gone { return (String::new(), llm::Use::default()); }
+        if self.bud.calls >= self.bud.max_calls || self.bud.late() { self.bud.hit = true; return (String::new(), llm::Use::default()); }
+        self.bud.calls += 1;
         self.live.sent = 0;
-        let (m, live) = (&mut self.m, &mut self.live);
-        let r = m.generate(&toks, max, grammar, &mut |t: &str| { live.delta(t); live.gone || (g && t.lines().last().is_some_and(|l| l.trim_start().starts_with("answer")) && (t.ends_with('\n') || t.ends_with(';'))) });
+        let (m, live, bud) = (&mut self.m, &mut self.live, &mut self.bud);
+        let r = m.generate(&toks, max, grammar, &mut |t: &str| { live.delta(t); if bud.late() { bud.hit = true; } live.gone || bud.hit || (g && t.lines().last().is_some_and(|l| l.trim_start().starts_with("answer")) && (t.ends_with('\n') || t.ends_with(';'))) });
         let (txt, u) = r.unwrap_or_default();
         if g { eprintln!("crocmind-formal: {}", txt.replace('\n', " ⏎ ")); }
         st.add(&u);
@@ -90,8 +104,9 @@ impl St {
         let mut toks = self.m.hist.clone();
         if !t1.contains("</think>") { toks.extend(self.m.encode("\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n")); }
         self.live.sent = 0;
-        let (m, live) = (&mut self.m, &mut self.live);
-        let (a, u) = m.generate(&toks, 192, None, &mut |t| { live.delta(t); live.gone }).unwrap_or_default();
+        if self.bud.late() { self.bud.hit = true; return String::new(); }
+        let (m, live, bud) = (&mut self.m, &mut self.live, &mut self.bud);
+        let (a, u) = m.generate(&toks, 192, None, &mut |t| { live.delta(t); if bud.late() { bud.hit = true; } live.gone || bud.hit }).unwrap_or_default();
         self.live.kind = None;
         st.add(&u);
         a.trim().to_string()
@@ -109,9 +124,26 @@ impl St {
             let a = t.split_once("</think>").map(|x| x.1.trim().to_string()).unwrap_or_else(|| t.trim().to_string());
             return (a, String::new(), st);
         }
+        self.bud = Budget::new();
+        // exact answer memo key: greedy decoding is deterministic, so weights, tokenizer, binary, engine/router settings and the
+        // complete messages determine a model answer; any change of these inputs gives another key (never a stale answer)
+        self.memo = self.base.as_ref().map(|(w, t, b, e)| {
+            let mut h = blake3::Hasher::new();
+            for x in [w, t, b, e] { h.update(x.as_bytes()); h.update(b"\0"); }
+            let mut env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| (k.starts_with("ENG_") || k.starts_with("CROC_")) && !k.ends_with("DIR") && !["CROC_KEY", "CROC_DATA", "CROC_BIND", "CROC_DEADLINE_S", "CROC_MAX_CALLS"].contains(&k.as_str())).collect();
+            env.sort();
+            for (k, v) in env { h.update(format!("{k}={v}\0").as_bytes()); }
+            for (r, c) in msgs { h.update(format!("{r}\x1f{c}\x1e").as_bytes()); }
+            format!("answer-v1-{}", h.finalize().to_hex())
+        });
         let conv = blake3::hash(msgs.iter().find(|m| m.0 == "user").map(|m| m.1.as_bytes()).unwrap_or(b"")).to_hex()[..16].to_string();
         if let Some(mem) = self.mem.as_mut() { mem.add_turn(&conv, "user", &q); }
-        let (a, src) = self.route(msgs, &q, &mut st);
+        let (mut a, mut src) = self.route(msgs, &q, &mut st);
+        if self.bud.hit { st.steps.push(format!("budget exhausted ({} model calls, deadline)", self.bud.calls));
+            a = "Das Rechenbudget dieser Anfrage ist erschöpft; ich gebe keine ungeprüfte Teilantwort.".into(); src = "Abbruch: Budget".into(); st.route = format!("{}: budget", st.route); }
+        else if !self.live.gone && ["5 document", "6 model without reasoning", "6 bounded reasoning"].contains(&st.route.as_str()) {
+            if let (Some(k), Some(mem)) = (self.memo.clone(), self.mem.as_mut()) { mem.add_answer(&k, &a, &src, &st.route); }
+        }
         if let Some(mem) = self.mem.as_mut() { mem.add_turn(&conv, "assistant", &a); }
         (a, src, st)
     }
@@ -181,11 +213,36 @@ impl St {
         }
         // context: conversation history + long inputs, compiled with the real tokenizer (CogC port) when they exceed the budget
         let count = |s: &str| self.m.count(s);
-        let mut units: Vec<context::Unit> = Vec::new();
-        for (i, (r, c)) in msgs.iter().enumerate().take(msgs.len().saturating_sub(1)) { units.push(context::Unit::new(&format!("m{i}"), if r == "user" { "history" } else { "observation" }, c)); }
-        let long = count(q) > 600;
-        if long { for (i, p) in q.split("\n\n").enumerate() { units.push(context::Unit::new(&format!("p{i}"), "supporting", p)); } }
+        // retrieval before compression: fragments of the supplied text (earlier messages, paragraphs of a long request) are first
+        // selected without the tokenizer, from the document index in RustedDuck when this text was indexed before (knowledge
+        // store + lexical atlas, content-addressed by the text digest), else by term overlap with the question; only the
+        // selected fragments are tokenized and handed to the context compiler
+        let long = q.len() > 2400; // ≈ 600 tokens, estimated from bytes instead of tokenizing the whole request
         let question = if long { q.rsplit_once(['\n']).map(|x| x.1.to_string()).unwrap_or_else(|| q.to_string()) } else { q.to_string() };
+        let mut frags: Vec<(String, &str, String)> = Vec::new();
+        for (i, (r, c)) in msgs.iter().enumerate().take(msgs.len().saturating_sub(1)) { frags.push((format!("m{i}"), if r == "user" { "history" } else { "observation" }, c.clone())); }
+        if long { for (i, p) in q.split("\n\n").enumerate() { if !p.trim().is_empty() { frags.push((format!("p{i}"), "supporting", p.to_string())); } } }
+        let bytes: usize = frags.iter().map(|f| f.2.len()).sum();
+        if bytes > 1600 && self.mem.is_some() {
+            let mut h = blake3::Hasher::new(); for f in &frags { h.update(f.2.as_bytes()); h.update(b"\x1e"); }
+            let prefix = format!("doc/{}/", &h.finalize().to_hex()[..16]);
+            let mem = self.mem.as_mut().unwrap();
+            let n0 = frags.len();
+            let hits: Vec<(String, &str, String)> = if mem.fact(&format!("{prefix}meta")).is_some() {
+                mem.search_prefix(&question, &prefix, 6).into_iter().map(|f| (f.name.trim_start_matches(&prefix).to_string(), "supporting", f.text)).collect() } else { Vec::new() };
+            if !hits.is_empty() {
+                st.steps.push(format!("retrieval: {} of {n0} fragments from the document index (RustedDuck), the rest not read", hits.len()));
+                frags = hits;
+            } else {
+                let qk = context::keywords(&question);
+                for f in frags.iter().take(64) { let _ = mem.add_fact(&format!("{prefix}{}", f.0), &f.2, "mitgegebener Text", "", 30); }
+                let _ = mem.add_fact(&format!("{prefix}meta"), &format!("{n0} fragments"), "mitgegebener Text", "", 30);
+                let keep: Vec<(String, &str, String)> = frags.iter().enumerate().filter(|(i, f)| *i + 2 >= n0 || !context::keywords(&f.2).is_disjoint(&qk)).map(|(_, f)| f.clone()).collect();
+                st.steps.push(format!("retrieval: {} of {n0} fragments selected by term overlap before tokenizing; text indexed for follow-up questions", keep.len()));
+                frags = keep;
+            }
+        }
+        let mut units: Vec<context::Unit> = frags.iter().map(|(id, kind, t)| context::Unit::new(id, kind, t)).collect();
         units.push(context::Unit::new("q", "question", &question));
         let units = context::split_long(units, 150, &count);
         let mut sys_ctx: Option<String> = None;
@@ -194,13 +251,13 @@ impl St {
         let src_tok: usize = units.iter().map(|u| count(&u.text)).sum();
         if units.len() > 1 && src_tok > 400 {
             let (body, r) = context::compile(&question, units.clone(), &[], &dict, 400, &count);
-            st.steps.push(format!("context compiled: {} -> {} tokens, {} units kept, {} duplicates, substitutions {:?} (-{} tok), fidelity {}", r.source_tokens, r.compiled_tokens, r.kept_units, r.dup_removed, r.substitutions, r.substitution_saved, r.fidelity_ok));
+            st.steps.push(format!("context compiled: {} -> {} tokens, {} units kept, {} duplicates, left out (budget/shortened) {:?}, substitutions {:?} (-{} tok), fidelity {}", r.source_tokens, r.compiled_tokens, r.kept_units, r.dup_removed, r.expandable, r.substitutions, r.substitution_saved, r.fidelity_ok));
             doc = true;
             if r.fidelity_ok { sys_ctx = Some(format!("Verdichteter Gesprächskontext (Quellen in eckigen Klammern):\n{body}")); }
         } else if units.len() > 1 { sys_ctx = Some(msgs[..msgs.len() - 1].iter().map(|(r, c)| format!("{r}: {c}")).collect::<Vec<_>>().join("\n")); }
         // 5 knowledge store
         let kw: Vec<String> = context::keywords(&question).into_iter().collect();
-        let facts = self.mem.as_mut().map(|m| m.search(&question, 3, 0.5)).unwrap_or_default();
+        let facts: Vec<crocmonster::memory::Fact> = self.mem.as_mut().map(|m| m.search(&question, 6, 0.5)).unwrap_or_default().into_iter().filter(|f| !f.name.starts_with("doc/")).take(3).collect();
         let answer_with = |s: &mut St, facts: &[crocmonster::memory::Fact], st: &mut Stats, how: &str| -> (String, String) {
             let mut us: Vec<context::Unit> = facts.iter().enumerate().map(|(i, f)| context::Unit::new(&format!("F{} {}", i + 1, f.source), "fact", &f.text)).collect();
             us.push(context::Unit::new("q", "question", &question));
@@ -214,6 +271,11 @@ impl St {
             (format!("{a}\n\nQuelle: {}", srcs.join("; ")), how.to_string())
         };
         if !facts.is_empty() { st.route = "5 knowledge store".into(); return answer_with(self, &facts, st, "Wissensspeicher (RustedDuck) + Modell ohne Denken"); }
+        // exact reuse of a model answer for exactly these inputs (only routes whose inputs are all in the key are stored)
+        if let (Some(k), Some(mem)) = (self.memo.clone(), self.mem.as_mut()) {
+            if let Some((a, src, r)) = mem.answer(&k) { st.route = format!("memo ({r})"); st.steps.push("identical request with identical model and settings: stored answer reused".into());
+                return (a, format!("{src}; wiederverwendet ohne Modellaufruf")); }
+        }
         // 5 document: read the answer from the compiled context without reasoning; every number in the answer must occur in the
         // supplied text (exact grounding check), else the bounded-reasoning route below runs with the same context
         if let (true, Some(ctx)) = (doc, sys_ctx.clone()) {
@@ -352,7 +414,7 @@ fn main() {
         (w, h.finalize().to_hex().to_string(), b.finalize().to_hex().to_string(), exec)
     });
     let tau = std::env::var("CROC_ADAPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.92);
-    let mut s = St { live: Live::default(), m, sv, mem, sc, base, router, tau };
+    let mut s = St { bud: Budget::default(), memo: None, live: Live::default(), m, sv, mem, sc, base, router, tau };
     eprintln!("crocmonster: ready in {:.1} s (router {router})", t0.elapsed().as_secs_f64());
     if cmd == "ask" {
         let q = a.get(2).cloned().unwrap_or_default();

@@ -51,7 +51,9 @@ impl Llm {
         self.snaps.push((self.hist.clone(), self.st.clone()));
     }
     fn eval(&mut self, toks: &[i32]) {
-        for ch in toks.chunks(64) { let c: Vec<u32> = ch.iter().map(|&x| x as u32).collect(); self.lg = self.e.eval(&c, &mut self.st, &mut |_, _, _| {}); }
+        // prompt chunk: every chunk reads the routed experts' weights once (MoE grouping), so fewer, larger chunks = fewer weight passes
+        let n = std::env::var("CROC_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512usize).max(1); // TC-007: 512 vs 64 on a 540-token prompt: 90.0 vs 116.1 s, same continuation
+        for ch in toks.chunks(n) { let c: Vec<u32> = ch.iter().map(|&x| x as u32).collect(); self.lg = self.e.eval(&c, &mut self.st, &mut |_, _, _| {}); }
         self.hist.extend(toks);
     }
     /// Bring the context to exactly `toks`: continue when the history is a prefix, else restore the longest stored state that is
