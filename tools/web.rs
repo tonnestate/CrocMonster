@@ -34,6 +34,14 @@ pub fn wiktionary(term: &str, lang: &str) -> Option<(String, String)> {
     (!lines.is_empty()).then(|| (lines.join("\n"), format!("https://en.wiktionary.org/wiki/{}", enc(term))))
 }
 
+/// Raw wikitext of a Wiktionary page (`lang` = wiki language) and its page URL; None when the page does not exist.
+pub fn wikt_raw(term: &str, lang: &str) -> Option<(String, String)> {
+    let url = format!("https://{lang}.wiktionary.org/w/index.php?title={}&action=raw", enc(term));
+    let o = std::process::Command::new("curl").args(["-s", "-f", "-m", "6", "-A", "crocmonster-research/0.1", &url]).output().ok()?;
+    let t = String::from_utf8(o.stdout).ok()?;
+    (!t.trim().is_empty()).then(|| (t, format!("https://{lang}.wiktionary.org/wiki/{}", enc(term))))
+}
+
 /// Recipe 2: Wikipedia summary for a query in `lang`: first full-text search hit, then its summary extract. Returns (title, text, url).
 pub fn wikipedia(query: &str, lang: &str) -> Option<(String, String, String)> {
     let s = get(&format!("https://{lang}.wikipedia.org/w/api.php?action=query&list=search&srlimit=1&format=json&srsearch={}", enc(query)))?;

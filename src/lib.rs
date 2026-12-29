@@ -14,6 +14,7 @@ pub mod ir;
 /// RustedDuck's durable version store exists on Unix only so far.
 #[cfg(unix)]
 pub mod knowledge;
+pub mod lexicon;
 pub mod linear;
 pub mod pipeline;
 pub mod profile;

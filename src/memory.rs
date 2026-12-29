@@ -15,7 +15,7 @@ fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 fn unhex(s: &str) -> String { String::from_utf8_lossy(&(0..s.len() / 2).filter_map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect::<Vec<u8>>()).into_owned() }
 pub fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 
-const SCHEMA: i64 = 2;
+const SCHEMA: i64 = 3;
 
 pub struct Fact { pub name: String, pub text: String, pub source: String, pub url: String, pub fetched: i64, pub score: f64 }
 
@@ -49,6 +49,14 @@ impl Memory {
                 self.db.execute(q).map_err(|e| format!("{e:?}"))?;
             }
         }
+        if v < 3 {
+            // v3: lexical relations. croc_lex: word -> (rel, value, source), rel = syn | ant | def | tr:<lang> | form:<name> | set;
+            // rel "set" points to a synonym set in croc_set, stored once for all its members (no copy per word)
+            for q in ["CREATE TABLE IF NOT EXISTS croc_lex(word VARCHAR NOT NULL, rel VARCHAR NOT NULL, value VARCHAR NOT NULL, source VARCHAR NOT NULL)",
+                      "CREATE TABLE IF NOT EXISTS croc_set(id VARCHAR PRIMARY KEY, members VARCHAR NOT NULL, source VARCHAR NOT NULL)"] {
+                self.db.execute(q).map_err(|e| format!("{e:?}"))?;
+            }
+        }
         self.db.execute("DELETE FROM croc_meta WHERE k='schema'").map_err(|e| format!("{e:?}"))?;
         self.db.execute(&format!("INSERT INTO croc_meta VALUES('schema','{SCHEMA}')")).map_err(|e| format!("{e:?}"))?;
         Ok(())
@@ -67,6 +75,52 @@ impl Memory {
             Ok(ResultSet::Rows { rows, .. }) => rows.iter().map(|r| r.iter().map(|v| match v { Sql::Text(t) => t.to_string(), Sql::Integer(i) => i.to_string(), x => format!("{x:?}") }).collect()).collect(),
             _ => vec![],
         }
+    }
+    /// Lexical relations of a word (lowercase lookup): (value, source); rel "syn" includes the members of its synonym sets.
+    pub fn lex(&mut self, word: &str, rel: &str) -> Vec<(String, String)> {
+        let w = hex(word.to_lowercase().as_bytes());
+        let mut out: Vec<(String, String)> = self.rows(&format!("SELECT value, source FROM croc_lex WHERE word='{w}' AND rel='{}'", hex(rel.as_bytes())))
+            .into_iter().map(|r| (unhex(&r[0]), unhex(&r[1]))).collect();
+        if rel == "syn" {
+            for id in self.rows(&format!("SELECT value FROM croc_lex WHERE word='{w}' AND rel='{}'", hex(b"set"))) {
+                out.extend(self.rows(&format!("SELECT members, source FROM croc_set WHERE id='{}'", id[0])).into_iter().map(|r| (unhex(&r[0]), unhex(&r[1]))));
+            }
+        }
+        out
+    }
+    /// All direct relations of a word: (rel, value, source).
+    pub fn lex_all(&mut self, word: &str) -> Vec<(String, String, String)> {
+        self.rows(&format!("SELECT rel, value, source FROM croc_lex WHERE word='{}'", hex(word.to_lowercase().as_bytes())))
+            .into_iter().map(|r| (unhex(&r[0]), unhex(&r[1]), unhex(&r[2]))).collect()
+    }
+    /// True when the word has any stored relation (also the marker rel "none" for a looked-up word without entries).
+    pub fn lex_known(&mut self, word: &str) -> bool {
+        !self.rows(&format!("SELECT rel FROM croc_lex WHERE word='{}' LIMIT 1", hex(word.to_lowercase().as_bytes()))).is_empty()
+    }
+    /// Adds relations (word, rel, value, source) in multi-row statements.
+    pub fn add_lex(&mut self, rows: &[(&str, &str, &str, &str)]) -> Result<(), String> {
+        for chunk in rows.chunks(256) {
+            let v: Vec<String> = chunk.iter().map(|(w, r, x, s)| format!("('{}','{}','{}','{}')", hex(w.to_lowercase().as_bytes()), hex(r.as_bytes()), hex(x.as_bytes()), hex(s.as_bytes()))).collect();
+            self.db.execute(&format!("INSERT INTO croc_lex VALUES{}", v.join(","))).map_err(|e| format!("{e:?}"))?;
+        }
+        Ok(())
+    }
+    /// Imports a synonym-set file (one set per line, members separated by ';', '#' comments; OpenThesaurus text format).
+    /// Each set is stored once; every member gets an index row to it. Returns the number of sets.
+    pub fn import_sets(&mut self, text: &str, source: &str) -> Result<usize, String> {
+        let (mut sets, mut index) = (Vec::new(), Vec::new());
+        for (n, line) in text.lines().filter(|l| !l.starts_with('#') && l.contains(';')).enumerate() {
+            let id = format!("{source}:{n}");
+            for m in line.split(';') { let w = m.split(" (").next().unwrap_or(m).trim(); if !w.is_empty() { index.push((w.to_lowercase(), id.clone())); } }
+            sets.push((id, line.to_string()));
+        }
+        for chunk in sets.chunks(256) {
+            let v: Vec<String> = chunk.iter().map(|(i, m)| format!("('{}','{}','{}')", hex(i.as_bytes()), hex(m.as_bytes()), hex(source.as_bytes()))).collect();
+            self.db.execute(&format!("INSERT INTO croc_set VALUES{}", v.join(","))).map_err(|e| format!("{e:?}"))?;
+        }
+        let rows: Vec<(&str, &str, &str, &str)> = index.iter().map(|(w, i)| (w.as_str(), "set", i.as_str(), source)).collect();
+        self.add_lex(&rows)?;
+        Ok(sets.len())
     }
     /// Lexicon entries of one kind ("" = all): (phrase, canonical form).
     pub fn lexicon(&mut self, kind: &str) -> Vec<(String, String)> {
@@ -170,7 +224,28 @@ mod tests {
         assert!(m.fact("wiki/de/Gold").unwrap().text.contains("hat die Ordnungszahl"));
         m.add_answer("k1", "48.500 Euro", "Text", "5 document");
         assert_eq!(m.answer("k1").map(|a| a.0), Some("48.500 Euro".to_string()));
-        assert_eq!(m.rows("SELECT v FROM croc_meta WHERE k='schema'")[0][0], "2");
+        assert_eq!(m.rows("SELECT v FROM croc_meta WHERE k='schema'")[0][0], "3");
+        m.add_lex(&[("Fröhlich", "ant", "traurig", "Wiktionary")]).unwrap();
+        assert_eq!(m.import_sets("# c\nfröhlich;heiter;lustig\nheiter (Wetter);sonnig\n", "test").unwrap(), 2);
+        assert_eq!(m.lex("fröhlich", "ant"), vec![("traurig".to_string(), "Wiktionary".to_string())]);
+        let syn = m.lex("heiter", "syn");
+        assert_eq!(syn.len(), 2, "both sets of 'heiter' found: {syn:?}");
+        assert!(m.lex_known("FRÖHLICH") && !m.lex_known("unbekannt"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    #[ignore] // bulk import timing: cargo test --release --lib -- --ignored import_speed
+    fn import_speed() {
+        let d = std::env::temp_dir().join(format!("croc-lexspeed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut m = Memory::open(d.to_str().unwrap()).unwrap();
+        let text: String = (0..5000).map(|i| format!("wort{i};begriff{i};ausdruck{i};vokabel{i}\n")).collect();
+        let t = std::time::Instant::now();
+        m.import_sets(&text, "speed").unwrap();
+        let ti = t.elapsed();
+        let t = std::time::Instant::now();
+        assert_eq!(m.lex("begriff4321", "syn").len(), 1);
+        eprintln!("import 5000 sets / 20000 index rows: {ti:?}; one synonym lookup: {:?}", t.elapsed());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -50,13 +50,90 @@ impl Budget {
     fn late(&self) -> bool { self.deadline.is_some_and(|d| std::time::Instant::now() > d) }
 }
 
-struct St { bud: Budget, memo: Option<String>, live: Live, m: llm::Llm, sv: Option<Solver>, mem: Option<Memory>, kb: Option<crocmonster::knowledge::Knowledge>, sc: Option<StateCache>, base: Option<(String, String, String, String)>, router: bool, tau: f64 }
+/// E1, loaded on first neural use (CROCMOA §1: neural last). The non-neural arts answer without the weights; without a
+/// model file (`path` None) only they are offered.
+struct LazyLlm { path: Option<String>, cell: std::cell::OnceCell<llm::Llm> }
+impl LazyLlm {
+    fn available(&self) -> bool { self.path.is_some() }
+}
+impl std::ops::Deref for LazyLlm {
+    type Target = llm::Llm;
+    fn deref(&self) -> &llm::Llm {
+        self.cell.get_or_init(|| {
+            let (t0, p) = (std::time::Instant::now(), self.path.as_deref().expect("neural step without model: guarded by available()"));
+            let m = llm::Llm::load("", p, 8192, 4, 256).unwrap_or_else(|e| { eprintln!("crocmonster: {e}"); std::process::exit(3) });
+            eprintln!("crocmonster: model {p} loaded on first use in {:.1} s", t0.elapsed().as_secs_f64());
+            m
+        })
+    }
+}
+impl std::ops::DerefMut for LazyLlm {
+    fn deref_mut(&mut self) -> &mut llm::Llm { let _ = &**self; self.cell.get_mut().unwrap() }
+}
+const NO_MODEL: &str = "Für diese Frage brauche ich das Sprachmodell, und es ist nicht installiert (Datei *.gguf in models/ oder --model). Rechnungen, Wörterbuch und gespeichertes Wissen funktionieren ohne Modell.";
+
+struct St { bud: Budget, memo: Option<String>, live: Live, m: LazyLlm, sv: Option<Solver>, mem: Option<Memory>, kb: Option<crocmonster::knowledge::Knowledge>, sc: Option<StateCache>, base: Option<(String, String, String, String)>, router: bool, tau: f64 }
 
 fn cpu_s() -> f64 { std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| { let f: Vec<&str> = s.rsplit(')').next()?.split_whitespace().collect(); Some((f[11].parse::<f64>().ok()? + f[12].parse::<f64>().ok()?) / 100.0) }).unwrap_or(0.0) }
 fn hwm_mb() -> f64 { std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())).unwrap_or(0.0) / 1024.0 }
 fn cut(t: &str) -> String { t.rfind('?').map(|i| t[..=i].to_string()).unwrap_or_else(|| t.to_string()) }
 
 impl St {
+    /// Dictionary route: synonym, antonym, definition, translation, word form. Never calls the model.
+    fn dictionary(&mut self, q: &str, st: &mut Stats) -> Option<(String, String)> {
+        use crocmonster::lexicon::{members, parse_wiktionary, request, Kind};
+        let r = request(q)?;
+        let mem = self.mem.as_mut()?;
+        st.route = "4 dictionary".into();
+        let cap = |w: &str| { let mut c = w.chars(); c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default() };
+        let mut cands = vec![r.term.clone(), cap(&r.term), r.term.to_lowercase()];
+        cands.dedup();
+        // fetch once per spelling and wiki; the marker rel "wikt:<lang>" records the attempt, also when nothing was found
+        let mark = format!("wikt:{}", r.lang);
+        if !mem.lex_all(&r.term).iter().any(|x| x.0 == mark) {
+            for c in &cands {
+                if let Some((raw, url)) = web::wikt_raw(c, &r.lang) {
+                    let rels = parse_wiktionary(&raw, &r.lang);
+                    if rels.is_empty() { continue; }
+                    let src = format!("Wiktionary {url}");
+                    let rows: Vec<(&str, &str, &str, &str)> = rels.iter().map(|(k, v)| (r.term.as_str(), k.as_str(), v.as_str(), src.as_str())).collect();
+                    let _ = mem.add_lex(&rows);
+                    st.steps.push(format!("Wiktionary ({c}): {} relations parsed and stored in RustedDuck", rels.len()));
+                    break;
+                }
+            }
+            let _ = mem.add_lex(&[(r.term.as_str(), mark.as_str(), "", "")]);
+        } else { st.steps.push("lexicon in RustedDuck (no retrieval)".into()); }
+        let all = mem.lex_all(&r.term);
+        let pick = |rel: &str| all.iter().filter(|x| x.0 == rel).map(|x| (x.1.clone(), x.2.clone())).collect::<Vec<_>>();
+        let (title, vals): (String, Vec<(String, String)>) = match &r.kind {
+            Kind::Syn => { let mut v = pick("syn");
+                let sets: Vec<(String, String)> = mem.lex(&r.term, "syn").into_iter().filter(|x| !v.contains(x)).collect();
+                let src = sets.first().map(|x| x.1.clone()).unwrap_or_default();
+                v.extend(members(&sets.into_iter().map(|x| x.0).collect::<Vec<_>>(), &r.term).into_iter().map(|m| (m, src.clone())));
+                ("Synonyme".into(), v) }
+            Kind::Ant => ("Gegenwörter".into(), pick("ant")),
+            Kind::Def => ("Bedeutungen".into(), pick("def")),
+            Kind::Tr(l) => (format!("Übersetzung ({l})"), pick(&format!("tr:{l}"))),
+            Kind::Form(f) => { let fl = f.to_lowercase(); let mut v: Vec<(String, String)> = all.iter().filter(|x| x.0.starts_with("form:") && x.0.to_lowercase().contains(&fl))
+                    .map(|x| (format!("{}: {}", x.0[5..].replace('_', " "), x.1), x.2.clone())).collect();
+                if fl == "plural" { v.sort_by_key(|x| !x.0.starts_with("Nominativ")); }
+                (if f.is_empty() { "Formen".into() } else { f.clone() }, v) }
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut vals: Vec<(String, String)> = vals.into_iter().filter(|x| !x.0.is_empty() && seen.insert(x.0.to_lowercase())).take(15).collect();
+        if matches!(r.kind, Kind::Syn | Kind::Ant | Kind::Tr(_)) { vals.sort_by_key(|x| x.0.split_whitespace().count() > 1); } // single words first (stable)
+        if vals.is_empty() {
+            return Some((format!("Zu „{}“ habe ich im Wörterbuch keinen Eintrag ({title}) gefunden. Ich rate nicht.", r.term), "Wörterbuch: kein Eintrag".into()));
+        }
+        let mut srcs: Vec<String> = vals.iter().map(|x| x.1.clone()).filter(|x| !x.is_empty()).collect(); srcs.sort(); srcs.dedup();
+        let body = match &r.kind {
+            Kind::Syn | Kind::Ant | Kind::Tr(_) => format!("**{}**{}", vals[0].0, if vals.len() > 1 { format!("\nweitere: {}", vals[1..].iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(", ")) } else { String::new() }),
+            _ => vals.iter().enumerate().map(|(i, x)| if matches!(r.kind, Kind::Def) { format!("{}. {}", i + 1, x.0) } else { x.0.clone() }).collect::<Vec<_>>().join("\n"),
+        };
+        Some((format!("{title} zu **{}**:\n{body}\n\nQuelle: {}", r.term, srcs.join("; ")), "Wörterbuch (lexikalische Relationen in RustedDuck)".into()))
+    }
+
     /// Instruction block state: in memory, else restored from a persisted file whose manifest (weights, tokenizer, exact
     /// tokens, binaries, context arguments, format) matches, else computed once and persisted (statecache.rs, RustedDuck).
     fn block(&mut self, toks: &[i32], st: &mut Stats) {
@@ -186,10 +263,12 @@ impl St {
                 }
             }
         }
+        // 4 dictionary (before any model step): lexical relations from RustedDuck, Wiktionary fetched once per word and stored
+        if let Some(r) = self.dictionary(q, st) { return r; }
         // 3 formalization under a grammar when the request carries a computational signal
         let words = ["wie viel", "wieviel", "how many", "how much", "berechne", "rechne", "calculate", "compute", "uhr", "minuten", "stunden", "durchschnitt", "average", "kostet", "cost"];
         let signal = nums.len() >= 2 || !found.is_empty() || (nums.len() == 1 && (words.iter().any(|w| low.contains(w)) || MORE.iter().any(|w| low.contains(w))));
-        if signal && self.sv.is_some() {
+        if signal && self.sv.is_some() && self.m.available() {
             self.live.status("Übersetze die Aufgabe in ein Rechenprogramm (RustedDuck rechnet exakt) …");
             let mut sv = self.sv.take().unwrap();
             let (v, src) = sv.answer(&task, &mut |p| { let block = p.strip_prefix(task.as_str()).unwrap_or(p).trim_start().to_string(); let g = (std::env::var("CROC_GRAMMAR").as_deref() != Ok("0")).then_some(GRAMMAR); self.ask(Some(&block), true, &task, false, 160, g, st).0 });
@@ -203,14 +282,7 @@ impl St {
                 _ => st.steps.push("no computing program: not a calculation".into()),
             }
         }
-        // 4 dictionary
-        if let Some((term, lang)) = dict_request(q) {
-            let name = format!("dict/{lang}/{}", term.to_lowercase());
-            let hit = self.mem.as_mut().and_then(|m| m.fact(&name));
-            let hit = hit.map(|f| (f.text, f.url, "Gedächtnis".to_string())).or_else(|| web::wiktionary(&term, &lang).map(|(t, u)| { if let Some(m) = self.mem.as_mut() { let _ = m.add_fact(&name, &t, "Wiktionary", &u, 365); } (t, u, "Wiktionary (abgerufen)".to_string()) }));
-            if let Some((t, u, how)) = hit { st.route = "4 dictionary".into(); st.steps.push(how.clone());
-                return (format!("**{term}** ({lang}):\n{t}\n\nQuelle: Wiktionary, {u}"), format!("Wörterbuch ({how})")); }
-        }
+        if !self.m.available() { st.route = "no model".into(); return (NO_MODEL.into(), String::new()); }
         // context: conversation history + long inputs, compiled with the real tokenizer (CogC port) when they exceed the budget
         let count = |s: &str| self.m.count(s);
         // retrieval before compression: fragments of the supplied text (earlier messages, paragraphs of a long request) are first
@@ -332,23 +404,7 @@ fn fmt_value(v: Q, sql: Option<&str>) -> String {
 }
 
 /// Definition/translation request -> (term, language of the term).
-fn dict_request(q: &str) -> Option<(String, String)> {
-    let l = q.trim().to_lowercase();
-    let pats: [(&str, &str); 10] = [("was bedeutet das wort ", "de"), ("was bedeutet ", "de"), ("was heißt ", "de"), ("übersetze ", "de"), ("wie sagt man ", "de"), ("bedeutung von ", "de"),
-                                    ("what does the word ", "en"), ("what does ", "en"), ("meaning of ", "en"), ("define ", "en")];
-    for (p, lang) in pats {
-        if let Some(i) = l.find(p) {
-            let rest = &q.trim()[i + p.len()..];
-            let stop = [" auf ", " ins ", " in ", " mean", "?", "!", "."];
-            let end = stop.iter().filter_map(|s| rest.to_lowercase().find(s)).min().unwrap_or(rest.len());
-            let term = rest[..end].trim().trim_matches(['"', '\'', '„', '“', '»', '«']).to_string();
-            if !term.is_empty() && term.split_whitespace().count() <= 3 && !term.chars().any(|c| c.is_ascii_digit()) { return Some((term, lang.into())); }
-        }
-    }
-    None
-}
-
-const USAGE: &str = "crocmonster [serve|ask \"QUESTION\"|models] [--model FILE.gguf] [--data DIR] [--port 8098] [--bind 127.0.0.1]
+const USAGE: &str = "crocmonster [serve|ask \"QUESTION\"|models|import-lexicon FILE] [--model FILE.gguf] [--data DIR] [--port 8098] [--bind 127.0.0.1]
   data dir (default $CROC_DATA, $XDG_DATA_HOME/crocmonster or ~/.local/share/crocmonster): cap/ capabilities, mem/ knowledge+memory,
   state/ inference states, models/ weights (the first *.gguf is used without --model), api.key (optional bearer key; or CROC_KEY)";
 
@@ -390,26 +446,36 @@ fn main() {
     if cmd == "models" { for m in models(&data) { println!("{}\t{:.1} GB", m.display(), std::fs::metadata(&m).map(|x| x.len() as f64 / 1e9).unwrap_or(0.0)); } return; }
     // explicit directories (CROC_CAPDIR, CROC_MEMDIR, CROC_STATEDIR) keep priority over the data dir
     for (k, d) in [("CROC_CAPDIR", "cap/capabilities"), ("CROC_MEMDIR", "mem"), ("CROC_STATEDIR", "state"), ("CROC_KBDIR", "knowledge")] { if std::env::var(k).is_err() { std::env::set_var(k, data.join(d)); } } // CAPDIR is a RustedDuck database file
+    if cmd == "import-lexicon" {
+        let (Some(f), Ok(d)) = (a.get(2), std::env::var("CROC_MEMDIR")) else { eprintln!("crocmonster import-lexicon FILE [--source NAME]"); std::process::exit(2) };
+        let text = std::fs::read_to_string(f).unwrap_or_else(|e| { eprintln!("{f}: {e}"); std::process::exit(2) });
+        let src = flag(&a, "--source").unwrap_or("OpenThesaurus".into());
+        let n = Memory::open(&d).and_then(|mut m| m.import_sets(&text, &src)).unwrap_or_else(|e| { eprintln!("import: {e}"); std::process::exit(1) });
+        println!("{n} synonym sets imported from {f} ({src})");
+        return;
+    }
     if std::env::var("CROC_KEY").is_err() { if let Ok(k) = std::fs::read_to_string(data.join("api.key")) { if !k.trim().is_empty() { std::env::set_var("CROC_KEY", k.trim()); } } }
     let model = flag(&a, "--model").or_else(|| std::env::var("CROC_MODEL").ok()).or_else(|| models(&data).first().map(|p| p.display().to_string()));
-    let Some(model) = model else { eprintln!("no model: put a .gguf file into {}/models or pass --model FILE\n{USAGE}", data.display()); std::process::exit(2) };
-    if !std::path::Path::new(&model).is_file() { eprintln!("model file not found: {model}"); std::process::exit(2) }
+    if let Some(m) = &model { if !std::path::Path::new(m).is_file() { eprintln!("model file not found: {m}"); std::process::exit(2) } }
+    if model.is_none() { eprintln!("crocmonster: no model (a .gguf file in {}/models or --model): non-neural routes only", data.display()); }
     let port = flag(&a, "--port").unwrap_or("8098".into());
     let bind = flag(&a, "--bind").or_else(|| std::env::var("CROC_BIND").ok()).unwrap_or("127.0.0.1".into());
     banner();
     let t0 = std::time::Instant::now();
-    let m = llm::Llm::load("", &model, 8192, 4, 256).expect("model");
-    eprintln!("crocmonster: model {model} loaded in {:.1} s, data {}", t0.elapsed().as_secs_f64(), data.display());
+    let m = LazyLlm { path: model.clone(), cell: Default::default() };
+    if std::env::var("CROC_PRELOAD").as_deref() == Ok("1") && m.available() { let _ = &*m; }
+    eprintln!("crocmonster: data {}, model {}", data.display(), model.as_deref().unwrap_or("none"));
     let router = std::env::var("CROC_ROUTER").map(|v| v != "0").unwrap_or(true);
     let sv = std::env::var("CROC_CAPDIR").ok().filter(|_| router).map(|d| Solver::open(&d).expect("CROC_CAPDIR"));
     let mem = std::env::var("CROC_MEMDIR").ok().filter(|_| router).map(|d| Memory::open(&d).expect("CROC_MEMDIR"));
     let mut sc = std::env::var("CROC_STATEDIR").ok().filter(|_| router).map(|d| { std::fs::create_dir_all(&d).ok(); StateCache::open(&d).expect("CROC_STATEDIR") });
-    let base = sc.as_mut().map(|sc| {
-        let w = sc.weights_digest(std::path::Path::new(&model)).expect("weights digest");
-        let mut h = blake3::Hasher::new(); for t in 0..m.n_vocab as i32 { h.update(&m.piece(t)); h.update(b"\0"); }
+    // the tokenizer is part of the GGUF file, so the content digest of the file covers it (no model load needed for the key)
+    let base = sc.as_mut().zip(model.as_ref()).map(|(sc, model)| {
+        let w = sc.weights_digest(std::path::Path::new(model)).expect("weights digest");
+        let h = blake3::hash(b"tokenizer: inside the weights file");
         let mut b = blake3::Hasher::new(); for f in llm::backend_files("").iter().map(String::as_str) { if let Ok(x) = std::fs::read(f) { b.update(&x); } }
         let exec = format!("backend={} n_ctx=8192 n_batch=256 threads=4 CROC_FA_TILE_MIN={} CROC_VDOT={}", llm::NAME, std::env::var("CROC_FA_TILE_MIN").unwrap_or_default(), std::env::var("CROC_VDOT").unwrap_or_default());
-        (w, h.finalize().to_hex().to_string(), b.finalize().to_hex().to_string(), exec)
+        (w, h.to_hex().to_string(), b.finalize().to_hex().to_string(), exec)
     });
     let tau = std::env::var("CROC_ADAPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.92);
     // L2 semantic evidence (CROCMOA §8): documents as paragraph segments with lexical addresses in one RustedDuck version store
@@ -450,7 +516,7 @@ fn main() {
     for (mut c, path, b) in rx {
         let body: Value = serde_json::from_slice(&b).unwrap_or(json!({}));
         let out = match path.as_str() {
-            "/tokenize" => json!({"tokens": s.m.encode(body["content"].as_str().unwrap_or(""))}),
+            "/tokenize" if s.m.available() => json!({"tokens": s.m.encode(body["content"].as_str().unwrap_or(""))}),
             "/v1/chat/completions" => {
                 let msgs: Vec<(String, String)> = body["messages"].as_array().cloned().unwrap_or_default().iter().map(|m| (m["role"].as_str().unwrap_or("user").to_string(), m["content"].as_str().unwrap_or("").to_string())).collect();
                 let (ts, c0) = (std::time::Instant::now(), cpu_s());
