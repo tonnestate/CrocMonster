@@ -424,7 +424,10 @@ fn main() {
     }
     let l = std::net::TcpListener::bind(format!("{bind}:{port}")).expect("bind");
     eprintln!("crocmonster: listening on http://{bind}:{port}/");
-    for c in l.incoming() {
+    // network thread: request parsing, assets, health, key check; computation stays on this thread with the engine's
+    // persistent worker pool (ENG_NTH), so a long request never blocks health checks and threads are not oversubscribed
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(std::net::TcpStream, String, Vec<u8>)>(4);
+    std::thread::spawn(move || for c in l.incoming() {
         let Ok(mut c) = c else { continue };
         let mut r = BufReader::new(c.try_clone().unwrap());
         let mut line = String::new(); if r.read_line(&mut line).is_err() { continue; }
@@ -439,10 +442,14 @@ fn main() {
         if path == "/banner.png" { let b: &[u8] = include_bytes!("../../assets/banner.png"); let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nCache-Control: max-age=86400\r\nConnection: close\r\n\r\n", b.len()).and_then(|_| c.write_all(b)); continue; }
         if let Some((ct, a)) = asset { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{a}", a.len()); continue; }
         if let Ok(k) = std::env::var("CROC_KEY") { if path != "/health" && auth != k { let _ = write!(c, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); continue; } }
+        if path == "/health" { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{{\"status\":\"ok\"}}"); continue; }
         let mut b = vec![0u8; len]; let _ = r.read_exact(&mut b);
+        if let Err(std::sync::mpsc::TrySendError::Full((mut c, _, _))) = tx.try_send((c, path, b)) {
+            let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); }
+    });
+    for (mut c, path, b) in rx {
         let body: Value = serde_json::from_slice(&b).unwrap_or(json!({}));
         let out = match path.as_str() {
-            "/health" => json!({"status": "ok"}),
             "/tokenize" => json!({"tokens": s.m.encode(body["content"].as_str().unwrap_or(""))}),
             "/v1/chat/completions" => {
                 let msgs: Vec<(String, String)> = body["messages"].as_array().cloned().unwrap_or_default().iter().map(|m| (m["role"].as_str().unwrap_or("user").to_string(), m["content"].as_str().unwrap_or("").to_string())).collect();

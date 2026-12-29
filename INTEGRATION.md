@@ -49,6 +49,7 @@ The research reports were spot-checked at the primary source before use (marked 
 | 21 | Borrowed columns in the MoE grouping (generic `rows_n<X: AsRef<[f32]>, Q: AsRef<[u8]>>`, static dispatch) | TC-007E §1/§2 | `tools/engine.rs` | Saves 2 allocations + copies (8 KiB f32 + quantized row) per token, expert, layer and pass; 32-token prefill: logits bitwise identical, 5.05 s vs 5.13 s (no wall-time claim) | every eval | in production |
 | 22 | Token pieces in one buffer with offsets, `piece()` returns a borrowed slice | TC-007E §1 | `tools/e1.rs` | One allocation instead of one per vocabulary entry; no allocation per decoded token | load, decode, grammar DFA | in production |
 
+| 23 | Network separated from computation: a network thread parses requests and answers health, UI and key checks; a bounded queue (4) feeds the single compute loop, which uses the engine's persistent 4-thread pool; a full queue answers 503 | TC-007E §4 | `src/bin/crocmonster.rs` `main` | No oversubscription (one compute loop), no lock around the model state; health 0.6 ms while a 298 s request computed | every HTTP request | in production |
 Not integrated, with reason (no conjecture treated as proven):
 - FWHT rotation (`engine.rs:763`, ENG_ROT): measured 0.95× (E1-36), stays off.
 - Low-rank/exact factorization of weights: exact rank of the 35B maps is full (q9_qwen36_runtime.md:574-580); GF(2) low-rank (`linear.rs`) applies to GF(2) programs, not to float weights.
