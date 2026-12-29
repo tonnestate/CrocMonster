@@ -153,6 +153,7 @@ const NEAR_INDEX: &str = "#near-index";
 const VERIFIED: &str = "crocformal";
 const CANDIDATE: &str = "crocformal-candidate";
 const SCHEMA: &str = "#capability-schema-2";
+const SCHEMA3: &str = "#capability-schema-3";
 
 /// Agreement of two templates and its kind: an exact proof in the rational fragment (`exact::same`), otherwise agreement
 /// at 8 fixed pseudo-random points (evidence). A proved difference rejects even when the points agree.
@@ -166,14 +167,6 @@ fn agrees(a: &str, b: &str, slots: usize) -> Option<String> {
 }
 
 /// Guard lines `#guard j num den` (prefix of the stored payload) and the template after them.
-/// True if number `j` of the text is a 1 at the start of a sentence: an indefinite article the server turned into a numeral
-/// ("Ein Zimmer" -> "1 Zimmer"), not a given quantity.
-fn article(text: &str, j: usize) -> bool {
-    let sp = crate::formal::number_spans(text);
-    let Some(&(a, b)) = sp.get(j) else { return false };
-    &text[a..b] == "1" && { let pre = text[..a].trim_end(); pre.is_empty() || pre.ends_with(['.', '!', '?']) }
-}
-
 fn split_guards(payload: &str) -> (Vec<(usize, Q)>, &str) {
     let mut g = Vec::new();
     let mut rest = payload;
@@ -195,21 +188,27 @@ impl Solver {
             s.cap.move_domain(VERIFIED, CANDIDATE, "reclassified 2026-12-29 as candidate: agreement of formalizations only, original task not recorded")?;
             s.cap.put_text(SCHEMA, "verified = independently validated; candidate = agreement only", "crocformal-schema", "capability schema 2")?;
         }
+        // TC-008A: dimensional consistency alone, or agreement with one of several readings, is no semantic confirmation;
+        // templates promoted on that evidence become candidates again (once; payload, record and evidence kept)
+        if s.cap.get_text(SCHEMA3).is_none() {
+            const NOTE: &str = "reclassified 2026-12-29 as candidate: dimensional consistency or one of several readings is not semantic confirmation";
+            let weak = |t: &str| t.contains("dimensional analysis") || t.contains("well-typed readings of the typed word composition");
+            s.cap.rewrite_domain(VERIFIED, |p, ev| weak(ev).then(|| (p.to_string(), CANDIDATE.to_string(), format!("{ev}; {NOTE}"))))?;
+            s.cap.rewrite_domain("crocformal-record", |p, ev| (ev == "verified" && weak(p)).then(|| (format!("{}\n{NOTE}", p.replacen("status: verified", "status: candidate", 1)), "crocformal-record".to_string(), "candidate".to_string())))?;
+            s.cap.put_text(SCHEMA3, "verified = unique independent reading with the same value", "crocformal-schema", "capability schema 3")?;
+        }
         Ok(s)
     }
 
-    /// Independent reading of a task (TC-007G, TC-008): a deterministic procedure, never the agreement of formalizations:
-    /// the typed word composition gives the same unique value; or it finds several well-typed readings and this value is
-    /// one of them; or it finds none and dimensional analysis decides that the program yields the asked unit from every
-    /// given quantity. A unit-inconsistent template or a typed reading with another value is never validated.
-    fn independent(text: &str, tpl: &str, p: &crate::formal::Program, v: Q) -> Option<String> {
-        let units = crate::units::check(text, p);
-        if units == crate::units::Verdict::Inconsistent { return None; }
+    /// Independent reading of a task (TC-007G, TC-008A): a deterministic procedure, never the agreement of formalizations.
+    /// Only the typed word composition with exactly one well-typed reading and the same value confirms a template.
+    /// Dimensional consistency alone, or agreement with one of several readings, does not establish what the task means:
+    /// such templates stay candidates. A unit-inconsistent template is never validated.
+    fn independent(text: &str, p: &crate::formal::Program, v: Q) -> Option<String> {
+        if crate::units::check(text, p) == crate::units::Verdict::Inconsistent { return None; }
         match crate::word::solve(text) {
             crate::word::Outcome::Unique(w) => (w.value == v).then(|| format!("typed word composition: {}", w.program.replace('\n', "; "))),
-            crate::word::Outcome::Ambiguous(r) => r.iter().any(|x| x.1 == v).then(|| format!("one of {} well-typed readings of the typed word composition", r.len())),
-            crate::word::Outcome::None => (units == crate::units::Verdict::Consistent && crate::units::asks_unit(text) && (0..numbers(text).len()).all(|j| tpl.contains(&format!("${j}")) || article(text, j)))
-                .then(|| "dimensional analysis: the program yields the asked unit and uses every given quantity".to_string()),
+            _ => None,
         }
     }
 
@@ -252,7 +251,7 @@ impl Solver {
         let (v, sql) = crate::sqlexec::execute(&p)?;
         if p.eval().map(|x| x.0) != Some(v) || crate::units::check(text, &p) == crate::units::Verdict::Inconsistent { return None; }
         if domain != VERIFIED {
-            let how = Self::independent(text, tpl, &p, v)?;
+            let how = Self::independent(text, &p, v)?;
             self.store(&sk, &payload, VERIFIED, text, &how);
         }
         self.last_sql = Some(sql);
@@ -274,7 +273,7 @@ impl Solver {
     /// same value, otherwise a candidate (reused only after independent validation).
     fn confirm(&mut self, sk: &str, payload: &str, evidence: &str, text: &str) {
         let tpl = split_guards(payload).1;
-        let how = instantiate(tpl, text).and_then(|p| { let v = crate::sqlexec::execute(&p)?.0; Self::independent(text, tpl, &p, v) });
+        let how = instantiate(tpl, text).and_then(|p| { let v = crate::sqlexec::execute(&p)?.0; Self::independent(text, &p, v) });
         match how {
             Some(h) => self.store(sk, payload, VERIFIED, text, &format!("{evidence}; {h}")),
             None => self.store(sk, payload, CANDIDATE, text, &format!("{evidence}; no independent reading yet")),
@@ -525,37 +524,58 @@ mod tests {
     }
 
     #[test]
-    fn dimensional_analysis_validates_what_the_typed_composition_declines() {
+    fn dimensionally_consistent_but_wrong_programs_stay_candidates() {
+        // TC-008A: the typed composition declines this task; two agreeing, unit-consistent programs that use every given
+        // quantity, but compute the wrong thing (one wall too many), must not become a verified capability
         let dir = std::env::temp_dir().join(format!("croc-pipeline-u-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut s = Solver::open(dir.to_str().unwrap()).unwrap();
-        let t = "Ein Zimmer hat 4 Wände, jede ist 5 Meter lang und 3 Meter hoch. Wie viele Quadratmeter Wand sind das?";
-        assert!(matches!(crate::word::solve(t), crate::word::Outcome::None), "the typed composition declines this one");
-        let mut model = |p: &str| -> String { let n = numbers(p); let (k, a, b) = (n[0].integer().unwrap(), n[1].integer().unwrap(), n[2].integer().unwrap());
-            if p.contains("Lege zuerst") { format!("w = {k}; f = {a}*{b}; answer = w*f") } else { format!("answer = {k}*{a}*{b}") } };
-        assert_eq!(s.answer(t, &mut model).0.and_then(|q| q.integer()), Some(60));
-        assert!(s.record_of(t).is_some_and(|r| r.starts_with("status: verified") && r.contains("dimensional analysis")), "{:?}", s.record_of(t));
-        let sum = crate::formal::Program::parse("answer = 4*5+3").unwrap();
-        assert_eq!(crate::units::check(t, &sum), crate::units::Verdict::Inconsistent, "a sum of lengths is not an area");
-        let mut never = |_: &str| -> String { panic!("model called for a verified structure") };
-        let (v, src) = s.answer("Ein Zimmer hat 2 Wände, jede ist 6 Meter lang und 2 Meter hoch. Wie viele Quadratmeter Wand sind das?", &mut never);
-        assert_eq!((v.and_then(|q| q.integer()), src), (Some(24), Source::Capability));
+        let t = |k: i64, a: i64, b: i64| format!("1 Zimmer hat {k} Wände, jede ist {a} Meter lang und {b} Meter hoch. Wie viele Quadratmeter Wand sind das?");
+        assert!(matches!(crate::word::solve(&t(4, 5, 3)), crate::word::Outcome::None), "the typed composition declines this one");
+        let wrong = crate::formal::Program::parse("answer = (4+1)*5*3").unwrap();
+        assert_eq!(crate::units::check(&t(4, 5, 3), &wrong), crate::units::Verdict::Consistent, "dimensionally correct");
+        let mut model = |p: &str| -> String { let n = numbers(p); let (k, a, b) = (n[1].integer().unwrap(), n[2].integer().unwrap(), n[3].integer().unwrap());
+            if p.contains("Lege zuerst") { format!("w = {k} + 1; f = {a}*{b}; answer = w*f") } else { format!("answer = ({k}+1)*{a}*{b}") } };
+        assert_eq!(s.answer(&t(4, 5, 3), &mut model).0.and_then(|q| q.integer()), Some(75));
+        assert!(s.record_of(&t(4, 5, 3)).is_some_and(|r| r.starts_with("status: candidate")), "{:?}", s.record_of(&t(4, 5, 3)));
+        assert!(s.lookup(&t(2, 6, 2)).is_none(), "a candidate without a unique independent reading never answers alone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn live_room_programs_are_validated_in_the_server_text_form() {
-        // the server hands the formalization "1 Zimmer" for "Ein Zimmer"; the live model programs of the acceptance run
-        let dir = std::env::temp_dir().join(format!("croc-pipeline-l-{}", std::process::id()));
+    fn one_of_several_readings_is_no_confirmation() {
+        // two well-typed readings (360 km correct, 340 km with the speeds swapped); a template computing the swapped
+        // reading agrees with one of them and is unit-consistent, yet stays a candidate
+        let dir = std::env::temp_dir().join(format!("croc-pipeline-a-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut s = Solver::open(dir.to_str().unwrap()).unwrap();
-        let t = |k: i64, a: i64, b: i64| format!("1 Zimmer hat {k} Wände, jede ist {a} Meter lang und {b} Meter hoch. Wie viele Quadratmeter Wand sind das?");
-        let mut model = |p: &str| -> String { let n = numbers(p); let (k, a, b) = (n[1].integer().unwrap(), n[2].integer().unwrap(), n[3].integer().unwrap());
-            if p.contains("Lege zuerst") { format!("w = {k}; l = {a}; h = {b}; area_one_wall = l * h; total_area = w * area_one_wall; answer = total_area") }
-            else { format!("wandflaeche_eine_wand = {a} * {b}; answer = {k} * wandflaeche_eine_wand") } };
-        assert_eq!(s.answer(&t(4, 5, 3), &mut model).0.and_then(|q| q.integer()), Some(60));
-        let mut never = |_: &str| -> String { panic!("model called for a verified structure") };
-        assert_eq!(s.answer(&t(2, 6, 2), &mut never), (Some(Q { num: 24, den: 1 }), Source::Capability));
+        let t = |a: i64, b: i64, c: i64, d: i64| format!("Ein Zug fährt {a} Stunden mit {b} km/h und {c} Stunden mit {d} km/h. Wie viele km fährt er?");
+        assert!(matches!(crate::word::solve(&t(2, 60, 3, 80)), crate::word::Outcome::Ambiguous(r) if r.iter().any(|x| x.1.integer() == Some(340))));
+        let mut model = |p: &str| -> String { let n = numbers(p); let v: Vec<i128> = n.iter().map(|x| x.integer().unwrap()).collect();
+            if p.contains("Lege zuerst") { format!("x = {}*{}; y = {}*{}; answer = x + y", v[0], v[3], v[2], v[1]) } else { format!("answer = {}*{} + {}*{}", v[0], v[3], v[2], v[1]) } };
+        assert_eq!(s.answer(&t(2, 60, 3, 80), &mut model).0.and_then(|q| q.integer()), Some(340));
+        assert!(s.record_of(&t(2, 60, 3, 80)).is_some_and(|r| r.starts_with("status: candidate")));
+        assert!(s.lookup(&t(1, 50, 4, 70)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weakly_promoted_capabilities_are_reclassified_with_their_evidence() {
+        let dir = std::env::temp_dir().join(format!("croc-pipeline-weak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let t = "1 Zimmer hat 4 Wände, jede ist 5 Meter lang und 3 Meter hoch. Wie viele Quadratmeter Wand sind das?";
+        {   // state written by the TC-008 build: schema 2 present, a template promoted by dimensional analysis, with record
+            let mut c = Capabilities::open(dir.to_str().unwrap()).unwrap();
+            c.put_text(SCHEMA, "x", "crocformal-schema", "capability schema 2").unwrap();
+            let tpl = template(t, &Program::parse("answer = 4*5*3").unwrap()).unwrap();
+            c.put_text(&skeleton(t), &tpl, VERIFIED, "dimensional analysis: the program yields the asked unit and uses every given quantity").unwrap();
+            c.put_text(&format!("{}#record", skeleton(t)), &format!("status: verified\ntask: {t}\nevidence: dimensional analysis: the program yields the asked unit"), "crocformal-record", "verified").unwrap();
+        }
+        let mut s = Solver::open(dir.to_str().unwrap()).unwrap();
+        assert_eq!((s.cap.count(VERIFIED), s.cap.count(CANDIDATE)), (0, 1));
+        let r = s.record_of(t).unwrap();
+        assert!(r.starts_with("status: candidate") && r.contains("evidence: dimensional analysis") && r.contains("reclassified 2026-12-29"), "{r}");
+        assert!(s.lookup(t).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

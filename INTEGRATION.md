@@ -72,7 +72,8 @@ The research reports were spot-checked at the primary source before use (marked 
 | 43 | Shared exact recurrence kernel: RustedDuck `observable::ScalarRecurrence` (b11f59a0, on origin/main, no branch). `fit` finds the minimal recurrence of a scalar sequence by Berlekamp–Massey over Q and confirms every observation (origin `Fitted{observations}`: a hypothesis from finite data); `from_transition` reads it off a certified Krylov closure of l^T M^k s (origin `Certified`); `term` evaluates any index through the existing reduced polynomial powering x^k mod the closure polynomial. CrocMonster `next_recurrence` now only converts the coefficients for the SQL lowering | Owner 2026-12-29; PNP-001 T66 (`hankel_bm.py`: BM, Bostan–Mori), T133 (Krylov closure, reduced powering; `PNP_TONN_T133_KrylovMod.lean`), T395; BSD `lcert.rs`, `fibmod.rs` (patterns; finite-field arithmetic not needed, the inputs are exact integers over Q) | RustedDuck `src/observable.rs`; `src/calc.rs` | RustedDuck: Fibonacci, Lucas, ratio, squares (order 3), F_90 = 4660046610375530309, budget exhaustion, certified Fibonacci matrix agreeing with the fitted sequence at n = 0, 7, 40; existing observable tests 13/13; CrocMonster calc tests unchanged plus the lowering shape ([1,3,7,15,31] → (3,−2)/1, 63) | `next` intent | in production after restart |
 | 44 | Semantic audit of stored capabilities: each stored skeleton is instantiated with its guard values (or fresh primes) and judged against an independent reading, not against agreement between formalizations: `conflict` (no value, no operation, inconsistent units, or the independent word-problem solver gives another value), `not-a-quantity` (explain/describe/why requests), `independent` (solver agrees), `formalization-only` (no independent reading; rests on agreement evidence alone) | Owner 2026-12-29 item 5 | `src/pipeline.rs` `audit`, `retire`; `src/symbolic.rs` `retire_one`, `count`; `src/memory.rs` `user_texts`; ignored test `audit_semantics` | Live store (copy, croc-exp stopped): 23 templates (46 rows incl. normal forms); source text known for 5 (31 user texts in conversation memory): 0 conflict, 0 not-a-quantity, 0 independent, 5 formalization-only; the other 18 are stored by hash only and were covered by the structural check (operation required, row 42) but not semantically. Earlier the same day the two operation-free templates had been retired (kept as `-retired`). Validity of these 23 is therefore not established, only not contradicted | audit tool | run by hand |
 | 45 | Verified capabilities vs candidates: a template confirmed by agreeing formalizations is stored as `crocformal-candidate` unless this task has an independent reading with the same value (typed word composition, unit-consistent, executed in RustedDuck); only `crocformal` (verified) is reused without a model call, and only while its applicability conditions hold (guards, slot count, unit consistency). A candidate is promoted when an independent procedure computes the same value: the typed word reading at lookup, a native intent program or the typed word route in the server (`validate_with`), or the semantic audit. Each template has a record: original task, parameter contract (slots, guards, unit signature), validation evidence, status. The knowledge graph holds facts, not arithmetic readings, so it validates none of these templates | Owner 2026-12-29 | `src/pipeline.rs` (`lookup`, `confirm`, `store`, `record`, `validate_with`), `src/symbolic.rs` `move_domain`, `src/bin/crocmonster.rs` | Tests: old rows become candidates once and are kept, a typed reading promotes on next use; agreement alone stays candidate (model asked again); a typed-readable task (cinema 12×20) is verified at once and reused without a model; candidates survive a restart; full suite 95/13/1. Live store (croc-exp stopped, backup `capstore_e1.backup-2026-12-29`): 46 rows = 23 templates, all candidates, 4 records with original task; 0 verified | capability reuse | binary built, in production at next start |
-| 46 | TC-008 product completion. Route order in `route()`: stored answer (memo, key = weights, tokenizer, binary, settings, messages) first, then verified capability, exact expression (`expression()`, arithmetic only, RustedDuck), native intents, typed word problem, operation dictionary, dictionary; formalization is skipped for inputs over 2400 bytes and when stored facts already match; knowledge store and web retrieval answer extractively when no weights are present; web retrieval runs before the probe; budget 5 model calls / 300 s. Context: retrieved document segments reach the model also below the compile budget; `Knowledge::retrieve` ranks segments by the question's terms weighted by their rarity in the document (idf), lexical-atlas neighbours fill the rest (test `retrieves_the_section_with_the_asked_fact`). Independent validation extended: ambiguous readings containing the value, dimensional analysis (`units::check` Consistent, asks for a unit, every slot used; a leading article "Ein" → 1 is exempt), area and volume units (m², m³). Package: `install.sh` builds and installs the binary, initializes the data dir and stores (`crocmonster levels`), provisions the supported weights with sha256 check (`CROC_WEIGHTS`), writes `config.env` once. Bounded acceptance on 4 vCPU / 8 GB through the HTTP API: `evidence/tc008-acceptance.tsv`. | product |
+| 46 | TC-008 product completion. Route order in `route()`: stored answer (memo, key = weights, tokenizer, binary, settings, messages) first, then verified capability, exact expression (`expression()`, arithmetic only, RustedDuck), native intents, typed word problem, operation dictionary, dictionary; formalization is skipped for inputs over 2400 bytes and when stored facts already match; knowledge store and web retrieval answer extractively when no weights are present; web retrieval runs before the probe; budget 5 model calls / 300 s. Context: retrieved document segments reach the model also below the compile budget; `Knowledge::retrieve` ranks segments by the question's terms weighted by their rarity in the document (idf), lexical-atlas neighbours fill the rest (test `retrieves_the_section_with_the_asked_fact`). Area and volume units (m², m³) for the typed word composition. (Validation by dimensional analysis and by one of several readings was added here and withdrawn in row 47.) Package: `install.sh` builds and installs the binary, initializes the data dir and stores (`crocmonster levels`), provisions the supported weights with sha256 check (`CROC_WEIGHTS`), writes `config.env` once. Bounded acceptance on 4 vCPU / 8 GB through the HTTP API: `evidence/tc008-acceptance.tsv`. | product |
+| 47 | TC-008A correction of semantic capability verification (`pipeline.rs` `independent`): only the typed word composition with exactly one well-typed reading and the same value confirms a template. Dimensional consistency alone and agreement with one of several readings do not establish what a task means; such templates stay candidates. Templates promoted on that evidence are reclassified once (schema marker `#capability-schema-3`; payload, record and original evidence kept, note appended); `crocmonster levels` now opens the solver so `install.sh` runs the migrations. Tests: `dimensionally_consistent_but_wrong_programs_stay_candidates`, `one_of_several_readings_is_no_confirmation`, `weakly_promoted_capabilities_are_reclassified_with_their_evidence`. | correction |
 
 Knowledge hierarchy (CROCMOA §8; logical levels over existing stores, no extra database):
 
@@ -111,24 +112,68 @@ Not integrated, with reason (no conjecture treated as proven):
 - Sparse or latent attention that omits keys (CROCMOA §5, §6): needs training or a certified bound on the omitted mass. Exact underflow skipping (exp(s−m) = 0 in f32) is bitwise safe only with care for −0 and fires only at score gaps above ~104, so it is not built; the certified exact restructuring (row 41) is.
 
 
-TC-008 acceptance (isolated product instance, 4 vCPU, MemoryMax 8 GB, HTTP API, one run per case; peak RSS is the process high-water mark, so it stays at the model size once the model is loaded):
+TC-008 acceptance (isolated product instance, 4 vCPU, MemoryMax 8 GB, through the HTTP API, one run per case). Raw rows:
+`evidence/tc008-acceptance.tsv` (unchanged; the original is in the private run directory). The runs were made while defects
+found by the acceptance were being fixed, so they come from five successive builds. Builds 1–4 are uncommitted working-tree
+states of TC-008; their binary hashes were not recorded. Build 5 is commit 40d558f. No case was repeated on the final binary.
 
-| Case | Result | Route | Model calls | Prompt / generated tokens | Wall | CPU |
-|---|---|---|---|---|---|---|
-| exact arithmetic (3/4+5/6)·12 | 19, correct | exact expression | 0 | 0 / 0 | 7 ms | 0 s, 36 MB RSS |
-| primes 10–50 | 11, correct | intent | 0 | 0 / 0 | 0.20 s | 0.20 s |
-| next term of a recurrence | 18, correct | intent next | 0 | 0 / 0 | 8 ms | 0 s |
-| word problem (seats) | 240, correct | typed word problem | 0 | 0 / 0 | 6 ms | 0 s |
-| dictionary meaning / synonym | meanings from Wiktionary; no synonym section → abstains | dictionary | 0 | 0 / 0 | 0.17–0.21 s | ≤ 0.17 s |
-| memory across restart | stored fact recalled after service restart | intent remember / recall | 0 | 0 / 0 | 17 ms / 0.16 s | — |
-| capability learned (room walls) | 60, correct | formalization | 2 | 80 / 64 | 176 s | 503 s, 6981 MB |
-| reuse with new values | 24 and 30, correct; candidate promoted by dimensional analysis | verified capability | 0 | 0 / 0 | 6–18 ms | 0 s |
-| knowledge (Ada Lovelace) | correct, Wikipedia source stored | web retrieval, then knowledge store | 1 | 113 / 26 | 37 s / 35 s | 111 s |
-| document, 30 sections, one fact | 42, correct | document | 1 | 345 / 2 (whole document: 1553 prompt tokens) | 66 s | 202 s |
-| neural fallback (free text) | suitable sentence | bounded reasoning | 3 | 87 / 474 | 285 s | 782 s, 6932 MB |
-| identical repeat | same answer | memo | 0 | 0 / 0 | 8 ms | 0 s |
-| instance without weights: knowledge, web, math | extractive answers, 19 | knowledge / exact | 0 | 0 / 0 | 13 ms – 0.68 s | ≤ 0.18 s, 19 MB |
+| Build | Change before the run | Cases run |
+|---|---|---|
+| 1 | TC-008 route order, package | math, intent, recurrence, word, dictionary, remember, capability_learn, knowledge_fetch, recall_after_restart, capability_reuse, knowledge_store, neural |
+| 2 | sentence-initial article exempt in dimensional validation | capability_reuse_validated, capability_reuse_verified, dictionary_meaning, context_document (1st) |
+| 3 | long inputs skip formalization | context_document (2nd), neural_final, memo_repeat, nomodel_knowledge_store, nomodel_web, nomodel_math |
+| 4 | retrieved segments reach the model below the compile budget | context_document_final |
+| 5 = 40d558f | idf term ranking in `Knowledge::retrieve` | context_document_retrieval |
 
-Measured: routes without a model call answer in 6 ms – 0.7 s at 18–37 MB; routes with the model take 35–285 s and about 7 GB. Energy is not measured; an estimate from CPU time at an assumed ~10 W per busy core gives about 8 kJ for the neural case (782 CPU-s) against about 0.1 J or less for an exact route (≤ 0.01 CPU-s).
+Successful measurements (correct answer):
 
-Remaining limitations: dictionary answers depend on Wiktionary coverage; 18 of the 23 legacy templates are candidates without a stored task text and stay so until a task with an independent reading arrives; formalization costs about 60–180 s for two model calls on 4 vCPU; the memo is invalidated by every binary change (by design); document retrieval is term- and atlas-based, not semantic; tensor-train compression has no production use (scoped negative on the IQ3_S weights); one run per case, no repetition statistics.
+| Case | Build | Answer | Route | Model calls | Prompt / generated tokens | Wall | CPU | Peak RSS |
+|---|---|---|---|---|---|---|---|---|
+| exact arithmetic (3/4+5/6)·12 | 1 | 19 | exact expression | 0 | 0 / 0 | 7 ms | 0 s | 36 MB |
+| primes between 10 and 50 | 1 | 11 | intent | 0 | 0 / 0 | 0.20 s | 0.20 s | 36 MB |
+| next term of a sequence | 1 | 18 | intent next | 0 | 0 / 0 | 8 ms | 0 s | 36 MB |
+| word problem (cinema seats) | 1 | 240 | typed word problem | 0 | 0 / 0 | 6 ms | 0 s | 36 MB |
+| dictionary synonym | 1 | abstains (no synonym section in Wiktionary) | dictionary | 0 | 0 / 0 | 0.21 s | 0.02 s | 36 MB |
+| dictionary meaning | 2 | meanings | dictionary | 0 | 0 / 0 | 0.17 s | 0.17 s | 37 MB |
+| remember, then recall after service restart | 1 | fact recalled | intent | 0 | 0 / 0 | 17 ms / 0.16 s | 0.01 / 0.15 s | 36 MB |
+| new task type (room walls) | 1 | 60 | formalization | 2 | 80 / 64 | 176 s | 503 s | 6981 MB |
+| knowledge question, fetched | 1 | correct, source stored | web retrieval | 1 | 113 / 26 | 37 s | 111 s | 6981 MB |
+| knowledge question, stored | 1 | correct | knowledge store | 1 | 113 / 26 | 35 s | 112 s | 6888 MB |
+| free text | 1 / 3 | suitable sentence | bounded reasoning | 3 | 87 / 474 | 248 s / 285 s | 749 / 782 s | 6930 MB |
+| identical repeat of the free text | 3 | same answer | memo | 0 | 0 / 0 | 8 ms | 0 s | (model resident) |
+| document of 30 sections, one fact | 5 | 42 | document | 1 | 345 / 2 | 66 s | 202 s | 6775 MB |
+| instance without weights: knowledge, web, arithmetic | 3 | extractive answers, 19 | knowledge / exact | 0 | 0 / 0 | 13 ms – 0.68 s | ≤ 0.18 s | 19 MB |
+
+Withdrawn as evidence of verified reuse: capability_reuse (build 1, 24, two model calls), capability_reuse_validated (build 2,
+24, 0 calls, 18 ms) and capability_reuse_verified (build 2, 30, 0 calls, 6 ms). The answers were correct, but the template had
+been promoted by dimensional analysis, which row 47 no longer accepts. With the corrected rule the room-wall template is a
+candidate (reclassified in the acceptance store), so these tasks would again call the model. Verified reuse without a model
+call is shown by the regression tests on templates with a unique typed reading (`second_instance_is_answered_without_model`,
+`stored_templates_become_candidates_once_and_are_kept`), not by this acceptance.
+
+Failed attempts and corrective runs (kept as found):
+
+| Case | Build | Outcome | Cause and fix |
+|---|---|---|---|
+| context_document (1st) | 2 | budget exhausted after 464 s, 1 553 prompt tokens | the whole document went into formalization; long inputs now skip it (build 3) |
+| context_document (2nd) | 3 | "not in context", 66 prompt tokens | the selected segments did not reach the model below the compile budget (build 4) |
+| context_document_final | 4 | "not in context", 367 prompt tokens | the lexical atlas chose boilerplate sections; idf term ranking (build 5) |
+
+Peak RSS is the high-water mark of the process: once the model is loaded, it stays at the model size for every later case.
+Rows are single runs without repetition statistics. Model-free routes and model routes answer different tasks, so their times
+are not compared with each other. Like-for-like comparisons within these data:
+- the identical free-text request: 285 s and 3 model calls the first time, 8 ms and 0 calls from the memo (build 3);
+- the same document question: the whole document is 1 553 prompt tokens (build 2, failed run), the selected segments 345
+  (build 5).
+
+Remaining neural latency on 4 vCPU (measured): 35–37 s for one knowledge call, 66 s for the document answer, 176 s for a
+two-call formalization, 248–285 s for free text with bounded reasoning. Energy is not measured, because the machine has no
+power counters. An estimate at an assumed 10 W per busy core gives about 8 kJ for the free-text case (782 CPU-s); this is an
+estimate, not a measurement.
+
+Remaining limitations: dictionary answers depend on Wiktionary coverage; 18 of the 23 legacy templates are candidates without
+a stored task text, and they, like the room-wall template, stay candidates until a task with a unique typed reading confirms
+them; tasks that the typed composition cannot read are always answered through the model; formalization costs 60–180 s on
+4 vCPU; the memo is invalidated by every binary change (by design); document retrieval ranks by terms and lexical proximity,
+not by meaning; tensor-train compression is not used in the product (no benefit found for the IQ3_S weights); one run per
+case.

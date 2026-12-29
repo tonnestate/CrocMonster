@@ -670,6 +670,7 @@ fn main() {
         if let Some(m) = mem.as_mut() { let _ = m.intents(); }
         let mut c = |t: &str| mem.as_mut().map(|m| m.count(t)).unwrap_or(0);
         let (fact, hist, lex, set, turn, answer, abbr, intent, imap) = (c("croc_fact"), c("croc_fact_hist"), c("croc_lex"), c("croc_set"), c("croc_turn"), c("croc_answer"), c("croc_lexicon"), c("croc_intent"), c("croc_intent_map"));
+        drop(crocmonster::pipeline::Solver::open(&env("CROC_CAPDIR"))); // runs the capability schema migrations (install.sh relies on it)
         let dom = crocmonster::symbolic::Capabilities::open(env("CROC_CAPDIR")).map(|mut x| x.domains()).unwrap_or_default();
         let d = |k: &str| dom.iter().filter(|(n, _)| n == k).map(|x| x.1).sum::<usize>();
         let states = StateCache::open(env("CROC_STATEDIR")).map(|mut x| x.len()).unwrap_or(0);

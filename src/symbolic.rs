@@ -215,6 +215,26 @@ impl Capabilities {
         Ok(rows.len())
     }
 
+    /// Rewrites every text capability of `domain` for which `f(payload, evidence)` returns a new (payload, domain, evidence);
+    /// the class is kept and nothing is deleted. Returns the number of rows rewritten.
+    pub fn rewrite_domain(&mut self, domain: &str, f: impl Fn(&str, &str) -> Option<(String, String, String)>) -> Result<usize, String> {
+        let e = |r: Result<_, rustedduck::database::DatabaseError>| r.map(|_| ()).map_err(|x| format!("{x:?}"));
+        let Ok(rustedduck::database::ResultSet::Rows { rows, .. }) = self.db.execute(&format!("SELECT class, formula, evidence FROM croc_capability WHERE domain='{domain}'")) else { return Ok(0) };
+        let mut n = 0;
+        for r in &rows {
+            let [rustedduck::database::Value::Text(c), rustedduck::database::Value::Text(h), rustedduck::database::Value::Text(ev)] = r.as_slice() else { continue };
+            let bytes: Option<Vec<u8>> = (0..h.len()).step_by(2).map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok()).collect();
+            let Some(payload) = bytes.and_then(|b| String::from_utf8(b).ok()) else { continue };
+            let Some((p2, d2, ev2)) = f(&payload, ev) else { continue };
+            if ![d2.as_str(), ev2.as_str()].iter().all(|s| plain(s)) { return Err("text outside the allowed character set".into()); }
+            let hex: String = p2.bytes().map(|b| format!("{b:02x}")).collect();
+            e(self.db.execute(&format!("DELETE FROM croc_capability WHERE class='{c}'")))?;
+            e(self.db.execute(&format!("INSERT INTO croc_capability VALUES('{c}','{hex}','{d2}','{ev2}')")))?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
     /// Retires one text capability (by its class text), kept as in `retire_text`. False if it is not stored.
     pub fn retire_one(&mut self, class_text: &str, reason: &str) -> Result<bool, String> {
         if !plain(reason) { return Err("text outside the allowed character set".into()); }
