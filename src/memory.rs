@@ -15,7 +15,7 @@ fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 fn unhex(s: &str) -> String { String::from_utf8_lossy(&(0..s.len() / 2).filter_map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect::<Vec<u8>>()).into_owned() }
 pub fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 
-const SCHEMA: i64 = 3;
+const SCHEMA: i64 = 4;
 
 pub struct Fact { pub name: String, pub text: String, pub source: String, pub url: String, pub fetched: i64, pub score: f64 }
 
@@ -57,9 +57,50 @@ impl Memory {
                 self.db.execute(q).map_err(|e| format!("{e:?}"))?;
             }
         }
+        if v < 4 {
+            // v4: native intents (grammar rows of the selector) and verified utterance-form -> intent mappings
+            for q in ["CREATE TABLE IF NOT EXISTS croc_intent(intent VARCHAR NOT NULL, kind VARCHAR NOT NULL, pattern VARCHAR NOT NULL, exec VARCHAR NOT NULL, contract VARCHAR NOT NULL, weight BIGINT NOT NULL, example VARCHAR NOT NULL, source VARCHAR NOT NULL)",
+                      "CREATE TABLE IF NOT EXISTS croc_intent_map(form VARCHAR PRIMARY KEY, intent VARCHAR NOT NULL, uses BIGINT NOT NULL, evidence VARCHAR NOT NULL)"] {
+                self.db.execute(q).map_err(|e| format!("{e:?}"))?;
+            }
+        }
         self.db.execute("DELETE FROM croc_meta WHERE k='schema'").map_err(|e| format!("{e:?}"))?;
         self.db.execute(&format!("INSERT INTO croc_meta VALUES('schema','{SCHEMA}')")).map_err(|e| format!("{e:?}"))?;
         Ok(())
+    }
+    /// Intent rows of the selector; seeded from `intent::seed` when the table is empty.
+    pub fn intents(&mut self) -> Vec<crate::intent::Row> {
+        let q = "SELECT intent, kind, pattern, exec, contract, weight, example FROM croc_intent";
+        // built-in rows follow the program's seed (digest in croc_meta); rows of other sources are kept
+        let seed = crate::intent::seed();
+        let d = blake3::hash(format!("{seed:?}").as_bytes()).to_hex().to_string();
+        if self.rows("SELECT v FROM croc_meta WHERE k='intent_seed'").first().map(|r| r[0].clone()) != Some(d.clone()) {
+            let _ = self.db.execute(&format!("DELETE FROM croc_intent WHERE source='{}'", hex(b"builtin")));
+            for r in &seed { let _ = self.add_intent(r, "builtin"); }
+            let _ = self.db.execute("DELETE FROM croc_meta WHERE k='intent_seed'");
+            let _ = self.db.execute(&format!("INSERT INTO croc_meta VALUES('intent_seed','{d}')"));
+        }
+        self.rows(q).into_iter().map(|r| crate::intent::Row { intent: unhex(&r[0]), kind: unhex(&r[1]), pattern: unhex(&r[2]), exec: unhex(&r[3]),
+            contract: unhex(&r[4]), weight: r[5].parse().unwrap_or(0), example: unhex(&r[6]) }).collect()
+    }
+    pub fn add_intent(&mut self, r: &crate::intent::Row, source: &str) -> Result<(), String> {
+        let h = |s: &str| hex(s.as_bytes());
+        self.db.execute(&format!("INSERT INTO croc_intent VALUES('{}','{}','{}','{}','{}',{},'{}','{}')", h(&r.intent), h(&r.kind), h(&r.pattern), h(&r.exec), h(&r.contract), r.weight, h(&r.example), h(source)))
+            .map(|_| ()).map_err(|e| format!("{e:?}"))
+    }
+    /// Verified mapping of a normalized utterance form to an intent (stored after a contract-checked execution).
+    pub fn intent_map(&mut self, form: &str) -> Option<String> {
+        self.rows(&format!("SELECT intent FROM croc_intent_map WHERE form='{}'", hex(form.as_bytes()))).first().map(|r| unhex(&r[0]))
+    }
+    pub fn add_intent_map(&mut self, form: &str, intent: &str, evidence: &str) {
+        let f = hex(form.as_bytes());
+        let uses = self.rows(&format!("SELECT uses FROM croc_intent_map WHERE form='{f}'")).first().and_then(|r| r[0].parse::<i64>().ok()).unwrap_or(0);
+        let _ = self.db.execute(&format!("DELETE FROM croc_intent_map WHERE form='{f}'"));
+        let _ = self.db.execute(&format!("INSERT INTO croc_intent_map VALUES('{f}','{}',{},'{}')", hex(intent.as_bytes()), uses + 1, hex(evidence.as_bytes())));
+    }
+    /// Row counts per table (knowledge hierarchy report).
+    pub fn count(&mut self, table: &str) -> i64 {
+        self.rows(&format!("SELECT count(*) FROM {table}")).first().and_then(|r| r[0].trim_start_matches("Count(").trim_end_matches(')').parse().ok()).unwrap_or(0)
     }
     /// Exact answer memo: `key` digests every input that determines a deterministic (greedy) model answer.
     pub fn answer(&mut self, key: &str) -> Option<(String, String, String)> {
@@ -224,7 +265,10 @@ mod tests {
         assert!(m.fact("wiki/de/Gold").unwrap().text.contains("hat die Ordnungszahl"));
         m.add_answer("k1", "48.500 Euro", "Text", "5 document");
         assert_eq!(m.answer("k1").map(|a| a.0), Some("48.500 Euro".to_string()));
-        assert_eq!(m.rows("SELECT v FROM croc_meta WHERE k='schema'")[0][0], "3");
+        assert_eq!(m.rows("SELECT v FROM croc_meta WHERE k='schema'")[0][0], "4");
+        assert_eq!(m.intents().len(), crate::intent::seed().len());
+        m.add_intent_map("ggt von # und #", "gcd", "test");
+        assert_eq!(m.intent_map("ggt von # und #").as_deref(), Some("gcd"));
         m.add_lex(&[("Fröhlich", "ant", "traurig", "Wiktionary")]).unwrap();
         assert_eq!(m.import_sets("# c\nfröhlich;heiter;lustig\nheiter (Wetter);sonnig\n", "test").unwrap(), 2);
         assert_eq!(m.lex("fröhlich", "ant"), vec![("traurig".to_string(), "Wiktionary".to_string())]);

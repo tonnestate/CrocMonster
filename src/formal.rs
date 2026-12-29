@@ -715,12 +715,12 @@ pub fn instantiate_with(tpl: &str, nums: &[Q]) -> Option<Program> {
     Program::parse(&s)
 }
 
-/// Semantic equivalence of two templates over `slots` numbers: both are
-/// rational functions of the slots (counts are constants), so they are
-/// compared at `trials` pseudo-random points (Schwartz-Zippel: two different
-/// rational functions of low degree agree at a random point of a large
-/// range only with small probability). Points where either side is
-/// undefined are skipped; fewer than `trials` defined points = not shown.
+/// Agreement of two templates over `slots` numbers at `trials` fixed pseudo-random points.
+/// EVIDENCE, NOT A PROOF of equivalence: the Schwartz-Zippel bound holds only for rational functions
+/// of bounded degree, and templates may contain counts, primes, comparisons or loops; the points are
+/// deterministic. Callers use it as an acceptance test next to independent checks (units, guards,
+/// SQL/calculator agreement), never as a certificate. Points where either side is undefined are
+/// skipped; fewer than `trials` defined points = not shown.
 pub fn equivalent(t1: &str, t2: &str, slots: usize, trials: usize) -> bool {
     let mut x: u64 = 0x9e3779b97f4a7c15;
     let (mut agree, mut tries) = (0, 0);

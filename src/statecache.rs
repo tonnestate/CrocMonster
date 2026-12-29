@@ -125,6 +125,10 @@ pub struct StateCache {
 
 impl StateCache {
     /// `dir` is the server's --slot-save-path; the database lives next to the files.
+    /// Number of persisted inference states.
+    pub fn len(&mut self) -> usize {
+        match self.db.execute("SELECT key FROM croc_state") { Ok(rustedduck::database::ResultSet::Rows { rows, .. }) => rows.len(), _ => 0 }
+    }
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, Error> {
         let dir = dir.as_ref().to_path_buf();
         let mut db = DurableDatabase::open(dir.join("statecache.rustedduck.db"), Limits::default())?;

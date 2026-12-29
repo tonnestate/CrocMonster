@@ -5,7 +5,7 @@
 //! 2. Otherwise the model writes two independent formalizations (F1, F2). The value is accepted
 //!    when both evaluate to the same value and F1 uses every number of the text.
 //! 3. A template is stored once two checked formalizations of the same skeleton are the same
-//!    computation (randomised identity test, `formal::equivalent`); later texts with that
+//!    computation (agreement at fixed pseudo-random points, `formal::equivalent`: evidence, not a proof); later texts with that
 //!    skeleton are answered by step 1.
 //!    Disagreement: abstain (no unchecked value is returned).
 
@@ -150,6 +150,16 @@ fn words(sk: &str) -> std::collections::HashSet<String> {
 
 const NEAR_INDEX: &str = "#near-index";
 
+/// Agreement of two templates and its kind: an exact proof in the rational fragment (`exact::same`), otherwise agreement
+/// at 8 fixed pseudo-random points (evidence). A proved difference rejects even when the points agree.
+fn agrees(a: &str, b: &str, slots: usize) -> Option<&'static str> {
+    match crate::exact::same(a, b) {
+        Some(true) => Some("proved: identical rational functions (exact normal form)"),
+        Some(false) => None,
+        None => equivalent(a, b, slots, 8).then_some("agree at 8 fixed pseudo-random points (evidence, not a proof)"),
+    }
+}
+
 /// Guard lines `#guard j num den` (prefix of the stored payload) and the template after them.
 fn split_guards(payload: &str) -> (Vec<(usize, Q)>, &str) {
     let mut g = Vec::new();
@@ -224,12 +234,13 @@ impl Solver {
             if let Some(payload) = self.near(&sk) {
                 let (guards, tpl) = split_guards(&payload);
                 let run = instantiate(tpl, text).and_then(|p| crate::sqlexec::execute(&p).map(|(v, sql)| (v, sql, p.eval().map(|x| x.0))));
-                let agree = guards.iter().all(|(j, q)| nums.get(*j) == Some(q)) && equivalent(tpl, t1, nums.len(), 8)
+                let kind = agrees(tpl, t1, nums.len());
+                let agree = guards.iter().all(|(j, q)| nums.get(*j) == Some(q)) && kind.is_some()
                     && run.as_ref().is_some_and(|(v, _, e)| *v == v1 && *e == Some(v1))
                     && check(v1, x1.unused.as_deref().unwrap_or(&[]));
                 if agree {
                     self.last_sql = run.map(|r| r.1);
-                    self.confirm(&sk, &payload, "reworded task: one checked formalization equivalent to a confirmed template on 8 random points");
+                    self.confirm(&sk, &payload, &format!("reworded task: one checked formalization and a confirmed template {}", kind.unwrap_or("")));
                     return (Some(v1), Source::Model { calls: 1 });
                 }
             }
@@ -259,19 +270,20 @@ impl Solver {
         let mut confirmed = None;
         'acc: for x in [&x1, &x2] {
             if let (Some(t), true) = (&x.tpl, (x.covered || dual) && x.value.is_some()) {
-                let agree: Vec<&Vec<Q>> = pool.iter().filter(|(old, _)| equivalent(old, t, slots, 8)).map(|(_, n)| n).collect();
+                let kinds: Vec<(&'static str, &Vec<Q>)> = pool.iter().filter_map(|(old, n)| agrees(old, t, slots).map(|k| (k, n))).collect();
+                let agree: Vec<&Vec<Q>> = kinds.iter().map(|x| x.1).collect();
                 if !agree.is_empty() {
                     let guards: String = unread(t, slots).into_iter()
                         .filter(|&j| agree.iter().all(|n| n.get(j) == nums.get(j)))
                         .map(|j| format!("#guard {j} {} {}\n", nums[j].num, nums[j].den)).collect();
-                    confirmed = Some(format!("{guards}{t}"));
+                    confirmed = Some((format!("{guards}{t}"), kinds[0].0));
                     break 'acc;
                 }
                 pool.push((t.clone(), nums.clone()));
             }
         }
         let changed = (pool.len() != before).then(|| pool.clone());
-        if let Some(payload) = confirmed { self.confirm(&sk, &payload, "two checked formalizations agree on 8 random points"); }
+        if let Some((payload, kind)) = confirmed { self.confirm(&sk, &payload, &format!("two checked formalizations {kind}")); }
         if let Some(p) = changed { save_pool(&mut self.cap, &sk, &p); }
         if ok {
             (value, Source::Model { calls })

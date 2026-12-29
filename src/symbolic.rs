@@ -188,6 +188,14 @@ impl Capabilities {
         Ok(class)
     }
 
+    /// Number of stored capabilities per domain (knowledge hierarchy report).
+    pub fn domains(&mut self) -> Vec<(String, usize)> {
+        let Ok(rustedduck::database::ResultSet::Rows { rows, .. }) = self.db.execute("SELECT domain FROM croc_capability") else { return vec![] };
+        let mut m = std::collections::BTreeMap::new();
+        for r in rows { if let Some(rustedduck::database::Value::Text(d)) = r.first() { *m.entry(d.to_string()).or_insert(0) += 1; } }
+        m.into_iter().collect()
+    }
+
     pub fn get_text(&mut self, class_text: &str) -> Option<(String, String)> {
         let class = blake3::hash(class_text.as_bytes()).to_hex().to_string();
         let r = self.db.execute(&format!("SELECT formula, domain FROM croc_capability WHERE class='{class}'")).ok()?;

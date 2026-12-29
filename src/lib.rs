@@ -15,6 +15,8 @@ pub mod ir;
 #[cfg(unix)]
 pub mod knowledge;
 pub mod lexicon;
+pub mod intent;
+pub mod exact;
 pub mod linear;
 pub mod pipeline;
 pub mod profile;

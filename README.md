@@ -288,7 +288,7 @@ Reuse existing Rust implementations and CrocMonster capabilities rather than cre
 
 ### Q10 — Formalise, check, reuse (24 December 2026)
 
-The local reference model (Qwen3.6-35B-A3B, IQ3_XXS, CPU only) writes a short formal program for a task; CrocMonster evaluates it exactly (`src/calc.rs`, `src/formal.rs`: rational arithmetic, named stages, counting over Boolean constraints). Unused stages are removed before execution. A coverage check requires every number of the task text to be used. Two independently prompted formalisations must agree, and a randomised identity test decides whether two formalisations are the same computation. An accepted formalisation becomes a template stored as a capability. Later tasks with the same structure are then answered without a model call.
+The local reference model (Qwen3.6-35B-A3B, IQ3_XXS, CPU only) writes a short formal program for a task; CrocMonster evaluates it exactly (`src/calc.rs`, `src/formal.rs`: rational arithmetic, named stages, counting over Boolean constraints). Unused stages are removed before execution. A coverage check requires every number of the task text to be used. Two independently prompted formalisations must agree, and their agreement at 8 fixed pseudo-random points is required (evidence that they are the same computation, not a proof). An accepted formalisation becomes a template stored as a capability. Later tasks with the same structure are then answered without a model call.
 
 One run per prompt; evidence, not a general claim:
 

@@ -72,13 +72,125 @@ impl std::ops::DerefMut for LazyLlm {
 }
 const NO_MODEL: &str = "Für diese Frage brauche ich das Sprachmodell, und es ist nicht installiert (Datei *.gguf in models/ oder --model). Rechnungen, Wörterbuch und gespeichertes Wissen funktionieren ohne Modell.";
 
-struct St { bud: Budget, memo: Option<String>, live: Live, m: LazyLlm, sv: Option<Solver>, mem: Option<Memory>, kb: Option<crocmonster::knowledge::Knowledge>, sc: Option<StateCache>, base: Option<(String, String, String, String)>, router: bool, tau: f64 }
+struct St { rec: Option<crocmonster::intent::Recognizer>, bud: Budget, memo: Option<String>, live: Live, m: LazyLlm, sv: Option<Solver>, mem: Option<Memory>, kb: Option<crocmonster::knowledge::Knowledge>, sc: Option<StateCache>, base: Option<(String, String, String, String)>, router: bool, tau: f64 }
 
 fn cpu_s() -> f64 { std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| { let f: Vec<&str> = s.rsplit(')').next()?.split_whitespace().collect(); Some((f[11].parse::<f64>().ok()? + f[12].parse::<f64>().ok()?) / 100.0) }).unwrap_or(0.0) }
 fn hwm_mb() -> f64 { std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())).unwrap_or(0.0) / 1024.0 }
+/// CrocMoA knowledge level (CROCMOA §8) that answered: L4 executable capabilities (templates, intents, operations,
+/// formalization), L3 algebraic identities (exact sequence fit), L2 semantic evidence (dictionary, facts, memo, web),
+/// L1 compressed context (document route), L0 active model tokens and states.
+fn level_of(route: &str) -> &'static str {
+    let r = route;
+    if r.contains("intent next") || r.contains("exact sequence fit") { return "L3 algebraic identity (exact polynomial fit)"; }
+    if r.contains("knowledge") || r.contains("recall") || r.contains("remember") || r.contains("dictionary") && !r.contains("operation") || r.starts_with("memo") || r.contains("web") { "L2 semantic evidence" }
+    else if r.starts_with('1') || r.starts_with('2') || r.starts_with('3') { "L4 executable capability" }
+    else if r.contains("document") { "L1 compressed context" }
+    else if r.starts_with('6') { "L0 model tokens and states" }
+    else { "none" }
+}
 fn cut(t: &str) -> String { t.rfind('?').map(|i| t[..=i].to_string()).unwrap_or_else(|| t.to_string()) }
 
 impl St {
+    /// Route 2, native intents (TC-007, `src/intent.rs`): the normalized request runs through one minimized multi-pattern DFA built
+    /// from `croc_intent`; a unique best-weighted intent executes only after its slot contract holds; program intents run in
+    /// RustedDuck SQL and must agree with the exact calculator. A tie is answered with a question; a follow-up ("und von 5 bis 9?")
+    /// takes the intent of the previous user message. Verified forms are stored in `croc_intent_map` and reused first.
+    fn intent(&mut self, msgs: &[(String, String)], task: &str, q: &str, st: &mut Stats) -> Option<(String, String)> {
+        use crocmonster::intent::{normalize, program, validate, Outcome, Recognizer};
+        let mem = self.mem.as_mut()?;
+        if self.rec.is_none() { self.rec = Recognizer::new(mem.intents()).map_err(|e| eprintln!("intent grammar: {e}")).ok(); }
+        let rec = self.rec.as_ref()?;
+        let prev = msgs.iter().rev().filter(|m| m.0 == "user").nth(1).map(|m| m.1.clone());
+        let (u, pu) = {
+            let mut syn = |w: &str| mem.lex(w, "syn").into_iter().map(|x| x.0).collect::<Vec<_>>();
+            (normalize(task, &rec.vocab, &mut syn), prev.map(|p| normalize(&p, &rec.vocab, &mut syn)))
+        };
+        let mut how = "grammar";
+        let mut out = match mem.intent_map(&u.raw) {
+            Some(n) => match rec.rows().iter().position(|r| r.intent == n) { Some(i) => { how = "verified mapping"; Outcome::Unique(n, i, 0) } None => rec.recognize(&u.form) },
+            None => rec.recognize(&u.form),
+        };
+        // context: a follow-up that only changes the numbers inherits the intent of the previous user message
+        if out == Outcome::None && ["und ", "and ", "what about ", "und was ist mit ", "und für ", "und mit "].iter().any(|p| u.form.starts_with(p)) && !u.nums.is_empty() {
+            if let Some(pu) = pu {
+                if let Outcome::Unique(n, i, w) = rec.recognize(&pu.form) { if rec.row(i).exec.starts_with("program:") { how = "context (previous request)"; out = Outcome::Unique(n, i, w); } }
+            }
+        }
+        match out {
+            Outcome::Ambiguous(names) => {
+                st.route = "2 intent: ambiguous".into(); st.steps.push(format!("form \"{}\" matches {names:?} with equal weight; nothing executed", u.form));
+                Some((format!("Die Anfrage ist mehrdeutig: gemeint sein kann {}. Bitte sag, welches du meinst (z. B. „Durchschnitt von …“ oder „Median von …“).", names.join(" oder ")), "Intent-Erkennung (Grammatik), mehrdeutig, nichts ausgeführt".into()))
+            }
+            Outcome::Unique(name, i, w) => {
+                let row = rec.row(i).clone();
+                st.steps.push(format!("intent {name} via {how} (pattern {i}, weight {w}), form \"{}\"{}", u.form, if u.subs.is_empty() { String::new() } else { format!(", synonyms {:?}", u.subs) }));
+                if row.exec.starts_with("program:") {
+                    if let Err(e) = validate(&row.contract, &u.nums) { st.steps.push(format!("{e}; not executed")); st.route = format!("2 intent {name}: contract"); 
+                        return Some((format!("Die Anfrage passt zur Fähigkeit „{name}“, aber die Werte erfüllen deren Bedingung nicht ({e}). Ich rechne deshalb nicht."), "Intent-Erkennung, Vertrag verletzt".into())); }
+                    let prog = program(&row.exec, &u.nums)?;
+                    let p = formal::Program::parse(&prog)?;
+                    let (Some((v, sql)), Some((c, _))) = (crocmonster::sqlexec::execute(&p), p.eval()) else { return None };
+                    if v != c { st.steps.push("SQL and calculator disagree; not answered".into()); return None; }
+                    st.route = format!("2 intent {name}"); st.steps.push(format!("contract {:?} holds; program: {prog}", row.contract)); st.steps.push(format!("sql: {}", sql.lines().last().unwrap_or("").chars().take(160).collect::<String>()));
+                    if how != "context (previous request)" { mem.add_intent_map(&u.raw, &name, &format!("contract held; SQL = calculator ({prog})")); }
+                    let mut note = String::new();
+                    if name == "count_primes" && (u.form.contains("zwischen") || u.form.contains("between")) {
+                        let (a, b) = (calc::evaluate(&u.nums[0]).and_then(|x| x.integer()), calc::evaluate(&u.nums[1]).and_then(|x| x.integer()));
+                        if let (Some(a), Some(b)) = (a, b) { if let Some(e) = calc::func("primes", &[Q { num: a + 1, den: 1 }, Q { num: b - 1, den: 1 }]) { if e != v { note = format!(" (Grenzen eingeschlossen; ohne die Grenzen: {e})"); } } }
+                    }
+                    return Some((format!("{}{note}", fmt_value(v, Some(&sql))), format!("Intent „{name}“ ({how}) → {prog} → RustedDuck (SQL)")));
+                }
+                // free-text intents: the slot is the request's own words after the matched prefix
+                let slot = rec.text_slot(i, &u.form)?;
+                let k = slot.split(' ').count();
+                // the slot in the request's own spelling: from the first slot word on, with an article directly before it
+                let words: Vec<&str> = q.split_whitespace().collect();
+                let first = slot.split(' ').next().unwrap_or("");
+                let mut at = words.iter().position(|w| w.to_lowercase().trim_matches(|c: char| !c.is_alphanumeric()) == first).unwrap_or(words.len().saturating_sub(k));
+                if at > 0 && ["der", "die", "das", "den", "dem", "the"].contains(&words[at - 1].to_lowercase().as_str()) { at -= 1; }
+                let text = words[at..].join(" ").trim_end_matches(['?', '.', '!']).to_string();
+                match row.exec.as_str() {
+                    "remember" if !text.is_empty() && text.len() <= 500 => {
+                        let name_ = format!("user/{}", &blake3::hash(text.as_bytes()).to_hex()[..16]);
+                        mem.add_fact(&name_, &text, "Nutzer", "", 3650).ok()?;
+                        st.route = "2 intent remember".into();
+                        Some((format!("Gemerkt: {text}"), "Intent „remember“ → persistenter Speicher (RustedDuck)".into()))
+                    }
+                    "recall" => {
+                        let f = mem.search(&text, 3, 0.5);
+                        st.route = "2 intent recall".into(); st.steps.push(format!("{} fact(s) for \"{text}\"", f.len()));
+                        if f.is_empty() { return Some((format!("Zu „{text}“ habe ich nichts gespeichert."), "Intent „recall“ → Speicher (RustedDuck), kein Treffer".into())); }
+                        Some((f.iter().map(|x| format!("- {} (Quelle: {}{})", x.text.trim(), x.source, if x.url.is_empty() { String::new() } else { format!(", {}", x.url) })).collect::<Vec<_>>().join("\n"), "Intent „recall“ → Speicher (RustedDuck)".into()))
+                    }
+                    "fact" if k <= 4 && !self.m.available() => {
+                        // deterministic knowledge answer, contract: the article title must name exactly the asked entity
+                        let lang = if q.contains(['ä', 'ö', 'ü', 'ß']) || u.form.starts_with("wer") || u.form.starts_with("was") { "de" } else { "en" };
+                        let f = mem.search(&text, 1, 1.0).into_iter().next().or_else(|| {
+                            let (title, body, url) = web::wikipedia(&text, lang)?;
+                            let tw: std::collections::BTreeSet<String> = title.to_lowercase().split_whitespace().map(str::to_string).collect();
+                            if !slot.split(' ').all(|w| tw.contains(w)) { return None; }
+                            let name_ = format!("wiki/{lang}/{title}");
+                            let _ = mem.add_fact(&name_, &body, "Wikipedia", &url, 30);
+                            Some(crocmonster::memory::Fact { name: name_, text: body, source: "Wikipedia".into(), url, fetched: 0, score: 1.0 })
+                        })?;
+                        // about two sentences: cut at the first ". " after 200 characters (abbreviations such as "Hon." stay inside)
+                        let two: String = match f.text.char_indices().skip(200).find(|&(i, _)| f.text[i..].starts_with(". ")) { Some((i, _)) => f.text[..=i].to_string(), None => f.text.clone() };
+                        st.route = "2 intent knowledge".into();
+                        Some((format!("{}\n\nQuelle: {} {}", two.trim(), f.source, f.url), "Intent „knowledge“ → Wissensspeicher/Wikipedia, ohne Modell".into()))
+                    }
+                    _ => None,
+                }
+            }
+            Outcome::None => {
+                if !self.m.available() { if let Some(r) = rec.suggest(&u.form) {
+                    st.route = "2 intent: suggestion".into(); st.steps.push(format!("no grammar accepts \"{}\"; nearest example of {} (similarity only, nothing executed)", u.form, r.intent));
+                    return Some((format!("Das kann ich so nicht sicher zuordnen. Meinst du eine Frage der Form „{}“? Bitte formuliere sie so, dann rechne ich exakt.", r.example), "Intent-Erkennung: Vorschlag, nichts ausgeführt".into()));
+                } }
+                None
+            }
+        }
+    }
+
     /// Dictionary route: synonym, antonym, definition, translation, word form. Never calls the model.
     fn dictionary(&mut self, q: &str, st: &mut Stats) -> Option<(String, String)> {
         use crocmonster::lexicon::{members, parse_wiktionary, request, Kind};
@@ -239,6 +351,8 @@ impl St {
                 st.route = "1 capability".into(); st.steps.push(format!("sql: {}", sv.last_sql.clone().unwrap_or_default().chars().take(160).collect::<String>()));
                 return (fmt_value(v, sv.last_sql.as_deref()), "geprüfte gespeicherte Fähigkeit, berechnet in RustedDuck (SQL)".into()); } }
         }
+        // 2 native intents (grammar DFA, typed slots, contracts), before the operation dictionary
+        if let Some(r) = self.intent(msgs, &task, q, st) { return r; }
         // 2 operation dictionary: one operation term, matching number of arguments, no further arithmetic in the request
         let ops: Vec<(String, String)> = self.mem.as_mut().map(|m| m.lexicon("operation")).unwrap_or_default();
         let found: std::collections::BTreeSet<&str> = ops.iter().filter(|(p, _)| low.contains(p.as_str())).map(|(_, o)| o.as_str()).collect();
@@ -252,7 +366,7 @@ impl St {
                 let prog = format!("answer = {op}({})", nums.join(", "));
                 if let Some(p) = formal::Program::parse(&prog) {
                     if let (Some((v, sql)), Some((c, _))) = (crocmonster::sqlexec::execute(&p), p.eval()) { if v == c {
-                        st.route = "2 operation dictionary".into(); st.steps.push(format!("program: {prog}")); st.steps.push(format!("sql: {}", sql.lines().last().unwrap_or("").chars().take(160).collect::<String>()));
+                        st.route = if op == "next" { "2 operation dictionary: exact sequence fit".into() } else { "2 operation dictionary".into() }; st.steps.push(format!("program: {prog}")); st.steps.push(format!("sql: {}", sql.lines().last().unwrap_or("").chars().take(160).collect::<String>()));
                         let mut note = String::new();
                         if op == "primes" && (low.contains("zwischen") || low.contains("between")) { // endpoints: report the exclusive count too when it differs
                             let (a, b) = (calc::evaluate(&nums[0]).and_then(|x| x.integer()), calc::evaluate(&nums[1]).and_then(|x| x.integer()));
@@ -404,7 +518,7 @@ fn fmt_value(v: Q, sql: Option<&str>) -> String {
 }
 
 /// Definition/translation request -> (term, language of the term).
-const USAGE: &str = "crocmonster [serve|ask \"QUESTION\"|models|import-lexicon FILE] [--model FILE.gguf] [--data DIR] [--port 8098] [--bind 127.0.0.1]
+const USAGE: &str = "crocmonster [serve|ask \"QUESTION\"|models|levels|import-lexicon FILE] [--model FILE.gguf] [--data DIR] [--port 8098] [--bind 127.0.0.1]
   data dir (default $CROC_DATA, $XDG_DATA_HOME/crocmonster or ~/.local/share/crocmonster): cap/ capabilities, mem/ knowledge+memory,
   state/ inference states, models/ weights (the first *.gguf is used without --model), api.key (optional bearer key; or CROC_KEY)";
 
@@ -446,6 +560,22 @@ fn main() {
     if cmd == "models" { for m in models(&data) { println!("{}\t{:.1} GB", m.display(), std::fs::metadata(&m).map(|x| x.len() as f64 / 1e9).unwrap_or(0.0)); } return; }
     // explicit directories (CROC_CAPDIR, CROC_MEMDIR, CROC_STATEDIR) keep priority over the data dir
     for (k, d) in [("CROC_CAPDIR", "cap/capabilities"), ("CROC_MEMDIR", "mem"), ("CROC_STATEDIR", "state"), ("CROC_KBDIR", "knowledge")] { if std::env::var(k).is_err() { std::env::set_var(k, data.join(d)); } } // CAPDIR is a RustedDuck database file
+    if cmd == "levels" {
+        // CrocMoA knowledge hierarchy (CROCMOA §8): logical levels over the existing RustedDuck stores, not extra databases
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        let mut mem = Memory::open(&env("CROC_MEMDIR")).ok();
+        let mut c = |t: &str| mem.as_mut().map(|m| m.count(t)).unwrap_or(0);
+        let (fact, hist, lex, set, turn, answer, abbr, intent, imap) = (c("croc_fact"), c("croc_fact_hist"), c("croc_lex"), c("croc_set"), c("croc_turn"), c("croc_answer"), c("croc_lexicon"), c("croc_intent"), c("croc_intent_map"));
+        let dom = crocmonster::symbolic::Capabilities::open(env("CROC_CAPDIR")).map(|mut x| x.domains()).unwrap_or_default();
+        let d = |k: &str| dom.iter().filter(|(n, _)| n == k).map(|x| x.1).sum::<usize>();
+        let states = StateCache::open(env("CROC_STATEDIR")).map(|mut x| x.len()).unwrap_or(0);
+        println!("L4 executable capabilities   templates {} (cosmetic+reword keys incl.), candidates {}, intents {intent} rows, verified intent mappings {imap}", d("crocformal"), d("crocformal-cand"));
+        println!("L3 algebraic identities      symbolic formulas {} (exact polynomial fit runs per request: intent next)", dom.iter().filter(|(n, _)| !n.starts_with("crocformal")).map(|x| x.1).sum::<usize>());
+        println!("L2 semantic evidence         facts {fact} (+{hist} superseded), lexical relations {lex}, synonym sets {set}, answer memo {answer}, turns {turn}");
+        println!("L1 compressed context        context dictionary {abbr} rows (number, operation, abbreviation); documents segmented on demand (Knowledge::retrieve)");
+        println!("L0 active tokens and states  persisted inference states {states}");
+        return;
+    }
     if cmd == "import-lexicon" {
         let (Some(f), Ok(d)) = (a.get(2), std::env::var("CROC_MEMDIR")) else { eprintln!("crocmonster import-lexicon FILE [--source NAME]"); std::process::exit(2) };
         let text = std::fs::read_to_string(f).unwrap_or_else(|e| { eprintln!("{f}: {e}"); std::process::exit(2) });
@@ -480,7 +610,7 @@ fn main() {
     let tau = std::env::var("CROC_ADAPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.92);
     // L2 semantic evidence (CROCMOA §8): documents as paragraph segments with lexical addresses in one RustedDuck version store
     let kb = std::env::var("CROC_KBDIR").ok().filter(|_| router).and_then(|d| { let _ = std::fs::create_dir_all(&d); crocmonster::knowledge::Knowledge::open(&d).map_err(|e| eprintln!("knowledge store {d}: {e:?}")).ok() });
-    let mut s = St { bud: Budget::default(), memo: None, live: Live::default(), m, sv, mem, kb, sc, base, router, tau };
+    let mut s = St { rec: None, bud: Budget::default(), memo: None, live: Live::default(), m, sv, mem, kb, sc, base, router, tau };
     eprintln!("crocmonster: ready in {:.1} s (router {router})", t0.elapsed().as_secs_f64());
     if cmd == "ask" {
         let q = a.get(2).cloned().unwrap_or_default();
@@ -525,7 +655,7 @@ fn main() {
                 let (ans, src, st) = s.chat(&msgs, body["max_tokens"].as_u64().unwrap_or(1024) as usize);
                 let (wall, cpu) = (ts.elapsed().as_secs_f64(), cpu_s() - c0);
                 let foot = format!("\n\n---\n⏱ {wall:.1} s · {} Modellaufrufe · {} Eingabe-Token ausgewertet ({} wiederverwendet) · {} erzeugt · {}{}", st.calls, st.prompt, st.reused, st.generated, st.route, if src.is_empty() { String::new() } else { format!(" · {src}") });
-                let croc = json!({"route": st.route, "source": src, "model_calls": st.calls, "prompt_tokens": st.prompt, "reused_tokens": st.reused, "generated_tokens": st.generated,
+                let croc = json!({"route": st.route, "level": level_of(&st.route), "source": src, "model_calls": st.calls, "prompt_tokens": st.prompt, "reused_tokens": st.reused, "generated_tokens": st.generated,
                                   "prompt_ms": st.prompt_ms, "gen_ms": st.gen_ms, "wall_s": wall, "cpu_s": cpu, "peak_rss_mb": hwm_mb(), "steps": st.steps});
                 eprintln!("crocmonster: {croc}");
                 let content = format!("{ans}{foot}");
