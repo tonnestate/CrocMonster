@@ -554,7 +554,10 @@ impl ECache {
 }
 pub struct Engine { m: M, tb: Tabs, pub n_vocab: usize, base: usize, pub ec: Option<std::sync::Mutex<ECache>>, _pin: Vec<ABuf> }
 impl State {
-    pub fn new() -> State { State { pos: 0, conv: vec![vec![0f32; 3 * 8192]; NL], ssm: vec![vec![0f32; HV * SD * SD]; NL], k: vec![Vec::new(); NL / 4], v: vec![Vec::new(); NL / 4] } }
+    /// Hybrid-aware (TC-007): only the recurrent layers ((il+1)%4 != 0) carry conv/ssm state; attention layers keep only their
+    /// KV rows, so states, snapshots and persisted files skip 10 of 40 recurrent buffers (~22 MB per state, never read).
+    pub fn new() -> State { let rec = |il: usize, n: usize| if (il + 1) % 4 != 0 { vec![0f32; n] } else { Vec::new() };
+        State { pos: 0, conv: (0..NL).map(|il| rec(il, 3 * 8192)).collect(), ssm: (0..NL).map(|il| rec(il, HV * SD * SD)).collect(), k: vec![Vec::new(); NL / 4], v: vec![Vec::new(); NL / 4] } }
     /// rewind to n tokens: only possible to 0 (recurrent state), or keep as is
     pub fn reset(&mut self) { *self = State::new(); }
     /// TC-007: state as bytes for the persistent state cache: pos, then every conv/ssm/k/v vector as (u64 length, f32 LE values).

@@ -48,13 +48,13 @@ impl St {
     /// Instruction block state: in memory, else restored from a persisted file whose manifest (weights, tokenizer, exact
     /// tokens, binaries, context arguments, format) matches, else computed once and persisted (statecache.rs, RustedDuck).
     fn block(&mut self, toks: &[i32], st: &mut Stats) {
-        if self.m.snaps.iter().any(|(k, _)| k == toks) { return; }
+        if self.m.has_snap(toks) { return; }
         if let (Some(sc), Some((w, t, b, e))) = (self.sc.as_mut(), self.base.as_ref()) {
             let man = Manifest { weights: w.clone(), tokenizer: t.clone(), tokens: toks.iter().map(|&x| x as u32).collect(), backend: b.clone(), exec: e.clone(), format: "cm_state_seq_v1".into() };
             if let Ok(Some(en)) = sc.lookup(&man) {
                 if let Ok(bytes) = std::fs::read(std::path::Path::new(&std::env::var("CROC_STATEDIR").unwrap()).join(&en.file)) {
                     let t0 = std::time::Instant::now();
-                    if self.m.set_state(&bytes[8..], toks) { self.m.snaps.push((toks.to_vec(), bytes[8..].to_vec())); st.steps.push(format!("state restored from disk ({} tok, {:.0} ms)", toks.len(), t0.elapsed().as_secs_f64() * 1e3)); return; }
+                    if self.m.set_state(&bytes[8..], toks) { st.steps.push(format!("state restored from disk ({} tok, {:.0} ms)", toks.len(), t0.elapsed().as_secs_f64() * 1e3)); return; }
                 }
             }
             let t0 = std::time::Instant::now();
@@ -189,11 +189,13 @@ impl St {
         units.push(context::Unit::new("q", "question", &question));
         let units = context::split_long(units, 150, &count);
         let mut sys_ctx: Option<String> = None;
+        let mut doc = long; // the request carries a document or a long conversation: the answer is to be read, not reasoned
         let dict: Vec<context::Entry> = self.mem.as_mut().map(|m| m.lexicon("abbreviation")).unwrap_or_default().into_iter().map(|(p, c)| context::Entry { phrase: p, canon: c }).collect();
         let src_tok: usize = units.iter().map(|u| count(&u.text)).sum();
         if units.len() > 1 && src_tok > 400 {
             let (body, r) = context::compile(&question, units.clone(), &[], &dict, 400, &count);
             st.steps.push(format!("context compiled: {} -> {} tokens, {} units kept, {} duplicates, substitutions {:?} (-{} tok), fidelity {}", r.source_tokens, r.compiled_tokens, r.kept_units, r.dup_removed, r.substitutions, r.substitution_saved, r.fidelity_ok));
+            doc = true;
             if r.fidelity_ok { sys_ctx = Some(format!("Verdichteter Gesprächskontext (Quellen in eckigen Klammern):\n{body}")); }
         } else if units.len() > 1 { sys_ctx = Some(msgs[..msgs.len() - 1].iter().map(|(r, c)| format!("{r}: {c}")).collect::<Vec<_>>().join("\n")); }
         // 5 knowledge store
@@ -212,10 +214,29 @@ impl St {
             (format!("{a}\n\nQuelle: {}", srcs.join("; ")), how.to_string())
         };
         if !facts.is_empty() { st.route = "5 knowledge store".into(); return answer_with(self, &facts, st, "Wissensspeicher (RustedDuck) + Modell ohne Denken"); }
+        // 5 document: read the answer from the compiled context without reasoning; every number in the answer must occur in the
+        // supplied text (exact grounding check), else the bounded-reasoning route below runs with the same context
+        if let (true, Some(ctx)) = (doc, sys_ctx.clone()) {
+            self.live.status("Lese die Antwort aus dem Text …"); self.live.kind = Some("content");
+            let sys = format!("Beantworte die Frage knapp und nur anhand dieses Kontexts; nenne die Zahl oder Stelle wörtlich. Steht die Antwort nicht darin, sage das.\n{ctx}");
+            let (a, _) = self.ask(Some(&sys), false, &question, false, 160, None, st);
+            self.live.kind = None;
+            let digits = |t: &str| -> std::collections::BTreeSet<String> { formal::number_spans(t).into_iter().map(|(x, y)| t[x..y].chars().filter(|c| c.is_ascii_digit()).collect()).collect() };
+            let all: String = msgs.iter().map(|m| m.1.as_str()).collect::<Vec<_>>().join("\n");
+            let (got, have) = (digits(&a), digits(&all));
+            let missing: Vec<&String> = got.difference(&have).collect();
+            if !a.trim().is_empty() && missing.is_empty() {
+                st.route = "5 document".into(); st.steps.push(format!("grounded: {} number(s) of the answer occur in the text", got.len()));
+                return (a, "aus dem mitgegebenen Text gelesen (verdichteter Kontext, Modell ohne Denken, Zahlen im Text belegt)".into());
+            }
+            st.steps.push(format!("document answer not grounded (numbers {missing:?} not in the text)"));
+        }
         // 6 probe without reasoning; unsure -> structured retrieval; nothing found -> bounded reasoning
-        let (p, u) = self.ask(sys_ctx.as_deref(), false, &question, false, 64, None, st);
-        if u.conf >= self.tau && u.generated < 64 { st.route = "6 model without reasoning".into(); return (p, format!("Modell ohne Denken (Konfidenz {:.3} ≥ {})", u.conf, self.tau)); }
-        st.steps.push(format!("probe confidence {:.3} < {}", u.conf, self.tau));
+        if !doc { // a document answer was already tried without reasoning
+            let (p, u) = self.ask(sys_ctx.as_deref(), false, &question, false, 64, None, st);
+            if u.conf >= self.tau && u.generated < 64 { st.route = "6 model without reasoning".into(); return (p, format!("Modell ohne Denken (Konfidenz {:.3} ≥ {})", u.conf, self.tau)); }
+            st.steps.push(format!("probe confidence {:.3} < {}", u.conf, self.tau));
+        }
         let factual = ["wer ", "was ", "wann ", "wo ", "welche", "wie viele", "wie hoch", "wie groß", "who ", "what ", "when ", "where ", "which ", "how many", "how tall", "how big"].iter().any(|w| format!("{} ", q.to_lowercase()).contains(w));
         // the conversation itself is the evidence when there is one (a question about "my text" is not a web question)
         if factual && !kw.is_empty() && sys_ctx.is_none() {
@@ -267,27 +288,80 @@ fn dict_request(q: &str) -> Option<(String, String)> {
     None
 }
 
+const USAGE: &str = "crocmonster [serve|ask \"QUESTION\"|models] [--model FILE.gguf] [--data DIR] [--port 8098] [--bind 127.0.0.1]
+  data dir (default $CROC_DATA, $XDG_DATA_HOME/crocmonster or ~/.local/share/crocmonster): cap/ capabilities, mem/ knowledge+memory,
+  state/ inference states, models/ weights (the first *.gguf is used without --model), api.key (optional bearer key; or CROC_KEY)";
+
+/// Green-gradient gangster crocodile (ANSI 256 colours), printed when stderr is a terminal.
+fn banner() {
+    use std::io::IsTerminal;
+    const ART: [&str; 8] = [
+        r"            ▄▄▄▄▄▄▄▄▄▄▄",
+        r"        ▄███▀▀▀▀▀▀▀▀▀▀███▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄",
+        r"       ██  ▄▄▄▄▄▄ ▄▄▄▄▄▄   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀██▄",
+        r"       ██  ▀████▀▀▀████▀  ▲▲▲▲▲▲▲▲▲▲▲▲▲▲  ▀█▄",
+        r"        ▀█▄               ▼▼▼▼▼▼▼▼▼▼▼▼▼▼▄▄██▀",
+        r"          ▀▀██▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄██▀▀",
+        r"              o0o0o0o0o0o0o0o0o0o",
+        r"   C R O C M O N S T E R  ·  exact first, neural last",
+    ];
+    let col = [22, 28, 34, 40, 46, 82, 220, 118];
+    let tty = std::io::stderr().is_terminal();
+    for (l, c) in ART.iter().zip(col) { if tty { eprintln!("\x1b[1;38;5;{c}m{l}\x1b[0m"); } else { eprintln!("{l}"); } }
+}
+
+fn data_dir(a: &[String]) -> std::path::PathBuf {
+    if let Some(d) = flag(a, "--data").or_else(|| std::env::var("CROC_DATA").ok()) { return d.into(); }
+    let base = std::env::var("XDG_DATA_HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".local/share"));
+    base.join("crocmonster")
+}
+fn flag(a: &[String], f: &str) -> Option<String> { a.iter().position(|x| x == f).and_then(|i| a.get(i + 1).cloned()) }
+fn models(data: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut v: Vec<_> = std::fs::read_dir(data.join("models")).map(|r| r.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "gguf")).collect()).unwrap_or_default();
+    v.sort(); v
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let port = a.get(3).cloned().unwrap_or("8098".into());
+    if a.iter().any(|x| x == "-h" || x == "--help") { println!("{USAGE}"); return; }
+    let cmd = a.get(1).filter(|x| !x.starts_with("--")).cloned().unwrap_or("serve".into());
+    let data = data_dir(&a);
+    for d in ["cap", "mem", "state", "models"] { let _ = std::fs::create_dir_all(data.join(d)); }
+    if cmd == "models" { for m in models(&data) { println!("{}\t{:.1} GB", m.display(), std::fs::metadata(&m).map(|x| x.len() as f64 / 1e9).unwrap_or(0.0)); } return; }
+    // explicit directories (CROC_CAPDIR, CROC_MEMDIR, CROC_STATEDIR) keep priority over the data dir
+    for (k, d) in [("CROC_CAPDIR", "cap"), ("CROC_MEMDIR", "mem"), ("CROC_STATEDIR", "state")] { if std::env::var(k).is_err() { std::env::set_var(k, data.join(d)); } }
+    if std::env::var("CROC_KEY").is_err() { if let Ok(k) = std::fs::read_to_string(data.join("api.key")) { if !k.trim().is_empty() { std::env::set_var("CROC_KEY", k.trim()); } } }
+    let model = flag(&a, "--model").or_else(|| std::env::var("CROC_MODEL").ok()).or_else(|| models(&data).first().map(|p| p.display().to_string()));
+    let Some(model) = model else { eprintln!("no model: put a .gguf file into {}/models or pass --model FILE\n{USAGE}", data.display()); std::process::exit(2) };
+    if !std::path::Path::new(&model).is_file() { eprintln!("model file not found: {model}"); std::process::exit(2) }
+    let port = flag(&a, "--port").unwrap_or("8098".into());
+    let bind = flag(&a, "--bind").or_else(|| std::env::var("CROC_BIND").ok()).unwrap_or("127.0.0.1".into());
+    banner();
     let t0 = std::time::Instant::now();
-    let m = llm::Llm::load(&a[1], &a[2], 8192, 4, 256).expect("model");
-    eprintln!("crocmonster: model loaded in {:.1} s", t0.elapsed().as_secs_f64());
+    let m = llm::Llm::load("", &model, 8192, 4, 256).expect("model");
+    eprintln!("crocmonster: model {model} loaded in {:.1} s, data {}", t0.elapsed().as_secs_f64(), data.display());
     let router = std::env::var("CROC_ROUTER").map(|v| v != "0").unwrap_or(true);
     let sv = std::env::var("CROC_CAPDIR").ok().filter(|_| router).map(|d| Solver::open(&d).expect("CROC_CAPDIR"));
     let mem = std::env::var("CROC_MEMDIR").ok().filter(|_| router).map(|d| Memory::open(&d).expect("CROC_MEMDIR"));
     let mut sc = std::env::var("CROC_STATEDIR").ok().filter(|_| router).map(|d| { std::fs::create_dir_all(&d).ok(); StateCache::open(&d).expect("CROC_STATEDIR") });
     let base = sc.as_mut().map(|sc| {
-        let w = sc.weights_digest(std::path::Path::new(&a[2])).expect("weights digest");
+        let w = sc.weights_digest(std::path::Path::new(&model)).expect("weights digest");
         let mut h = blake3::Hasher::new(); for t in 0..m.n_vocab as i32 { h.update(&m.piece(t)); h.update(b"\0"); }
-        let mut b = blake3::Hasher::new(); for f in llm::backend_files(&a[1]).iter().map(String::as_str) { if let Ok(x) = std::fs::read(f) { b.update(&x); } }
+        let mut b = blake3::Hasher::new(); for f in llm::backend_files("").iter().map(String::as_str) { if let Ok(x) = std::fs::read(f) { b.update(&x); } }
         let exec = format!("backend={} n_ctx=8192 n_batch=256 threads=4 CROC_FA_TILE_MIN={} CROC_VDOT={}", llm::NAME, std::env::var("CROC_FA_TILE_MIN").unwrap_or_default(), std::env::var("CROC_VDOT").unwrap_or_default());
         (w, h.finalize().to_hex().to_string(), b.finalize().to_hex().to_string(), exec)
     });
     let tau = std::env::var("CROC_ADAPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.92);
     let mut s = St { live: Live::default(), m, sv, mem, sc, base, router, tau };
     eprintln!("crocmonster: ready in {:.1} s (router {router})", t0.elapsed().as_secs_f64());
-    let l = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+    if cmd == "ask" {
+        let q = a.get(2).cloned().unwrap_or_default();
+        let (ans, src, st) = s.chat(&[("user".into(), q)], 1024);
+        println!("{ans}\n\n[{} · {} · {} Modellaufrufe]", st.route, src, st.calls);
+        return;
+    }
+    let l = std::net::TcpListener::bind(format!("{bind}:{port}")).expect("bind");
+    eprintln!("crocmonster: listening on http://{bind}:{port}/");
     for c in l.incoming() {
         let Ok(mut c) = c else { continue };
         let mut r = BufReader::new(c.try_clone().unwrap());

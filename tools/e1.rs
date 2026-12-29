@@ -14,8 +14,12 @@ pub fn backend_files(_lib: &str) -> Vec<String> { std::env::current_exe().map(|p
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Use { pub prompt: usize, pub reused: usize, pub generated: usize, pub prompt_ms: f64, pub gen_ms: f64, pub conf: f64 }
 
+/// `snaps`: in-memory states at instruction-block boundaries (prefix sharing for a hybrid model: the recurrent layers cannot be
+/// cut back, so reuse needs a checkpoint at the shared prefix; Marmot/SGLang prefix attach, adapted). Kept as engine states,
+/// not bytes: a restore is one copy, not a parse; at most CROC_SNAPS (default 6), least recently used first out.
 pub struct Llm { e: engine::Engine, t: tok::Tok, st: engine::State, lg: Vec<f32>, eog: Vec<u32>, pieces: Vec<Vec<u8>>,
-                 pub n_vocab: usize, pub hist: Vec<i32>, pub snaps: Vec<(Vec<i32>, Vec<u8>)>, pub total: Use }
+                 pub n_vocab: usize, pub hist: Vec<i32>, pub snaps: Vec<(Vec<i32>, engine::State)>, pub total: Use,
+                 dfas: std::collections::HashMap<String, dense::DFA<Vec<u32>>> }
 
 impl Llm {
     /// `lib`, `n_ctx`, `batch` are ignored (llama reference arguments); threads come from the engine's own settings.
@@ -24,7 +28,7 @@ impl Llm {
         let eog = [t.eos].into_iter().chain(t.id("<|im_end|>")).chain(t.id("<|endoftext|>")).collect();
         let pieces: Vec<Vec<u8>> = (0..t.text.len() as u32).map(|i| t.decode(&[i])).collect();
         let e = engine::Engine::load(model);
-        Ok(Llm { n_vocab: e.n_vocab, e, t, st: engine::State::new(), lg: Vec::new(), eog, pieces, hist: Vec::new(), snaps: Vec::new(), total: Use::default() })
+        Ok(Llm { n_vocab: e.n_vocab, e, t, st: engine::State::new(), lg: Vec::new(), eog, pieces, hist: Vec::new(), snaps: Vec::new(), total: Use::default(), dfas: Default::default() })
     }
     pub fn encode(&self, s: &str) -> Vec<i32> { self.t.encode(s).into_iter().map(|x| x as i32).collect() }
     pub fn count(&self, s: &str) -> usize { self.t.encode(s).len() }
@@ -32,11 +36,19 @@ impl Llm {
     pub fn decode(&self, toks: &[i32]) -> String { String::from_utf8_lossy(&toks.iter().flat_map(|&t| self.piece(t)).collect::<Vec<u8>>()).into_owned() }
     pub fn is_eog(&self, t: i32) -> bool { self.eog.contains(&(t as u32)) }
     pub fn state(&self) -> Vec<u8> { self.st.to_bytes() }
+    /// Adopt a persisted state for `toks` and keep it as a snapshot.
     pub fn set_state(&mut self, b: &[u8], toks: &[i32]) -> bool {
         match engine::State::from_bytes(b) {
-            Some(s) if s.pos == toks.len() => { self.st = s; self.hist = toks.to_vec(); self.lg.clear(); true }
+            Some(s) if s.pos == toks.len() => { self.st = s; self.hist = toks.to_vec(); self.lg.clear(); self.snap(); true }
             _ => { self.st.reset(); self.hist.clear(); self.lg.clear(); false }
         }
+    }
+    pub fn has_snap(&mut self, toks: &[i32]) -> bool { self.snaps.iter().any(|(k, _)| k == toks) }
+    fn snap(&mut self) {
+        let cap = std::env::var("CROC_SNAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(6usize).max(1);
+        self.snaps.retain(|(k, _)| *k != self.hist);
+        if self.snaps.len() >= cap { self.snaps.remove(0); }
+        self.snaps.push((self.hist.clone(), self.st.clone()));
     }
     fn eval(&mut self, toks: &[i32]) {
         for ch in toks.chunks(64) { let c: Vec<u32> = ch.iter().map(|&x| x as u32).collect(); self.lg = self.e.eval(&c, &mut self.st, &mut |_, _, _| {}); }
@@ -51,7 +63,8 @@ impl Llm {
         let prefix = self.hist.len() < toks.len() && toks[..self.hist.len()] == self.hist[..];
         if !prefix {
             let best = self.snaps.iter().enumerate().filter(|(_, (k, _))| k.len() < toks.len() && toks[..k.len()] == k[..]).max_by_key(|(_, (k, _))| k.len()).map(|(i, _)| i);
-            match best { Some(i) => { let (k, s) = self.snaps[i].clone(); self.set_state(&s, &k); } None => { self.st.reset(); self.hist.clear(); } }
+            match best { Some(i) => { let e = self.snaps.remove(i); self.st.clone_from(&e.1); self.hist = e.0.clone(); self.snaps.push(e); } // most recently used last
+                         None => { self.st.reset(); self.hist.clear(); } }
         }
         u.reused = self.hist.len();
         let rest = toks[self.hist.len()..].to_vec();
@@ -64,17 +77,18 @@ impl Llm {
     }
     /// Keep the state after `toks` (an instruction block) for later reuse; returns the state bytes.
     pub fn keep(&mut self, toks: &[i32]) -> Result<Vec<u8>, String> {
-        if let Some((_, s)) = self.snaps.iter().find(|(k, _)| k == toks) { return Ok(s.clone()); }
+        if let Some((_, s)) = self.snaps.iter().find(|(k, _)| k == toks) { return Ok(s.to_bytes()); }
         if self.hist != toks { self.feed(toks)?; }
-        let s = self.state();
-        self.snaps.push((toks.to_vec(), s.clone()));
-        Ok(s)
+        self.snap();
+        Ok(self.state())
     }
     /// Greedy generation after `prompt`; `grammar` (regular expression, see PROGRAM_GRAMMAR) constrains every token, an
     /// end-of-generation token only where the text is complete; `stop(text)` ends early. Returns (text, use).
     pub fn generate(&mut self, prompt: &[i32], max: usize, grammar: Option<&str>, stop: &mut dyn FnMut(&str) -> bool) -> Result<(String, Use), String> {
         let mut u = self.feed(prompt)?;
-        let dfa = grammar.map(|g| dense::Builder::new().configure(dense::Config::new().match_kind(MatchKind::All)).build(g).map_err(|e| format!("grammar: {e}"))).transpose()?;
+        // compiled once per grammar and kept (the formalization runs it twice per request)
+        let dfa = match grammar { None => None, Some(g) => Some(match self.dfas.remove(g) { Some(d) => d,
+            None => dense::Builder::new().configure(dense::Config::new().match_kind(MatchKind::All)).build(g).map_err(|e| format!("grammar: {e}"))? }) };
         let mut ds: Option<StateID> = dfa.as_ref().map(|d| d.start_state(&start::Config::new().anchored(Anchored::Yes))).transpose().map_err(|e| format!("grammar start: {e}"))?;
         let t0 = Instant::now();
         let (mut out, mut lp) = (Vec::<i32>::new(), 0f64);
@@ -85,12 +99,15 @@ impl Llm {
             let pick = match (&dfa, ds) {
                 (None, _) => l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |a, (i, &v)| if v > a.1 { (i, v) } else { a }).0,
                 (Some(d), Some(s)) => {
-                    let mut order: Vec<usize> = (0..l.len()).collect();
-                    order.sort_unstable_by(|&a, &b| l[b].partial_cmp(&l[a]).unwrap_or(std::cmp::Ordering::Equal));
                     let done = d.is_match_state(d.next_eoi_state(s));
                     let walk = |t: usize| -> Option<StateID> { let p = self.pieces.get(t)?; if p.is_empty() { return None; }
                         let mut x = s; for &b in p { x = d.next_state(x, b); if d.is_dead_state(x) || d.is_quit_state(x) { return None; } } Some(x) };
-                    let Some((t, nx)) = order.into_iter().find_map(|t| if self.eog.contains(&(t as u32)) { done.then_some((t, s)) } else { walk(t).map(|x| (t, x)) }) else { break };
+                    let ok = |t: usize| if self.eog.contains(&(t as u32)) { done.then_some((t, s)) } else { walk(t).map(|x| (t, x)) };
+                    // the unconstrained argmax usually fits the grammar: sort the vocabulary only when it does not
+                    let best = l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |a, (i, &v)| if v > a.1 { (i, v) } else { a }).0;
+                    let Some((t, nx)) = ok(best).or_else(|| { let mut order: Vec<usize> = (0..l.len()).collect();
+                        order.sort_unstable_by(|&a, &b| l[b].partial_cmp(&l[a]).unwrap_or(std::cmp::Ordering::Equal));
+                        order.into_iter().find_map(ok) }) else { break };
                     ds = Some(nx); t
                 }
                 _ => break,
@@ -100,6 +117,7 @@ impl Llm {
             self.eval(&[pick as i32]);
             if stop(&self.decode(&out)) { break; }
         }
+        if let (Some(g), Some(d)) = (grammar, dfa) { self.dfas.insert(g.to_string(), d); }
         u.generated = out.len();
         u.conf = (lp / (out.len() + 1) as f64).exp();
         u.gen_ms = t0.elapsed().as_secs_f64() * 1e3;
