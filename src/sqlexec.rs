@@ -123,6 +123,13 @@ impl L<'_> {
                     let env = |n: &str| (n == "i").then(|| (at.clone(), "1".to_string()));
                     return lower_with(&e, &env, &|_| None).map(|x| x.0);
                 }
+                let ratio = v[0] != 0 && v[1] % v[0] == 0 && v.windows(2).all(|w| w[0].checked_mul(v[1] / v[0]) == Some(w[1]));
+                if !ratio {
+                    // minimal linear recurrence (calc::next_recurrence): sum of c_j * a_(n-j) over the common denominator, as SQL
+                    let ((c, den), _) = crate::calc::next_recurrence(&v)?;
+                    let e = format!("({}) / {den}", c.iter().enumerate().map(|(j, cj)| format!("({cj}) * ({})", v[v.len() - 1 - j])).collect::<Vec<_>>().join(" + "));
+                    return lower_with(&e, &|_| None, &|_| None).map(|x| x.0);
+                }
                 let t = next_term(&v)?; // constant ratio: last * r, as SQL
                 let r = t / v[v.len() - 1];
                 one(format!("({} * {r})", v[v.len() - 1]))

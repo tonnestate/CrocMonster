@@ -243,8 +243,31 @@ pub fn next_term(a: &[i128]) -> Option<i128> {
     if let Some(f) = next_formula(a) {
         return f.eval(&[a.len() as i64 + 1]).map(|x| x as i128);
     }
-    let r = (a[0] != 0 && a[1] % a[0] == 0).then(|| a[1] / a[0])?;
-    (a.windows(2).all(|w| w[0].checked_mul(r) == Some(w[1]))).then(|| a[a.len() - 1].checked_mul(r))?
+    let ratio = (a[0] != 0 && a[1] % a[0] == 0).then(|| a[1] / a[0]).filter(|&r| a.windows(2).all(|w| w[0].checked_mul(r) == Some(w[1])));
+    if let Some(r) = ratio { return a[a.len() - 1].checked_mul(r); }
+    next_recurrence(a).map(|x| x.1)
+}
+
+/// Minimal linear recurrence a_i = c_1 a_{i-1} + ... + c_r a_{i-r} (TC-007F item 3, rank reduction): the smallest r whose
+/// r x r Hankel system is nonsingular (RustedDuck's exact solver), fitted on the first 2r terms and confirmed on every
+/// further term; at least one term beyond the fit is required, so n >= 2r + 1 (the Hankel rank of the sequence, PNP-001
+/// STRUCTURAL:715: Hankel rank = size of the minimal linear representation). Returns (coefficients as numerators over a
+/// common denominator, next term); None if no r <= (n-1)/2 reproduces all terms or the next term is not an integer.
+pub fn next_recurrence(a: &[i128]) -> Option<((Vec<i128>, i128), i128)> {
+    let n = a.len();
+    for r in 1..=(n.saturating_sub(1)) / 2 {
+        let m: Vec<Vec<i128>> = (0..r).map(|i| (0..r).map(|j| a[r + i - 1 - j]).collect()).collect();
+        let rhs: Vec<i128> = (0..r).map(|i| a[r + i]).collect();
+        let mut work = 1 << 16;
+        let Some(x) = rustedduck::tensor::solve_exact_linear(&m, &rhs, &mut work) else { continue };
+        let pred = |i: usize, work: &mut usize| -> Option<(i128, i128)> { x.predict(&(0..r).map(|j| a[i - 1 - j]).collect::<Vec<_>>(), work) };
+        if (2 * r..n).all(|i| pred(i, &mut work).is_some_and(|(nu, de)| de != 0 && nu % de == 0 && nu / de == a[i])) {
+            let feats: Vec<i128> = (0..r).map(|j| a[n - 1 - j]).collect();
+            let (nu, de) = x.predict(&feats, &mut work)?;
+            return (de != 0 && nu % de == 0).then(|| ((x.numerators().to_vec(), x.denominator()), nu / de));
+        }
+    }
+    None
 }
 
 /// The polynomial formula behind next_term (index i = 1..n), if one reproduces all terms with fewer parameters than terms.
@@ -329,6 +352,18 @@ mod tests {
         assert_eq!(e("clock(hm(22, 45) + 150)"), Some(75));
         assert_eq!(e("primes(2.5, 7)"), None);
     }
+    #[test]
+    fn minimal_recurrence_by_hankel_rank() {
+        assert_eq!(super::next_term(&[1, 1, 2, 3, 5, 8]), Some(13));
+        assert_eq!(super::next_term(&[1, 3, 7, 15, 31]), Some(63));
+        assert_eq!(super::next_term(&[2, 1, 3, 4, 7, 11, 18]), Some(29)); // Lucas
+        assert_eq!(super::next_term(&[1, 2, 4, 8]), Some(16)); // ratio, unchanged
+        assert_eq!(super::next_term(&[1, 4, 9, 16]), Some(25)); // polynomial, unchanged
+        assert_eq!(super::next_term(&[1, 1, 2, 3, 5]), Some(8)); // order 2: fit on four terms, one check
+        assert_eq!(super::next_term(&[1, 1, 2, 3]), None, "four terms cannot confirm order 2");
+        assert_eq!(super::next_term(&[3, 1, 4, 1, 5, 9, 2]), None, "no short recurrence");
+    }
+
     #[test]
     fn min_max() {
         let env = |n: &str| match n { "a" => Some(Q { num: 125, den: 1 }), "b" => Some(Q { num: 96, den: 1 }), _ => None };

@@ -543,3 +543,17 @@ fn retrieve_returns_only_relevant_segments_of_the_document() {
     assert_eq!(k.retrieve("req.md", doc.as_bytes(), "travel budget euros year", 1).unwrap(), hits);
     assert_eq!(k.head().unwrap(), head);
 }
+
+#[test]
+fn retrieve_is_source_aware_when_other_documents_are_closer() {
+    // 40 segments of another document repeat the query words; the requested document has its answer in a segment that
+    // is farther from the query than all of them. A global top-4k search followed by filtering returned nothing here.
+    let dir = Dir::new("retrieve-src");
+    let mut k = Knowledge::open(&dir.0).unwrap();
+    let crowd: String = (0..40).map(|i| format!("travel budget euros year note {i}.\n\n")).collect();
+    k.retrieve("crowd.md", crowd.as_bytes(), "travel budget euros year", 1).unwrap();
+    let doc = "Opening words of the plan.\n\nOur yearly spending on journeys is 48500 in total.\n\nClosing remarks.\n\n";
+    let hits = k.retrieve("plan.md", doc.as_bytes(), "travel budget euros year", 2).unwrap();
+    assert_eq!(hits.len(), 2, "k segments of the requested document");
+    for h in &hits { assert_eq!(&doc.as_bytes()[h.0.clone()], h.1.as_slice()); }
+}

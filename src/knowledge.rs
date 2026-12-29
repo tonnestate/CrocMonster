@@ -461,12 +461,13 @@ impl Knowledge {
         }
         self.commit(batch, name)?;
         let view = self.view(&map.name)?.ok_or(Error::Corrupt)?;
-        // ponytail: over-fetch 4k and filter by source; a per-document map is the upgrade if the store holds many near documents
+        // Source-aware (TC-007G item 5): the document filter runs inside the nearest search, so the k nearest segments of
+        // this document are found however many segments of other documents lie closer (the former global 4k over-fetch
+        // followed by filtering returned fewer than k, or farther ones, in that case).
         let mut hits: Vec<(Range<usize>, Vec<u8>)> = view
-            .near(&atlas::lexical_point(query.as_bytes()), 4 * k)?
+            .near_in(&atlas::lexical_point(query.as_bytes()), k, &doc.revision.key)?
             .into_iter()
             .filter_map(|c| c.sources.iter().find(|o| o.document.key == doc.revision.key).map(|o| (o.bytes.clone(), c.content.to_vec())))
-            .take(k)
             .collect();
         hits.sort_by_key(|h| h.0.start);
         Ok(hits)
@@ -759,6 +760,20 @@ pub struct Candidate<'a> {
 impl<'a> View<'a> {
     /// Up to `k` nearest symbols. Segments count only while a current document
     /// contains them.
+    /// The `k` nearest segments that occur in document `doc` (the filter is applied during the search).
+    pub fn near_in(&self, point: &[f64], k: usize, doc: &ObjectKey) -> Result<Vec<Candidate<'a>>, Error> {
+        let hits = self.atlas.nearest_where(point, k, |r| {
+            Ok::<_, Error>(is_segment(&r.key) && self.graph.sources(&r.key)?.iter().any(|o| o.document.key == *doc))
+        })?;
+        let mut found = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let sources = self.graph.sources(&hit.revision.key)?;
+            let content = self.store.payload_by_digest(&hit.revision.digest).ok_or(Error::Corrupt)?;
+            found.push(Candidate { revision: hit.revision, distance: hit.distance, sources, content });
+        }
+        Ok(found)
+    }
+
     pub fn near(&self, point: &[f64], k: usize) -> Result<Vec<Candidate<'a>>, Error> {
         let hits = self.atlas.nearest_where(point, k, |r| {
             Ok::<_, Error>(!is_segment(&r.key) || self.graph.has_source(&r.key)?)

@@ -257,7 +257,7 @@ impl St {
         if let (Some(sc), Some((w, t, b, e))) = (self.sc.as_mut(), self.base.as_ref()) {
             let man = Manifest { weights: w.clone(), tokenizer: t.clone(), tokens: toks.iter().map(|&x| x as u32).collect(), backend: b.clone(), exec: e.clone(), format: "cm_state_seq_v1".into() };
             if let Ok(Some(en)) = sc.lookup(&man) {
-                if let Ok(bytes) = std::fs::read(std::path::Path::new(&std::env::var("CROC_STATEDIR").unwrap()).join(&en.file)) {
+                if let Ok(bytes) = sc.load(&en.file) {
                     let t0 = std::time::Instant::now();
                     if self.m.set_state(&bytes[8..], toks) { st.steps.push(format!("state restored from disk ({} tok, {:.0} ms)", toks.len(), t0.elapsed().as_secs_f64() * 1e3)); return; }
                 }
@@ -265,9 +265,17 @@ impl St {
             let t0 = std::time::Instant::now();
             if let Ok(s) = self.m.keep(toks) {
                 st.steps.push(format!("block computed ({} tok, {:.0} ms)", toks.len(), t0.elapsed().as_secs_f64() * 1e3));
-                let file = format!("cm-{}.state", &man.key()[..16]);
-                let mut data = STATE_HEADER.to_vec(); data.extend(&s);
-                if std::fs::write(std::path::Path::new(&std::env::var("CROC_STATEDIR").unwrap()).join(&file), &data).is_ok() { let _ = sc.record(&man, &file, ""); let _ = sc.prune(); }
+                let ms = t0.elapsed().as_millis() as u64;
+                // admission: a state cheaper to recompute than CROC_STATE_MIN_MS (default 1000 ms) is not persisted
+                let min_ms = std::env::var("CROC_STATE_MIN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000u64);
+                if ms >= min_ms {
+                    let file = format!("cm-{}.state", &man.key()[..16]);
+                    let mut data = STATE_HEADER.to_vec(); data.extend(&s);
+                    if let Ok(w) = sc.store(&file, &data) {
+                        st.steps.push(format!("state persisted as {} shared blocks, {} new ({:.1} of {:.1} MB written)", w.blocks, w.new_blocks, w.new_bytes as f64 / 1e6, w.total as f64 / 1e6));
+                        let _ = sc.record(&man, &file, &format!("ms={ms}")); let _ = sc.prune();
+                    }
+                } else { st.steps.push(format!("state not persisted ({ms} ms < {min_ms} ms to recompute)")); }
             }
         } else { let _ = self.m.keep(toks); }
     }
