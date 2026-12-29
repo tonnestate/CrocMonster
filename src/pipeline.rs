@@ -14,7 +14,9 @@ use crate::formal::{coverage, equivalent, instantiate, numbers, skeleton, templa
 use crate::symbolic::Capabilities;
 use std::collections::HashMap;
 
-pub const SYNTAX: &str = "Notation: eine Zeile pro Schritt, name = Ausdruck; Ausdrücke nur aus Zahlen, + - * / , Klammern und Namen früherer Zeilen; die letzte Zeile heißt answer = ... . Belegungen zählen: n = count[a,b,c]{one(a,b) or(a,!c) xor(b,c)=1} (one = genau eine wahr, or = mindestens eine, !x = nicht x, xor(..)=1 verschieden, =0 gleich). Rechne nicht selbst, schreibe nur das Programm.";
+/// Q13-23 backward check (FOBAR adapted): instruction for the masked-number task (used by examples/bw.rs and crocsrv)
+pub const BWEX: &str = "Im Text ist genau eine gegebene Zahl durch x ersetzt, und die Antwort auf die Frage ist bekannt. Bestimme x: schreibe die Rechnung der Aufgabe mit x als Gleichung und setze x = solve(linke Seite == rechte Seite); die letzte Zeile heißt answer = x. Beispiel: \"Ein Heft kostet x Euro, ein Stift 2 Euro. Tom kauft 4 Hefte und 5 Stifte. Wie viel zahlt Tom? Die Antwort ist 22.\" -> stifte = 5*2; x = solve(4*x + stifte == 22); answer = x";
+pub const SYNTAX: &str = "Notation: eine Zeile pro Schritt, name = Ausdruck; Ausdrücke nur aus Zahlen, + - * / , Klammern und Namen früherer Zeilen; die letzte Zeile heißt answer = ... . Belegungen zählen: n = count[a,b,c]{one(a,b) or(a,!c) xor(b,c)=1} (one = genau eine wahr, or = mindestens eine, !x = nicht x, xor(..)=1 verschieden, =0 gleich). Funktionen (Komma trennt Argumente): primes(a, b) = Anzahl Primzahlen von a bis b, gcd(a, b), lcm(a, b), digitsum(n) = Quersumme, median(a, b, ...), next(a1, a2, a3, ...) = nächstes Folgeglied, hm(h, m) = Uhrzeit in Minuten, clock(x) = Minuten als Uhrzeit. Rechne nicht selbst, schreibe nur das Programm.";
 pub const EX1: &str = "Beispiel: \"Ein Heft kostet 3 Euro, ein Stift 2 Euro. Tom kauft 4 Hefte und 5 Stifte.\" -> hefte = 4*3; stifte = 5*2; answer = hefte + stifte";
 pub const EX2: &str = "Lege zuerst jede gegebene Größe als eigenen Namen an, dann die Rechenschritte. Beispiel: \"Ein Zug fährt 2 Stunden mit 60 km/h und danach 3 Stunden mit 40 km/h.\" -> t1 = 2; v1 = 60; t2 = 3; v2 = 40; s1 = t1*v1; s2 = t2*v2; answer = s1 + s2";
 
@@ -50,6 +52,11 @@ pub struct Formalized {
     pub tpl: Option<String>,
     /// unit consistency (Q13-11); gates the opt-in tie-break
     pub units: crate::units::Verdict,
+    /// TC-006: the live program performs at least one operation (operator, function, count, solve); an echo such as
+    /// `answer = 1990` is a statement about the text, not a computation
+    pub ops: bool,
+    /// E1-59: the RustedDuck query that computed `value`
+    pub sql: Option<String>,
 }
 
 /// Dual acceptance: equal values, and F1 either uses every text number or both
@@ -65,17 +72,26 @@ pub fn formalize(text: &str, answer: &str) -> Formalized {
     for (u, t) in [("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("Ä", "Ae"), ("Ö", "Oe"), ("Ü", "Ue"), ("ß", "ss")] {
         a = a.replace(u, t);
     }
-    let p = Program::parse(&a);
-    let value = p.as_ref().and_then(|p| p.eval()).map(|(v, _)| v);
+    let mut p = Program::parse(&a);
+    // Q13-15 name repair (tested helper, adopted E1-59: the crocsrv engine misspells bindings, e.g. anzahl_monat after anzahl_monate);
+    // the repaired program is only a proposal and must pass the dual check like any other
+    if p.as_ref().and_then(|p| p.eval()).is_none() { if let Some(r) = crate::formal::repair_names(&a) { if let Some(q) = Program::parse(&r) { p = Some(q); } } }
+    // E1-59: the value comes from RustedDuck (sqlexec: one SQL query per program); calc.rs is only the cross-check, disagreement = no value
+    let rd = p.as_ref().and_then(crate::sqlexec::execute);
+    let value = match (&rd, p.as_ref().and_then(|p| p.eval()).map(|(v, _)| v)) { (Some((v, _)), Some(c)) if *v == c => Some(*v), _ => None };
+    let sql = rd.map(|(_, q)| q);
     let unused = p.as_ref().map(|p| coverage(text, p));
     let covered = unused.as_ref().is_some_and(|u| u.is_empty());
     let tpl = p.as_ref().and_then(|p| template(text, p));
     let units = p.as_ref().map_or(crate::units::Verdict::Unknown, |p| crate::units::check(text, p));
-    Formalized { value, covered, unused, tpl, units }
+    let ops = p.as_ref().is_some_and(|p| { let live = p.live(); p.stmts.iter().enumerate().any(|(k, (_, e))| live.contains(&k) && (e.contains(['+', '*', '/', '^', '(', '[']) || e.trim_start_matches('-').contains('-'))) });
+    Formalized { value, covered, unused, tpl, units, sql, ops }
 }
 
 pub struct Solver {
     pub cap: Capabilities,
+    /// E1-59 trace: the RustedDuck SQL that produced the last returned value
+    pub last_sql: Option<String>,
     // checked candidate templates per skeleton with the text numbers they came from, not yet confirmed by a second one
     pool: HashMap<String, Vec<(String, Vec<Q>)>>,
     /// Q13-5 tie-break (third formalization on disagreement). Off by default since Q13-8: F2 and F3 shared a
@@ -131,33 +147,52 @@ fn split_guards(payload: &str) -> (Vec<(usize, Q)>, &str) {
 
 impl Solver {
     pub fn open(dir: &str) -> Result<Self, String> {
-        Ok(Solver { cap: Capabilities::open(dir).map_err(|e| format!("{e:?}"))?, pool: HashMap::new(), tiebreak: std::env::var("CROC_F3").is_ok_and(|v| v == "1") })
+        Ok(Solver { last_sql: None, cap: Capabilities::open(dir).map_err(|e| format!("{e:?}"))?, pool: HashMap::new(), tiebreak: std::env::var("CROC_F3").is_ok_and(|v| v == "1") })
     }
 
     /// Stored capability only (no model call): the confirmed template of the task's skeleton, if its guards hold.
     pub fn lookup(&mut self, text: &str) -> Option<Q> {
+        self.last_sql = None;
         let nums = numbers(text);
         let (payload, _) = self.cap.get_text(&skeleton(text))?;
         let (guards, tpl) = split_guards(&payload);
         if !guards.iter().all(|(j, q)| nums.get(*j) == Some(q)) { return None; }
-        instantiate(tpl, text).and_then(|p| p.eval()).map(|(v, _)| v)
+        // E1-59: the stored template runs in RustedDuck as SQL; calc.rs cross-checks
+        let p = instantiate(tpl, text)?;
+        let (v, sql) = crate::sqlexec::execute(&p)?;
+        (p.eval().map(|x| x.0) == Some(v)).then(|| { self.last_sql = Some(sql); v })
     }
 
     pub fn answer(&mut self, text: &str, model: &mut dyn FnMut(&str) -> String) -> (Option<Q>, Source) {
+        self.answer_checked(text, model, &mut |_, _| true)
+    }
+
+    /// As `answer`, with an independent check before anything is accepted or stored (E1-58): `check(value, unused)` gets the
+    /// accepted value and the text numbers the formalizations leave unused; false = no answer, nothing stored, no candidate kept.
+    pub fn answer_checked(&mut self, text: &str, model: &mut dyn FnMut(&str) -> String, check: &mut dyn FnMut(Q, &[Q]) -> bool) -> (Option<Q>, Source) {
         let sk = skeleton(text);
         let nums = numbers(text);
         if let Some(v) = self.lookup(text) {
             return (Some(v), Source::Capability);
         }
-        let (x1, x2) = (formalize(text, &model(&prompt_f1(text))), formalize(text, &model(&prompt_f2(text))));
+        let x1 = formalize(text, &model(&prompt_f1(text)));
+        // E1-59: without a tie-break, a first formalization with no value can never be accepted; skip the second call
+        if x1.value.is_none() && !self.tiebreak { return (None, Source::Abstain { calls: 1 }); }
+        let x2 = formalize(text, &model(&prompt_f2(text)));
         let slots = nums.len();
+        // E1-59: a program that uses none of the text numbers is a model-asserted constant, not a computation; never accepted or learned
+        // TC-006: ... and performs an operation; units::check is an acceptance condition (audit correction 8): a unit-inconsistent program is never accepted
+        let computes = |x: &Formalized| x.ops && x.units != crate::units::Verdict::Inconsistent && x.unused.as_ref().is_some_and(|u| slots == 0 || u.len() < slots);
         // Q13-5: on disagreement a third formalization may complete an agreeing pair (same accepts() rule)
-        let dual = accepts(&x1, &x2);
+        let dual = accepts(&x1, &x2) && computes(&x1) && computes(&x2);
         let x3 = (!dual && self.tiebreak).then(|| formalize(text, &model(&prompt_f3(text))));
         let calls = if x3.is_some() { 3 } else { 2 };
         let value = if dual { x1.value } else {
-            x3.as_ref().and_then(|x3| [(&x1, x3), (x3, &x1), (&x2, x3), (x3, &x2)].into_iter().find(|(a, b)| accepts(a, b) && [a, b].iter().all(|x| x.units != crate::units::Verdict::Inconsistent)).and_then(|(a, _)| a.value))
+            x3.as_ref().and_then(|x3| [(&x1, x3), (x3, &x1), (&x2, x3), (x3, &x2)].into_iter().find(|(a, b)| accepts(a, b) && computes(a) && computes(b) && [a, b].iter().all(|x| x.units != crate::units::Verdict::Inconsistent)).and_then(|(a, _)| a.value))
         };
+        self.last_sql = value.and_then(|v| [Some(&x1), Some(&x2), x3.as_ref()].into_iter().flatten().find(|x| x.value == Some(v)).and_then(|x| x.sql.clone()));
+        let unused: Vec<Q> = x1.unused.iter().chain(x2.unused.iter()).flatten().cloned().collect();
+        if let Some(v) = value { if !check(v, &unused) { return (None, Source::Abstain { calls }); } }
         let ok = value.is_some();
         if !self.pool.contains_key(&sk) {
             let p = load_pool(&mut self.cap, &sk);
@@ -267,6 +302,17 @@ mod tests {
         assert_eq!((v.and_then(|q| q.integer()), src), (Some(363), Source::Capability));
         // n = 3 differs from the guarded value: no capability answer, the model is asked (here: abstains)
         let (v, src) = s.answer("Betrag 200 Euro, 3 Jahre, 10 Prozent.", &mut |_| String::new());
+        assert_eq!((v, src), (None, Source::Abstain { calls: 1 })); // E1-59: F2 skipped when F1 has no value
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn constant_answer_is_not_a_computation() {
+        // E1-59: both formalizations assert the value without using a text number (e.g. a count the notation cannot express)
+        let dir = std::env::temp_dir().join(format!("croc-pipeline-k-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Solver::open(dir.to_str().unwrap()).unwrap();
+        let (v, src) = s.answer("How many prime numbers are there between 10 and 30?", &mut |_| "answer = 6".to_string());
         assert_eq!((v, src), (None, Source::Abstain { calls: 2 }));
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -385,7 +385,7 @@ fn native(b: &B) -> Option<Option<Constraint>> {
 
 /// Conditions named before the count (`b1 = or(b,d)`, then `count[..]{b1 and ..}`) are inlined into
 /// the count body; names that are count variables are left alone. Three rounds cover nested names.
-fn inline_conditions(rest: &str, before: &[(String, String)]) -> String {
+pub(crate) fn inline_conditions(rest: &str, before: &[(String, String)]) -> String {
     let Some((vars_, body)) = rest.trim().strip_prefix('[').and_then(|r| r.split_once(']')) else { return rest.to_string() };
     let vars: Vec<&str> = vars_.split(',').map(str::trim).collect();
     let mut body = body.to_string();
@@ -437,7 +437,7 @@ fn solve(x: &str, eq: &str, env: &HashMap<String, Q>) -> Option<Q> {
     None
 }
 
-fn count(s: &str) -> Option<Q> {
+pub(crate) fn count(s: &str) -> Option<Q> {
     let s = s.trim();
     let (vars_, rest) = s.strip_prefix('[')?.split_once(']')?;
     let names: Vec<String> = vars_.split(',').map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect();
@@ -473,7 +473,7 @@ fn count(s: &str) -> Option<Q> {
 
 /// Numbers of a text, in order (decimal comma or point).
 /// The bracket part of a count primitive `count[..]{..}`; None for any other expression (also for a name `count`).
-fn count_body(e: &str) -> Option<&str> {
+pub(crate) fn count_body(e: &str) -> Option<&str> {
     e.trim().strip_prefix("count").filter(|r| r.trim_start().starts_with('['))
 }
 

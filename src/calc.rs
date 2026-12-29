@@ -147,6 +147,11 @@ fn factor(b: &[u8], i: &mut usize, depth: u32, env: Env) -> Option<Q> {
             if (name == "max" || name == "min") && b.get(*i) == Some(&b'(') {
                 return minmax(name == "max", b, i, depth, env);
             }
+            if FUNCS.contains(&name) && b.get(*i) == Some(&b'(') {
+                let args = split_args(b, i)?;
+                let vals: Option<Vec<Q>> = args.iter().map(|a| evaluate_with(a, env)).collect();
+                return func(name, &vals?);
+            }
             env(name)
         }
         _ => {
@@ -168,6 +173,86 @@ fn factor(b: &[u8], i: &mut usize, depth: u32, env: Env) -> Option<Q> {
             Q::new(num, den)
         }
     }
+}
+
+/// TC-006 vocabulary: integer and list functions with ',' as argument separator (never a decimal comma inside them).
+pub const FUNCS: [&str; 8] = ["gcd", "lcm", "primes", "digitsum", "median", "next", "hm", "clock"];
+
+/// Top-level argument texts of `(a, b, ...)` starting at `b[*i] == '('`; advances past the ')'.
+pub(crate) fn split_args(b: &[u8], i: &mut usize) -> Option<Vec<String>> {
+    let (mut d, mut out, mut cur) = (0i32, Vec::new(), Vec::new());
+    for k in *i..b.len() {
+        let c = b[k];
+        match c {
+            b'(' | b'[' => { d += 1; if d == 1 { continue; } }
+            b')' | b']' => { d -= 1; if d == 0 { out.push(String::from_utf8(cur).ok()?); *i = k + 1; return (!out.iter().any(|a: &String| a.is_empty())).then_some(out); } }
+            b',' if d == 1 => { out.push(String::from_utf8(std::mem::take(&mut cur)).ok()?); continue; }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    None
+}
+
+/// Upper bound for primes(a, b): b <= 10^7, b - a <= 10^6.
+pub const PRIME_MAX: i128 = 10_000_000;
+
+fn int_args(v: &[Q]) -> Option<Vec<i128>> { v.iter().map(|q| q.integer()).collect() }
+
+/// The value of one vocabulary function (exact; None outside its domain).
+pub fn func(name: &str, v: &[Q]) -> Option<Q> {
+    let z = |n: i128| Some(Q { num: n, den: 1 });
+    match name {
+        "gcd" | "lcm" if v.len() >= 2 => {
+            let a = int_args(v)?;
+            let mut acc = a[0].abs();
+            for &x in &a[1..] {
+                acc = if name == "gcd" { gcd(acc, x) } else { let g = gcd(acc, x); if g == 0 { 0 } else { (acc / g).checked_mul(x.abs())? } };
+            }
+            z(acc)
+        }
+        "primes" if v.len() == 2 => {
+            let a = int_args(v)?;
+            let (lo, hi) = (a[0].max(2), a[1]);
+            if hi > PRIME_MAX || hi - lo > 1_000_000 { return None; }
+            if hi < lo { return z(0); }
+            z((lo..=hi).filter(|&x| (2..).take_while(|d| d * d <= x).all(|d| x % d != 0)).count() as i128)
+        }
+        "digitsum" if v.len() == 1 => {
+            let mut n = v[0].integer()?.abs();
+            let mut s = 0;
+            while n > 0 { s += n % 10; n /= 10; }
+            z(s)
+        }
+        "median" if !v.is_empty() && v.len() <= 15 => {
+            let mut s = v.to_vec();
+            s.sort_by(|a, b| (a.num * b.den).cmp(&(b.num * a.den)));
+            let m = s.len() / 2;
+            if s.len() % 2 == 1 { Some(s[m]) } else { s[m - 1].add(s[m])?.mul(Q { num: 1, den: 2 }) }
+        }
+        "next" if v.len() >= 3 => next_term(&int_args(v)?).map(|n| Q { num: n, den: 1 }),
+        "hm" if v.len() == 2 => z(v[0].integer()?.checked_mul(60)?.checked_add(v[1].integer()?)?),
+        "clock" if v.len() == 1 => z(v[0].integer()?.rem_euclid(1440)),
+        _ => None,
+    }
+}
+
+/// Next term of an integer sequence: an exact polynomial fit in the index (symbolic::fit, degree <= 2) that reproduces
+/// every given term with fewer parameters than terms, else a constant integer ratio. None if neither holds.
+pub fn next_term(a: &[i128]) -> Option<i128> {
+    if let Some(f) = next_formula(a) {
+        return f.eval(&[a.len() as i64 + 1]).map(|x| x as i128);
+    }
+    let r = (a[0] != 0 && a[1] % a[0] == 0).then(|| a[1] / a[0])?;
+    (a.windows(2).all(|w| w[0].checked_mul(r) == Some(w[1]))).then(|| a[a.len() - 1].checked_mul(r))?
+}
+
+/// The polynomial formula behind next_term (index i = 1..n), if one reproduces all terms with fewer parameters than terms.
+pub fn next_formula(a: &[i128]) -> Option<crate::symbolic::Formula> {
+    let rows: Option<Vec<(Vec<i64>, i64)>> = a.iter().enumerate().map(|(k, &y)| Some((vec![k as i64 + 1], i64::try_from(y).ok()?))).collect();
+    let rows = rows?;
+    let (f, matched) = crate::symbolic::fit(&rows, 3.min(a.len() - 1))?;
+    (matched == a.len() && f.terms.len() < a.len()).then_some(f)
 }
 
 /// `max(a, b, ...)` / `min(a, b, ...)` with at least two arguments. ',' is also the decimal comma, so an argument list in
@@ -227,6 +312,22 @@ mod tests {
         let env = |n: &str| (n == "x1").then_some(Q { num: 7, den: 2 });
         assert_eq!(evaluate_with("2*x1 - 1", &env).unwrap().integer(), Some(6));
         assert_eq!(evaluate_with("y + 1", &env), None);
+    }
+    #[test]
+    fn vocabulary() {
+        let e = |s: &str| evaluate(s).and_then(|q| q.integer());
+        assert_eq!(e("primes(10, 30)"), Some(6));
+        assert_eq!(e("primes(1,10)"), Some(4));
+        assert_eq!(e("gcd(12, 18)"), Some(6));
+        assert_eq!(e("lcm(4, 6, 10)"), Some(60));
+        assert_eq!(e("digitsum(98765)"), Some(35));
+        assert_eq!(e("median(17, 4, 23, 9, 11)"), Some(11));
+        assert_eq!(evaluate("median(1, 2, 3, 4)"), Some(Q { num: 5, den: 2 }));
+        assert_eq!(e("next(2, 5, 10, 17)"), Some(26));
+        assert_eq!(e("next(3, 6, 12, 24)"), Some(48));
+        assert_eq!(e("next(1, 2, 4, 7, 11)"), Some(16));
+        assert_eq!(e("clock(hm(22, 45) + 150)"), Some(75));
+        assert_eq!(e("primes(2.5, 7)"), None);
     }
     #[test]
     fn min_max() {

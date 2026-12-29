@@ -5,11 +5,10 @@
 //! a program for x (solve() allowed); calc evaluates it exactly. pass iff x equals the masked number.
 //! Output rows: id cand mask_index masked_value bw_value pass; then "S id cand passed tried".
 use crocmonster::calc::evaluate;
-use crocmonster::pipeline::{formalize, SYNTAX};
+use crocmonster::pipeline::{formalize, BWEX, SYNTAX};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 
-const BWEX: &str = "Im Text ist genau eine gegebene Zahl durch x ersetzt, und die Antwort auf die Frage ist bekannt. Bestimme x: schreibe die Rechnung der Aufgabe mit x als Gleichung und setze x = solve(linke Seite == rechte Seite); die letzte Zeile heißt answer = x. Beispiel: \"Ein Heft kostet x Euro, ein Stift 2 Euro. Tom kauft 4 Hefte und 5 Stifte. Wie viel zahlt Tom? Die Antwort ist 22.\" -> stifte = 5*2; x = solve(4*x + stifte == 22); answer = x";
 
 fn server(addr: &str, system: &str, user: &str) -> String {
     let body = serde_json::json!({

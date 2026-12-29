@@ -25,7 +25,7 @@ pub enum Symbol {
 }
 
 pub(crate) const SEGMENT: &str = "croc:seg:";
-const DOCUMENT: &str = "croc:doc:";
+pub(crate) const DOCUMENT: &str = "croc:doc:";
 const MAX_SEGMENT: usize = 4096;
 
 impl Symbol {

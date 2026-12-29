@@ -1,0 +1,309 @@
+//! CrocMind (TC-006, 2026-12-29): one process = patched llama.cpp in-process (tools/llm.rs) + RustedDuck (capabilities,
+//! SQL execution, knowledge store, lexicon, conversation memory, persistent inference states) + one context compiler
+//! (context.rs, native CogC). Every chat request takes the cheapest applicable path and stops as soon as the answer is
+//! established:
+//!   1 verified capability (stored template, executed as RustedDuck SQL)       0 model calls
+//!   2 operation dictionary (canonical request -> program -> RustedDuck SQL)   0 model calls
+//!   3 formalization: the model writes two programs under a grammar, RustedDuck executes, dual check; no neural fallback
+//!   4 dictionary (lexicon/Wiktionary, stored with provenance)                0 model calls
+//!   5 knowledge store hit -> compiled context -> model without reasoning
+//!   6 model probe without reasoning; if unsure: structured web retrieval -> stored -> model with context; else bounded reasoning
+//! CROC_ROUTER=0 = baseline: the same engine answers every request directly with Qwen reasoning (max_tokens, default 1024).
+//!   crocmind <libcroc_llama.so> <model.gguf> [port=8098]   env: CROC_CAPDIR, CROC_MEMDIR, CROC_STATEDIR, CROC_KEY, CROC_ADAPT (τ=0.92)
+#[path = "../tools/llm.rs"] mod llm;
+#[path = "../tools/web.rs"] mod web;
+use crocmonster::{calc::Q, context, formal, memory::Memory, pipeline::{Solver, Source}, statecache::{Manifest, StateCache, STATE_HEADER}};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+
+const GRAMMAR: &str = r#"root ::= (stmt sep)* ans
+stmt ::= name ws "=" ws rhs
+ans ::= "answer" ws "=" ws rhs
+sep ::= ";" ws | "\n"
+rhs ::= [^;\n]+
+name ::= [a-z_] [a-z0-9_]*
+ws ::= " "?"#;
+
+#[derive(Default, Clone, Debug)]
+struct Stats { calls: usize, prompt: usize, reused: usize, generated: usize, prompt_ms: f64, gen_ms: f64, route: String, steps: Vec<String> }
+impl Stats {
+    fn add(&mut self, u: &llm::Use) { self.calls += 1; self.prompt += u.prompt; self.reused += u.reused; self.generated += u.generated; self.prompt_ms += u.prompt_ms; self.gen_ms += u.gen_ms; }
+}
+
+struct St { m: llm::Llm, sv: Option<Solver>, mem: Option<Memory>, sc: Option<StateCache>, base: Option<(String, String, String, String)>, router: bool, tau: f64 }
+
+fn cpu_s() -> f64 { std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| { let f: Vec<&str> = s.rsplit(')').next()?.split_whitespace().collect(); Some((f[11].parse::<f64>().ok()? + f[12].parse::<f64>().ok()?) / 100.0) }).unwrap_or(0.0) }
+fn hwm_mb() -> f64 { std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())).unwrap_or(0.0) / 1024.0 }
+fn cut(t: &str) -> String { t.rfind('?').map(|i| t[..=i].to_string()).unwrap_or_else(|| t.to_string()) }
+
+impl St {
+    /// Instruction block state: in memory, else restored from a persisted file whose manifest (weights, tokenizer, exact
+    /// tokens, binaries, context arguments, format) matches, else computed once and persisted (statecache.rs, RustedDuck).
+    fn block(&mut self, toks: &[i32], st: &mut Stats) {
+        if self.m.snaps.iter().any(|(k, _)| k == toks) { return; }
+        if let (Some(sc), Some((w, t, b, e))) = (self.sc.as_mut(), self.base.as_ref()) {
+            let man = Manifest { weights: w.clone(), tokenizer: t.clone(), tokens: toks.iter().map(|&x| x as u32).collect(), backend: b.clone(), exec: e.clone(), format: "cm_state_seq_v1".into() };
+            if let Ok(Some(en)) = sc.lookup(&man) {
+                if let Ok(bytes) = std::fs::read(std::path::Path::new(&std::env::var("CROC_STATEDIR").unwrap()).join(&en.file)) {
+                    let t0 = std::time::Instant::now();
+                    if self.m.set_state(&bytes[8..], toks) { self.m.snaps.push((toks.to_vec(), bytes[8..].to_vec())); st.steps.push(format!("state restored from disk ({} tok, {:.0} ms)", toks.len(), t0.elapsed().as_secs_f64() * 1e3)); return; }
+                }
+            }
+            let t0 = std::time::Instant::now();
+            if let Ok(s) = self.m.keep(toks) {
+                st.steps.push(format!("block computed ({} tok, {:.0} ms)", toks.len(), t0.elapsed().as_secs_f64() * 1e3));
+                let file = format!("cm-{}.state", &man.key()[..16]);
+                let mut data = STATE_HEADER.to_vec(); data.extend(&s);
+                if std::fs::write(std::path::Path::new(&std::env::var("CROC_STATEDIR").unwrap()).join(&file), &data).is_ok() { let _ = sc.record(&man, &file, ""); let _ = sc.prune(); }
+            }
+        } else { let _ = self.m.keep(toks); }
+    }
+    /// One model call: optional system block (state reused/persisted), user text, no reasoning unless `think`.
+    fn ask(&mut self, sys: Option<&str>, persist: bool, user: &str, think: bool, max: usize, grammar: Option<&str>, st: &mut Stats) -> (String, llm::Use) {
+        let mut toks = Vec::new();
+        if let Some(s) = sys { toks = self.m.encode(&format!("<|im_start|>system\n{s}<|im_end|>\n")); if persist { self.block(&toks, st); } }
+        toks.extend(self.m.encode(&format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n{}", if think { "<think>\n" } else { "<think>\n\n</think>\n\n" })));
+        let g = grammar.is_some();
+        let r = self.m.generate(&toks, max, grammar, &mut |t: &str| g && t.lines().last().is_some_and(|l| l.trim_start().starts_with("answer")) && (t.ends_with('\n') || t.ends_with(';')));
+        let (txt, u) = r.unwrap_or_default();
+        if g { eprintln!("crocmind-formal: {}", txt.replace('\n', " ⏎ ")); }
+        st.add(&u);
+        (txt.trim_end_matches([';', '\n']).to_string(), u)
+    }
+    /// Bounded reasoning: at most `budget` thinking tokens, then the reasoning is closed and the answer follows (≤ 192 tokens).
+    fn think(&mut self, user: &str, sys: Option<&str>, budget: usize, st: &mut Stats) -> String {
+        let (t1, _) = self.ask(sys, false, user, true, budget, None, st);
+        if let Some((_, a)) = t1.split_once("</think>") { if !a.trim().is_empty() { return a.trim().to_string(); } }
+        let mut toks = self.m.hist.clone();
+        if !t1.contains("</think>") { toks.extend(self.m.encode("\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n")); }
+        let (a, u) = self.m.generate(&toks, 192, None, &mut |_| false).unwrap_or_default();
+        st.add(&u);
+        a.trim().to_string()
+    }
+
+    fn chat(&mut self, msgs: &[(String, String)], max_tokens: usize) -> (String, String, Stats) {
+        let mut st = Stats::default();
+        let q = msgs.iter().rev().find(|m| m.0 == "user").map(|m| m.1.clone()).unwrap_or_default();
+        if !self.router {
+            st.route = "baseline: model with reasoning".into();
+            let prompt: String = msgs.iter().map(|(r, c)| format!("<|im_start|>{r}\n{c}<|im_end|>\n")).collect::<String>() + "<|im_start|>assistant\n<think>\n";
+            let toks = self.m.encode(&prompt);
+            let (t, u) = self.m.generate(&toks, max_tokens, None, &mut |_| false).unwrap_or_default();
+            st.add(&u);
+            let a = t.split_once("</think>").map(|x| x.1.trim().to_string()).unwrap_or_else(|| t.trim().to_string());
+            return (a, String::new(), st);
+        }
+        let conv = blake3::hash(msgs.iter().find(|m| m.0 == "user").map(|m| m.1.as_bytes()).unwrap_or(b"")).to_hex()[..16].to_string();
+        if let Some(mem) = self.mem.as_mut() { mem.add_turn(&conv, "user", &q); }
+        let (a, src) = self.route(msgs, &q, &mut st);
+        if let Some(mem) = self.mem.as_mut() { mem.add_turn(&conv, "assistant", &a); }
+        (a, src, st)
+    }
+
+    fn route(&mut self, msgs: &[(String, String)], q: &str, st: &mut Stats) -> (String, String) {
+        // canonical request: number words -> digits (lexicon), used by the deterministic routes
+        let lex_num = self.mem.as_mut().map(|m| m.lexicon("number")).unwrap_or_default();
+        let canon: String = q.split_inclusive(|c: char| c.is_whitespace() || ",.?!;:".contains(c)).map(|w| {
+            let core = w.trim_end_matches(|c: char| c.is_whitespace() || ",.?!;:".contains(c));
+            lex_num.iter().find(|(p, _)| *p == core.to_lowercase()).map(|(_, d)| format!("{d}{}", &w[core.len()..])).unwrap_or_else(|| w.to_string()) }).collect();
+        let task = cut(&canon);
+        let low = task.to_lowercase();
+        // 1 verified capability
+        if let Some(sv) = self.sv.as_mut() {
+            if task.chars().any(|c| c.is_ascii_digit()) { if let Some(v) = sv.lookup(&task) {
+                st.route = "1 capability".into(); st.steps.push(format!("sql: {}", sv.last_sql.clone().unwrap_or_default().chars().take(160).collect::<String>()));
+                return (fmt_value(v, sv.last_sql.as_deref()), "geprüfte gespeicherte Fähigkeit, berechnet in RustedDuck (SQL)".into()); } }
+        }
+        // 2 operation dictionary: one operation term, matching number of arguments, no further arithmetic in the request
+        let ops: Vec<(String, String)> = self.mem.as_mut().map(|m| m.lexicon("operation")).unwrap_or_default();
+        let found: std::collections::BTreeSet<&str> = ops.iter().filter(|(p, _)| low.contains(p.as_str())).map(|(_, o)| o.as_str()).collect();
+        let nums = formal::number_spans(&task).into_iter().map(|(a, b)| task[a..b].replace(',', ".")).collect::<Vec<_>>();
+        const MORE: [&str; 24] = ["plus", "minus", " mal ", "geteilt", "summe", "differenz", "produkt", "prozent", "%", "+", "*", "/", "doppelt", "hälfte", "dann", "danach", "times", "divided", " sum", "product", "twice", "half", " then", "addiert"];
+        let rest = ops.iter().fold(low.clone(), |t, (p, _)| t.replace(p.as_str(), " ")); // "quersumme" is not "summe"
+        if found.len() == 1 && !MORE.iter().any(|w| rest.contains(w)) && task.split_whitespace().count() <= 30 {
+            let op = *found.iter().next().unwrap();
+            let fits = match op { "primes" => nums.len() == 2, "digitsum" => nums.len() == 1, "next" => nums.len() >= 3, _ => nums.len() >= 2 };
+            if fits {
+                let prog = format!("answer = {op}({})", nums.join(", "));
+                if let Some(p) = formal::Program::parse(&prog) {
+                    if let (Some((v, sql)), Some((c, _))) = (crocmonster::sqlexec::execute(&p), p.eval()) { if v == c {
+                        st.route = "2 operation dictionary".into(); st.steps.push(format!("program: {prog}")); st.steps.push(format!("sql: {}", sql.lines().last().unwrap_or("").chars().take(160).collect::<String>()));
+                        let mut note = String::new();
+                        if op == "primes" && (low.contains("zwischen") || low.contains("between")) { // endpoints: report the exclusive count too when it differs
+                            let (a, b) = (calc::evaluate(&nums[0]).and_then(|x| x.integer()), calc::evaluate(&nums[1]).and_then(|x| x.integer()));
+                            if let (Some(a), Some(b)) = (a, b) { if let Some(e) = calc::func("primes", &[Q { num: a + 1, den: 1 }, Q { num: b - 1, den: 1 }]) { if e != v { note = format!(" (Grenzen eingeschlossen; ohne die Grenzen: {e})"); } } }
+                        }
+                        return (format!("{}{note}", fmt_value(v, Some(&sql))), format!("Operationswörterbuch → {prog} → RustedDuck (SQL)"));
+                    } }
+                }
+            }
+        }
+        // 3 formalization under a grammar when the request carries a computational signal
+        let words = ["wie viel", "wieviel", "how many", "how much", "berechne", "rechne", "calculate", "compute", "uhr", "minuten", "stunden", "durchschnitt", "average", "kostet", "cost"];
+        let signal = nums.len() >= 2 || !found.is_empty() || (nums.len() == 1 && (words.iter().any(|w| low.contains(w)) || MORE.iter().any(|w| low.contains(w))));
+        if signal && self.sv.is_some() {
+            let mut sv = self.sv.take().unwrap();
+            let (v, src) = sv.answer(&task, &mut |p| { let block = p.strip_prefix(task.as_str()).unwrap_or(p).trim_start().to_string(); let g = (std::env::var("CROC_GRAMMAR").as_deref() != Ok("0")).then_some(GRAMMAR); self.ask(Some(&block), true, &task, false, 160, g, st).0 });
+            let sql = sv.last_sql.clone();
+            self.sv = Some(sv);
+            match (v, &src) {
+                (Some(v), _) => { st.route = "3 formalization".into(); st.steps.push(format!("sql: {}", sql.clone().unwrap_or_default().lines().last().unwrap_or("").chars().take(160).collect::<String>()));
+                    return (fmt_value(v, sql.as_deref()), format!("zwei unabhängige Programme ({src:?}), ausgeführt in RustedDuck (SQL)")); }
+                (None, Source::Abstain { calls }) if *calls >= 2 => { st.route = "3 formalization: abstain".into();
+                    return ("Keine geprüfte Lösung: die Aufgabe ließ sich nicht in zwei übereinstimmende, in RustedDuck ausführbare Rechenprogramme übersetzen. Ich antworte deshalb nicht mit einer ungeprüften Zahl.".into(), format!("{src:?}")); }
+                _ => st.steps.push("no computing program: not a calculation".into()),
+            }
+        }
+        // 4 dictionary
+        if let Some((term, lang)) = dict_request(q) {
+            let name = format!("dict/{lang}/{}", term.to_lowercase());
+            let hit = self.mem.as_mut().and_then(|m| m.fact(&name));
+            let hit = hit.map(|f| (f.text, f.url, "Gedächtnis".to_string())).or_else(|| web::wiktionary(&term, &lang).map(|(t, u)| { if let Some(m) = self.mem.as_mut() { let _ = m.add_fact(&name, &t, "Wiktionary", &u, 365); } (t, u, "Wiktionary (abgerufen)".to_string()) }));
+            if let Some((t, u, how)) = hit { st.route = "4 dictionary".into(); st.steps.push(how.clone());
+                return (format!("**{term}** ({lang}):\n{t}\n\nQuelle: Wiktionary, {u}"), format!("Wörterbuch ({how})")); }
+        }
+        // context: conversation history + long inputs, compiled with the real tokenizer (CogC port) when they exceed the budget
+        let count = |s: &str| self.m.count(s);
+        let mut units: Vec<context::Unit> = Vec::new();
+        for (i, (r, c)) in msgs.iter().enumerate().take(msgs.len().saturating_sub(1)) { units.push(context::Unit::new(&format!("m{i}"), if r == "user" { "history" } else { "observation" }, c)); }
+        let long = count(q) > 600;
+        if long { for (i, p) in q.split("\n\n").enumerate() { units.push(context::Unit::new(&format!("p{i}"), "supporting", p)); } }
+        let question = if long { q.rsplit_once(['\n']).map(|x| x.1.to_string()).unwrap_or_else(|| q.to_string()) } else { q.to_string() };
+        units.push(context::Unit::new("q", "question", &question));
+        let mut sys_ctx: Option<String> = None;
+        let dict: Vec<context::Entry> = self.mem.as_mut().map(|m| m.lexicon("abbreviation")).unwrap_or_default().into_iter().map(|(p, c)| context::Entry { phrase: p, canon: c }).collect();
+        let src_tok: usize = units.iter().map(|u| count(&u.text)).sum();
+        if units.len() > 1 && src_tok > 400 {
+            let (body, r) = context::compile(&question, units.clone(), &[], &dict, 400, &count);
+            st.steps.push(format!("context compiled: {} -> {} tokens, {} units kept, {} duplicates, substitutions {:?} (-{} tok), fidelity {}", r.source_tokens, r.compiled_tokens, r.kept_units, r.dup_removed, r.substitutions, r.substitution_saved, r.fidelity_ok));
+            if r.fidelity_ok { sys_ctx = Some(format!("Verdichteter Gesprächskontext (Quellen in eckigen Klammern):\n{body}")); }
+        } else if units.len() > 1 { sys_ctx = Some(msgs[..msgs.len() - 1].iter().map(|(r, c)| format!("{r}: {c}")).collect::<Vec<_>>().join("\n")); }
+        // 5 knowledge store
+        let kw: Vec<String> = context::keywords(&question).into_iter().collect();
+        let facts = self.mem.as_mut().map(|m| m.search(&question, 3, 0.5)).unwrap_or_default();
+        let answer_with = |s: &mut St, facts: &[crocmonster::memory::Fact], st: &mut Stats, how: &str| -> (String, String) {
+            let mut us: Vec<context::Unit> = facts.iter().enumerate().map(|(i, f)| context::Unit::new(&format!("F{} {}", i + 1, f.source), "fact", &f.text)).collect();
+            us.push(context::Unit::new("q", "question", &question));
+            let (body, r) = context::compile(&question, us, &[], &dict, 500, &|x: &str| s.m.count(x));
+            st.steps.push(format!("facts compiled: {} -> {} tokens", r.source_tokens, r.compiled_tokens));
+            let sys = format!("Beantworte die Frage knapp und nur anhand dieser Fakten.{}\n{body}", sys_ctx.as_ref().map(|c| format!("\n{c}")).unwrap_or_default());
+            let (a, _) = s.ask(Some(&sys), false, &question, false, 160, None, st);
+            let srcs: Vec<String> = facts.iter().map(|f| format!("{} {}", f.source, f.url)).collect();
+            (format!("{a}\n\nQuelle: {}", srcs.join("; ")), how.to_string())
+        };
+        if !facts.is_empty() { st.route = "5 knowledge store".into(); return answer_with(self, &facts, st, "Wissensspeicher (RustedDuck) + Modell ohne Denken"); }
+        // 6 probe without reasoning; unsure -> structured retrieval; nothing found -> bounded reasoning
+        let (p, u) = self.ask(sys_ctx.as_deref(), false, &question, false, 64, None, st);
+        if u.conf >= self.tau && u.generated < 64 { st.route = "6 model without reasoning".into(); return (p, format!("Modell ohne Denken (Konfidenz {:.3} ≥ {})", u.conf, self.tau)); }
+        st.steps.push(format!("probe confidence {:.3} < {}", u.conf, self.tau));
+        let factual = ["wer ", "was ", "wann ", "wo ", "welche", "wie viele", "wie hoch", "wie groß", "who ", "what ", "when ", "where ", "which ", "how many", "how tall", "how big"].iter().any(|w| format!("{} ", q.to_lowercase()).contains(w));
+        // the conversation itself is the evidence when there is one (a question about "my text" is not a web question)
+        if factual && !kw.is_empty() && sys_ctx.is_none() {
+            let lq = format!(" {} ", q.to_lowercase());
+            let lang = if q.contains(['ä', 'ö', 'ü', 'ß', 'Ä', 'Ö', 'Ü']) || [" der ", " die ", " das ", " und ", " ist ", " hat ", " welche", " wie ", " wer ", " was ", " wann ", " wo ", " ein", " von "].iter().any(|w| lq.contains(w)) { "de" } else { "en" };
+            if let Some((title, text, url)) = web::wikipedia(&kw.join(" "), lang) {
+                let name = format!("wiki/{lang}/{title}");
+                if let Some(m) = self.mem.as_mut() { let _ = m.add_fact(&name, &text, "Wikipedia", &url, 30); }
+                let f = crocmonster::memory::Fact { name, text, source: "Wikipedia".into(), url, fetched: 0, score: 1.0 };
+                st.route = "6 web retrieval".into();
+                return answer_with(self, &[f], st, "Wikipedia (abgerufen, gespeichert) + Modell ohne Denken");
+            }
+        }
+        st.route = "6 bounded reasoning".into();
+        (self.think(&question, sys_ctx.as_deref(), 384, st), "Modell mit begrenztem Denken (384 Token)".into())
+    }
+}
+
+use crocmonster::calc;
+/// Exact value for display; a program that ends in clock() is shown as a time of day.
+fn fmt_value(v: Q, sql: Option<&str>) -> String {
+    if sql.is_some_and(|s| s.contains("% 1440) + 1440) % 1440")) { if let Some(m) = v.integer() { return format!("**{:02}:{:02} Uhr**", m / 60, m % 60); } }
+    if v.den == 1 { return format!("**{}**", v.num); }
+    let (mut d, mut k) = (v.den, 0u32);
+    while d % 10 == 0 || d % 2 == 0 || d % 5 == 0 { if d % 10 == 0 { d /= 10 } else if d % 2 == 0 { d /= 2 } else { d /= 5 } k += 1; }
+    if d == 1 && k <= 18 { // terminating decimal: exact digits
+        let scale = 10i128.pow(k); let n = v.num * (scale / v.den);
+        let s = format!("{}{}.{:0w$}", if n < 0 { "-" } else { "" }, n.abs() / scale, n.abs() % scale, w = k as usize);
+        let s = s.trim_end_matches('0').trim_end_matches('.').replace('.', ",");
+        return format!("**{s}**");
+    }
+    format!("**{v}** (≈ {:.4})", v.num as f64 / v.den as f64)
+}
+
+/// Definition/translation request -> (term, language of the term).
+fn dict_request(q: &str) -> Option<(String, String)> {
+    let l = q.trim().to_lowercase();
+    let pats: [(&str, &str); 10] = [("was bedeutet das wort ", "de"), ("was bedeutet ", "de"), ("was heißt ", "de"), ("übersetze ", "de"), ("wie sagt man ", "de"), ("bedeutung von ", "de"),
+                                    ("what does the word ", "en"), ("what does ", "en"), ("meaning of ", "en"), ("define ", "en")];
+    for (p, lang) in pats {
+        if let Some(i) = l.find(p) {
+            let rest = &q.trim()[i + p.len()..];
+            let stop = [" auf ", " ins ", " in ", " mean", "?", "!", "."];
+            let end = stop.iter().filter_map(|s| rest.to_lowercase().find(s)).min().unwrap_or(rest.len());
+            let term = rest[..end].trim().trim_matches(['"', '\'', '„', '“', '»', '«']).to_string();
+            if !term.is_empty() && term.split_whitespace().count() <= 3 && !term.chars().any(|c| c.is_ascii_digit()) { return Some((term, lang.into())); }
+        }
+    }
+    None
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let port = a.get(3).cloned().unwrap_or("8098".into());
+    let t0 = std::time::Instant::now();
+    let m = llm::Llm::load(&a[1], &a[2], 8192, 4, 256).expect("model");
+    eprintln!("crocmind: model loaded in {:.1} s", t0.elapsed().as_secs_f64());
+    let router = std::env::var("CROC_ROUTER").map(|v| v != "0").unwrap_or(true);
+    let sv = std::env::var("CROC_CAPDIR").ok().filter(|_| router).map(|d| Solver::open(&d).expect("CROC_CAPDIR"));
+    let mem = std::env::var("CROC_MEMDIR").ok().filter(|_| router).map(|d| Memory::open(&d).expect("CROC_MEMDIR"));
+    let mut sc = std::env::var("CROC_STATEDIR").ok().filter(|_| router).map(|d| { std::fs::create_dir_all(&d).ok(); StateCache::open(&d).expect("CROC_STATEDIR") });
+    let base = sc.as_mut().map(|sc| {
+        let w = sc.weights_digest(std::path::Path::new(&a[2])).expect("weights digest");
+        let mut h = blake3::Hasher::new(); for t in 0..m.n_vocab as i32 { h.update(&m.piece(t)); h.update(b"\0"); }
+        let mut b = blake3::Hasher::new(); for f in [a[1].as_str(), "/root/q4/ext/bitnet-croc/build-croc/bin/libllama.so", "/root/q4/ext/bitnet-croc/build-croc/bin/libggml-cpu.so", &std::env::var("LD_PRELOAD").unwrap_or_default()] { if let Ok(x) = std::fs::read(f) { b.update(&x); } }
+        let exec = format!("n_ctx=8192 n_batch=256 threads=4 CROC_FA_TILE_MIN={} CROC_VDOT={}", std::env::var("CROC_FA_TILE_MIN").unwrap_or_default(), std::env::var("CROC_VDOT").unwrap_or_default());
+        (w, h.finalize().to_hex().to_string(), b.finalize().to_hex().to_string(), exec)
+    });
+    let tau = std::env::var("CROC_ADAPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.92);
+    let mut s = St { m, sv, mem, sc, base, router, tau };
+    eprintln!("crocmind: ready in {:.1} s (router {router})", t0.elapsed().as_secs_f64());
+    let l = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+    for c in l.incoming() {
+        let Ok(mut c) = c else { continue };
+        let mut r = BufReader::new(c.try_clone().unwrap());
+        let mut line = String::new(); if r.read_line(&mut line).is_err() { continue; }
+        let path = line.split(' ').nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
+        let (mut len, mut auth) = (0usize, String::new());
+        loop { let mut h = String::new(); if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" { break; }
+               let hl = h.to_ascii_lowercase(); if let Some(v) = hl.strip_prefix("content-length:") { len = v.trim().parse().unwrap_or(0); }
+               if hl.starts_with("authorization:") { auth = h[14..].trim().trim_start_matches("Bearer ").trim().to_string(); } }
+        if let Ok(k) = std::env::var("CROC_KEY") { if path != "/health" && auth != k { let _ = write!(c, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); continue; } }
+        let mut b = vec![0u8; len]; let _ = r.read_exact(&mut b);
+        let body: Value = serde_json::from_slice(&b).unwrap_or(json!({}));
+        let out = match path.as_str() {
+            "/health" => json!({"status": "ok"}),
+            "/tokenize" => json!({"tokens": s.m.encode(body["content"].as_str().unwrap_or(""))}),
+            "/v1/chat/completions" => {
+                let msgs: Vec<(String, String)> = body["messages"].as_array().cloned().unwrap_or_default().iter().map(|m| (m["role"].as_str().unwrap_or("user").to_string(), m["content"].as_str().unwrap_or("").to_string())).collect();
+                let (ts, c0) = (std::time::Instant::now(), cpu_s());
+                let (ans, src, st) = s.chat(&msgs, body["max_tokens"].as_u64().unwrap_or(1024) as usize);
+                let (wall, cpu) = (ts.elapsed().as_secs_f64(), cpu_s() - c0);
+                let foot = format!("\n\n---\n⏱ {wall:.1} s · {} Modellaufrufe · {} Eingabe-Token ausgewertet ({} wiederverwendet) · {} erzeugt · {}{}", st.calls, st.prompt, st.reused, st.generated, st.route, if src.is_empty() { String::new() } else { format!(" · {src}") });
+                let croc = json!({"route": st.route, "source": src, "model_calls": st.calls, "prompt_tokens": st.prompt, "reused_tokens": st.reused, "generated_tokens": st.generated,
+                                  "prompt_ms": st.prompt_ms, "gen_ms": st.gen_ms, "wall_s": wall, "cpu_s": cpu, "peak_rss_mb": hwm_mb(), "steps": st.steps});
+                eprintln!("crocmind: {croc}");
+                let content = format!("{ans}{foot}");
+                if body["stream"].as_bool().unwrap_or(false) {
+                    let ev = json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": null}]});
+                    let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {ev}\n\ndata: {}\n\ndata: [DONE]\n\n", json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}));
+                    continue;
+                }
+                json!({"object": "chat.completion", "model": "crocmind", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
+                       "usage": {"prompt_tokens": st.prompt + st.reused, "completion_tokens": st.generated}, "answer": ans, "croc": croc})
+            }
+            _ => json!({"error": "not found"}),
+        };
+        let o = out.to_string();
+        let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{o}", o.len());
+    }
+}
