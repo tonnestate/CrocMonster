@@ -48,9 +48,10 @@ pub struct Utterance {
     pub subs: Vec<(String, String)>,
 }
 
-const POLITE: [&str; 9] = ["bitte", "mal", "doch", "eigentlich", "einmal", "gerne", "gern", "please", "kindly"];
+// "mal" is not dropped: between numbers it is multiplication ("3 mal 4"); "sag mal" is a lead
+const POLITE: [&str; 8] = ["bitte", "doch", "eigentlich", "einmal", "gerne", "gern", "please", "kindly"];
 const ARTICLES: [&str; 10] = ["der", "die", "das", "den", "dem", "des", "the", "a", "an", "es"];
-const LEADS: [&str; 18] = ["sagen", "sag", "sage", "weißt du", "kannst du mir", "kannst du", "könntest du mir", "könntest du", "sag mir", "sage mir", "nenne mir", "ich möchte wissen",
+const LEADS: [&str; 19] = ["sag mal", "sagen", "sag", "sage", "weißt du", "kannst du mir", "kannst du", "könntest du mir", "könntest du", "sag mir", "sage mir", "nenne mir", "ich möchte wissen",
     "can you tell me", "could you tell me", "can you", "could you", "tell me", "i would like to know"];
 /// Optional verb prefix allowed before every grammar pattern.
 const VERB: &str = "((berechne|bestimme|ermittle|finde|zähle|rechne|was ist|was sind|wie viel ist|wie viel sind|wieviel ist|wieviel sind|calculate|compute|find|count|what is|what are|how much is) )?";
@@ -68,16 +69,23 @@ pub fn normalize(text: &str, vocab: &HashSet<String>, syn: &mut dyn FnMut(&str) 
     let mut w: Vec<String> = s.split_whitespace().filter(|x| !POLITE.contains(x)).map(str::to_string).collect();
     loop {
         let j = w.join(" ");
-        let Some(l) = LEADS.iter().find(|l| j == **l || j.starts_with(&format!("{l} "))) else { break };
+        let Some(l) = LEADS.iter().filter(|l| j == **l || j.starts_with(&format!("{l} "))).max_by_key(|l| l.len()) else { break };
         w.drain(..l.split(' ').count());
     }
     let w: Vec<String> = w.into_iter().filter(|x| !ARTICLES.contains(&x.as_str())).collect();
     let raw = w.join(" ");
     let mut subs = Vec::new();
     let w: Vec<String> = w.into_iter().map(|x| {
-        if vocab.contains(&x) || x == "#" || x.chars().count() < 4 { return x; }
-        let s: Vec<String> = syn(&x).into_iter().map(|y| y.to_lowercase()).filter(|y| vocab.contains(y)).collect::<HashSet<_>>().into_iter().collect();
-        if s.len() == 1 { subs.push((x, s[0].clone())); s[0].clone() } else { x }
+        // grammar words and their inflections (a grammar word is a prefix: "primzahl" -> "primzahlen") stay as they are
+        if x == "#" || x.chars().count() < 4 || vocab.iter().any(|v| x.starts_with(v.as_str())) { return x; }
+        // imperative "errechne" is listed as infinitive "errechnen"; a grammar verb "berechne" matches "berechnen"
+        let s: Vec<String> = syn(&x).into_iter().chain(syn(&format!("{x}n"))).map(|y| y.to_lowercase())
+            .filter_map(|y| if vocab.contains(&y) { Some(y) } else { y.strip_suffix('n').filter(|z| vocab.contains(*z)).map(str::to_string) })
+            .collect::<HashSet<_>>().into_iter().collect();
+        // several grammar words are fine when all of them are interchangeable command verbs (one grammar class)
+        let verbs = || VERB.split(|c: char| !c.is_alphanumeric());
+        let pick = if s.len() == 1 { s.first().cloned() } else if !s.is_empty() && s.iter().all(|y| verbs().any(|v| v == y)) { s.iter().min().cloned() } else { None };
+        match pick { Some(p) => { subs.push((x, p.clone())); p } None => x }
     }).collect();
     Utterance { form: w.join(" "), raw, nums, subs }
 }
@@ -90,7 +98,7 @@ impl Recognizer {
     pub fn new(rows: Vec<Row>) -> Result<Self, String> {
         let pats: Vec<String> = rows.iter().map(|r| if r.kind == "prefix" {
             format!("^(?:{}) [^#]+$", r.pattern.split('|').map(escape).collect::<Vec<_>>().join("|"))
-        } else { format!("^{VERB}(?:{})$", r.pattern.replace('#', "\\#")) }).collect();
+        } else { format!("^{VERB}(?:{})( aus)?$", r.pattern.replace('#', "\\#")) }).collect();
         let dfa = dense::Builder::new()
             .configure(dense::Config::new().match_kind(MatchKind::All).minimize(true))
             .build_many(&pats).map_err(|e| e.to_string())?;
@@ -190,6 +198,7 @@ pub fn seed() -> Vec<Row> {
         r("percent_of", "grammar", "# (%|prozent|percent) (von|of) #", "program:answer = $0 / 100 * $1", "args 2 2", 3, "15 Prozent von 80"),
         r("next", "grammar", &format!("(welche zahl folgt|welche zahl kommt als nächstes|was folgt|was kommt als nächstes|wie geht folge weiter|nächste zahl|next number|what comes next|what is next number)( in| nach| auf| of| after)?( folge| reihe| sequence)? #{list}({list})+"), "program:answer = next($*)", "args 3 *; int *; max * 1000000000000", 3, "Welche Zahl folgt: 2, 4, 6, 8?"),
         r("next", "grammar", &format!("#{list}({list})+ (welche zahl folgt|was folgt|was kommt als nächstes|what comes next)"), "program:answer = next($*)", "args 3 *; int *; max * 1000000000000", 3, ""),
+        r("percent_ratio", "grammar", "(wie viel|wieviel|wie viele) prozent (sind|ist|macht|machen) # (von|an) #|# von # in prozent|what percent(age)? (is|of) # (of|is) #", "program:answer = $0 / $1 * 100", "args 2 2; nonzero $1", 3, "Wie viel Prozent sind 15 von 60?"),
         r("knowledge", "prefix", "wer war|wer ist|wer waren|wer sind|was ist|was sind|was war|who was|who is|who were|what is|what are|what was", "fact", "", 1, ""),
         r("remember", "prefix", "merke dir|merke dir dass|merk dir|merk dir dass|notiere|notiere dass|remember|remember that|note that", "remember", "", 2, ""),
         r("recall", "prefix", "was weißt du über|was weißt du zu|was hast du über|what do you know about|what did i tell you about", "recall", "", 2, ""),
@@ -217,6 +226,10 @@ mod tests {
         assert!(matches!(name(&r, "Kalkuliere die Quersumme von 4711"), Outcome::Unique(ref n, _, _) if n == "digitsum"));
         assert!(matches!(name(&r, "Was ist der ggT von 12, 18 und 30?"), Outcome::Unique(ref n, _, _) if n == "gcd"));
         assert!(matches!(name(&r, "Wie viel sind 15 Prozent von 80?"), Outcome::Unique(ref n, _, _) if n == "percent_of"));
+        assert!(matches!(name(&r, "Wie viel Prozent sind 15 von 60?"), Outcome::Unique(ref n, _, _) if n == "percent_ratio"));
+        assert!(matches!(name(&r, "Rechne bitte 144 geteilt durch 12 aus"), Outcome::Unique(ref n, _, _) if n == "div"));
+        assert!(matches!(name(&r, "Was ist 3 mal 4?"), Outcome::Unique(ref n, _, _) if n == "mul"));
+        assert!(matches!(name(&r, "Sag mal, was ist 3 mal 4?"), Outcome::Unique(ref n, _, _) if n == "mul"));
         assert!(matches!(name(&r, "Wer war Ada Lovelace?"), Outcome::Unique(ref n, _, _) if n == "knowledge"));
     }
 

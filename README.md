@@ -23,6 +23,10 @@ crocmonster import-lexicon openthesaurus.txt --source openthesaurus   # optional
 crocmonster models               # weights found in <data>/models
 ```
 
+Requests are first matched against native intents (`src/intent.rs`): grammar patterns compiled into one DFA, typed
+slots, explicit parameter contracts, a question back when a request is ambiguous; the matched capability runs exactly in
+RustedDuck. `crocmonster levels` shows what each knowledge level (L0–L4) holds.
+
 The model is optional and loads on its first neural use (`CROC_PRELOAD=1` loads it at start). Dictionary questions
 (synonym, antonym, definition, translation, plural, declension, tense) are answered from local lexical tables; a missing
 word is fetched once from Wiktionary and stored with its source.

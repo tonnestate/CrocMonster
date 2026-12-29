@@ -102,13 +102,16 @@ impl St {
         let rec = self.rec.as_ref()?;
         let prev = msgs.iter().rev().filter(|m| m.0 == "user").nth(1).map(|m| m.1.clone());
         let (u, pu) = {
-            let mut syn = |w: &str| mem.lex(w, "syn").into_iter().map(|x| x.0).collect::<Vec<_>>();
+            // a synonym set is stored once as ';'-separated members
+            let mut syn = |w: &str| mem.lex(w, "syn").into_iter().flat_map(|x| x.0.split(';').map(|m| m.trim().to_string()).collect::<Vec<_>>()).collect::<Vec<_>>();
             (normalize(task, &rec.vocab, &mut syn), prev.map(|p| normalize(&p, &rec.vocab, &mut syn)))
         };
+        if std::env::var("CROC_INTENT_DEBUG").is_ok() { eprintln!("intent: raw \"{}\" form \"{}\" nums {:?} subs {:?}", u.raw, u.form, u.nums, u.subs); }
         let mut how = "grammar";
         let mut out = match mem.intent_map(&u.raw) {
             Some(n) => match rec.rows().iter().position(|r| r.intent == n) { Some(i) => { how = "verified mapping"; Outcome::Unique(n, i, 0) } None => rec.recognize(&u.form) },
-            None => rec.recognize(&u.form),
+            // the request as written first; the synonym-mapped form only when that does not match
+            None => match rec.recognize(&u.raw) { Outcome::None if u.form != u.raw => { how = "grammar after synonym mapping"; rec.recognize(&u.form) } o => o },
         };
         // context: a follow-up that only changes the numbers inherits the intent of the previous user message
         if out == Outcome::None && ["und ", "and ", "what about ", "und was ist mit ", "und für ", "und mit "].iter().any(|p| u.form.starts_with(p)) && !u.nums.is_empty() {
@@ -123,7 +126,7 @@ impl St {
             }
             Outcome::Unique(name, i, w) => {
                 let row = rec.row(i).clone();
-                st.steps.push(format!("intent {name} via {how} (pattern {i}, weight {w}), form \"{}\"{}", u.form, if u.subs.is_empty() { String::new() } else { format!(", synonyms {:?}", u.subs) }));
+                st.steps.push(format!("intent {name} via {how} (pattern {i}, weight {w}), form \"{}\"{}", u.form, if u.subs.is_empty() || how != "grammar after synonym mapping" { String::new() } else { format!(", synonyms {:?}", u.subs) }));
                 if row.exec.starts_with("program:") {
                     if let Err(e) = validate(&row.contract, &u.nums) { st.steps.push(format!("{e}; not executed")); st.route = format!("2 intent {name}: contract"); 
                         return Some((format!("Die Anfrage passt zur Fähigkeit „{name}“, aber die Werte erfüllen deren Bedingung nicht ({e}). Ich rechne deshalb nicht."), "Intent-Erkennung, Vertrag verletzt".into())); }
@@ -564,6 +567,7 @@ fn main() {
         // CrocMoA knowledge hierarchy (CROCMOA §8): logical levels over the existing RustedDuck stores, not extra databases
         let env = |k: &str| std::env::var(k).unwrap_or_default();
         let mut mem = Memory::open(&env("CROC_MEMDIR")).ok();
+        if let Some(m) = mem.as_mut() { let _ = m.intents(); }
         let mut c = |t: &str| mem.as_mut().map(|m| m.count(t)).unwrap_or(0);
         let (fact, hist, lex, set, turn, answer, abbr, intent, imap) = (c("croc_fact"), c("croc_fact_hist"), c("croc_lex"), c("croc_set"), c("croc_turn"), c("croc_answer"), c("croc_lexicon"), c("croc_intent"), c("croc_intent_map"));
         let dom = crocmonster::symbolic::Capabilities::open(env("CROC_CAPDIR")).map(|mut x| x.domains()).unwrap_or_default();
