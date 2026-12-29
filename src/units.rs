@@ -92,6 +92,9 @@ fn word_unit(w: &str) -> Option<(Vecq, bool)> {
         _ if pre("woche") || w == "week" || w == "weeks" => (unit(Some(SEC), q(604800, 1)), false),
         _ if pre("monat") || w == "month" || w == "months" => (unit(Some(YEAR), q(1, 12)), false),
         _ if w == "jahr" || w == "jahre" || w == "jahren" || w == "jahres" || w == "year" || w == "years" => (unit(Some(YEAR), q(1, 1)), false),
+        // areas and volumes: the length dimension squared or cubed ("Quadratmeter", "m²", "Kubikmeter")
+        _ if pre("quadratmeter") || pre("square met") || w == "m²" || w == "m2" || w == "qm" => { let mut v = Vecq::new(); v.insert(Coord::Dim(METER), q(2, 1)); (v, false) }
+        _ if pre("kubikmeter") || pre("cubic met") || w == "m³" || w == "m3" => { let mut v = Vecq::new(); v.insert(Coord::Dim(METER), q(3, 1)); (v, false) }
         _ if pre("kilometer") || pre("kilometre") || w == "km" => (unit(Some(METER), q(1000, 1)), false),
         _ if pre("zentimeter") || pre("centimet") || w == "cm" => (unit(Some(METER), q(1, 100)), false),
         _ if pre("meter") || pre("metre") || w == "m" => (unit(Some(METER), q(1, 1)), false),
@@ -157,6 +160,9 @@ fn tags(text: &str) -> Vec<(Q, Option<(Vecq, bool)>)> {
         })
         .collect()
 }
+
+/// True if the question names the unit of its answer ("Wie viele Quadratmeter ...").
+pub fn asks_unit(text: &str) -> bool { target(text).is_some() }
 
 /// Target unit from the question ("Wie viele Meter ...?", "... in Euro?").
 fn target(text: &str) -> Option<Vecq> {

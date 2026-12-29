@@ -557,3 +557,15 @@ fn retrieve_is_source_aware_when_other_documents_are_closer() {
     assert_eq!(hits.len(), 2, "k segments of the requested document");
     for h in &hits { assert_eq!(&doc.as_bytes()[h.0.clone()], h.1.as_slice()); }
 }
+
+/// TC-008 acceptance: the question about one fact in a 30-section document must retrieve the section that states it.
+#[test]
+fn retrieves_the_section_with_the_asked_fact() {
+    let dir = Dir::new("retrieve-fact");
+    let mut k = Knowledge::open(&dir.0).unwrap();
+    let doc = include_str!("data/maintenance.txt");
+    let question = doc.trim_end().rsplit_once('\n').unwrap().1;
+    let hits = k.retrieve("req/maintenance", doc.as_bytes(), question, 6).unwrap();
+    let texts: Vec<String> = hits.iter().map(|h| String::from_utf8_lossy(&h.1).into_owned()).collect();
+    assert!(texts.iter().any(|t| t.contains("42 Liter")), "{texts:#?}");
+}

@@ -460,15 +460,30 @@ impl Knowledge {
             batch.place(&map, segment, &atlas::lexical_point(&bytes[range.clone()]))?;
         }
         self.commit(batch, name)?;
+        // Term evidence first (TC-008 acceptance): the lexical atlas places near-identical boilerplate sections closer to the
+        // question than the one section stating the asked fact, so segments are ranked by the question's terms weighted by
+        // their rarity in this document (idf); atlas neighbours only fill the remaining places. The question itself is skipped.
+        let qk = crate::context::keywords(query);
+        let segs: Vec<(Range<usize>, std::collections::HashSet<String>)> = doc.segments.iter()
+            .filter(|(r, _)| String::from_utf8_lossy(&bytes[r.clone()]).trim() != query.trim())
+            .map(|(r, _)| (r.clone(), crate::context::keywords(&String::from_utf8_lossy(&bytes[r.clone()])))).collect();
+        let n = segs.len() as f64;
+        let idf = |w: &String| (n / segs.iter().filter(|s| s.1.contains(w)).count().max(1) as f64).ln();
+        let mut scored: Vec<(f64, Range<usize>)> = segs.iter().map(|(r, ks)| (qk.iter().filter(|w| ks.contains(*w)).map(idf).sum::<f64>(), r.clone()))
+            .filter(|x| x.0 > 0.0).collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.start.cmp(&b.1.start)));
+        let mut hits: Vec<(Range<usize>, Vec<u8>)> = scored.into_iter().take(k).map(|(_, r)| (r.clone(), bytes[r].to_vec())).collect();
         let view = self.view(&map.name)?.ok_or(Error::Corrupt)?;
         // Source-aware (TC-007G item 5): the document filter runs inside the nearest search, so the k nearest segments of
         // this document are found however many segments of other documents lie closer (the former global 4k over-fetch
         // followed by filtering returned fewer than k, or farther ones, in that case).
-        let mut hits: Vec<(Range<usize>, Vec<u8>)> = view
+        for h in view
             .near_in(&atlas::lexical_point(query.as_bytes()), k, &doc.revision.key)?
             .into_iter()
             .filter_map(|c| c.sources.iter().find(|o| o.document.key == doc.revision.key).map(|o| (o.bytes.clone(), c.content.to_vec())))
-            .collect();
+        {
+            if hits.len() < k && !hits.iter().any(|x| x.0 == h.0) { hits.push(h); }
+        }
         hits.sort_by_key(|h| h.0.start);
         Ok(hits)
     }

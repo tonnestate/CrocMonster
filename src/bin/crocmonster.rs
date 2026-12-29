@@ -45,7 +45,8 @@ struct Budget { calls: usize, max_calls: usize, deadline: Option<std::time::Inst
 impl Budget {
     fn new() -> Budget {
         let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        Budget { max_calls: env("CROC_MAX_CALLS", 8) as usize, deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(env("CROC_DEADLINE_S", 900))), ..Budget::default() }
+        // the longest legitimate path is 3 formalizations + 1 probe + 1 bounded reasoning = 5 calls (TC-008 §4)
+        Budget { max_calls: env("CROC_MAX_CALLS", 5) as usize, deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(env("CROC_DEADLINE_S", 300))), ..Budget::default() }
     }
     fn late(&self) -> bool { self.deadline.is_some_and(|d| std::time::Instant::now() > d) }
 }
@@ -88,6 +89,29 @@ fn level_of(route: &str) -> &'static str {
     else if r.contains("document") { "L1 compressed context" }
     else if r.starts_with('6') { "L0 model tokens and states" }
     else { "none" }
+}
+/// The arithmetic expression of a request ("Was ist (3/4 + 5/6) * 12?" -> "(3/4 + 5/6) * 12"): a question prefix, then only
+/// numbers, operators and parentheses, with at least one operator; None otherwise.
+fn expression(task: &str) -> Option<String> {
+    let mut t = task.trim().trim_end_matches(['?', '!', '.', '=', ' ']).to_string();
+    let low = t.to_lowercase();
+    for p in ["was ist", "was sind", "wie viel ist", "wieviel ist", "wie viel sind", "berechne", "rechne", "what is", "what's", "calculate", "compute"] {
+        if low.starts_with(p) { t = t[p.len()..].trim().to_string(); break; }
+    }
+    let t = t.trim_start_matches(':').trim().replace(',', ".");
+    let ok = !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || " +-*/^().".contains(c)) && t.chars().any(|c| "+-*/^".contains(c)) && t.chars().any(|c| c.is_ascii_digit());
+    ok.then_some(t)
+}
+/// Language of a request for the encyclopedia lookup (German markers, else English).
+fn lang_of(q: &str) -> &'static str {
+    let lq = format!(" {} ", q.to_lowercase());
+    if q.contains(['ä', 'ö', 'ü', 'ß', 'Ä', 'Ö', 'Ü']) || [" der ", " die ", " das ", " und ", " ist ", " hat ", " welche", " wie ", " wer ", " was ", " wann ", " wo ", " ein", " von "].iter().any(|w| lq.contains(w)) { "de" } else { "en" }
+}
+/// The sentences of a stored text that contain a keyword (at most three), else its first sentence: an extractive answer.
+fn excerpt(text: &str, kw: &[String]) -> String {
+    let sents: Vec<&str> = text.split_inclusive(['.', '!', '?']).map(str::trim).filter(|x| !x.is_empty()).collect();
+    let hit: Vec<&str> = sents.iter().copied().filter(|x| { let l = x.to_lowercase(); kw.iter().any(|k| l.contains(k.as_str())) }).take(3).collect();
+    if hit.is_empty() { sents.first().copied().unwrap_or(text).to_string() } else { hit.join(" ") }
 }
 fn cut(t: &str) -> String { t.rfind('?').map(|i| t[..=i].to_string()).unwrap_or_else(|| t.to_string()) }
 
@@ -364,11 +388,26 @@ impl St {
             if lc.starts_with("ein") { return w.to_string(); }
             lex_num.iter().find(|(p, _)| *p == lc).map(|(_, d)| format!("{d}{}", &w[core.len()..])).unwrap_or_else(|| w.to_string()) }).collect::<String>());
         let low = task.to_lowercase();
+        // 0 stored answer: identical inputs (weights, settings, messages) gave this model answer before; a lookup, before any processing
+        if let (Some(k), Some(mem)) = (self.memo.clone(), self.mem.as_mut()) {
+            if let Some((a, src, r)) = mem.answer(&k) { st.route = format!("memo ({r})"); st.steps.push("identical request with identical model and settings: stored answer reused".into());
+                return (a, format!("{src}; wiederverwendet ohne Modellaufruf")); }
+        }
         // 1 verified capability
         if let Some(sv) = self.sv.as_mut() {
             if task.chars().any(|c| c.is_ascii_digit()) { if let Some(v) = sv.lookup(&task) {
                 st.route = "1 capability".into(); st.steps.push(format!("sql: {}", sv.last_sql.clone().unwrap_or_default().chars().take(160).collect::<String>()));
                 return (fmt_value(v, sv.last_sql.as_deref()), "geprüfte gespeicherte Fähigkeit, berechnet in RustedDuck (SQL)".into()); } }
+        }
+        // 2 exact expression: the request is an arithmetic expression after a question prefix ("Was ist (3/4 + 5/6) * 12?");
+        // exact rational arithmetic, cross-checked in RustedDuck SQL
+        if let Some(expr) = expression(&task) {
+            if let Some(p) = formal::Program::parse(&format!("answer = {expr}")) {
+                if let (Some((v, sql)), Some((c, _))) = (crocmonster::sqlexec::execute(&p), p.eval()) { if v == c {
+                    st.route = "2 exact expression".into(); st.steps.push(format!("expression: {expr}"));
+                    return (fmt_value(v, Some(&sql)), format!("exakte Arithmetik ({expr}) → RustedDuck (SQL)"));
+                } }
+            }
         }
         // 2 native intents (grammar DFA, typed slots, contracts), before the operation dictionary
         if let Some(r) = self.intent(msgs, &task, q, st) { return r; }
@@ -423,6 +462,14 @@ impl St {
         // 3 formalization under a grammar when the request carries a computational signal
         let words = ["wie viel", "wieviel", "how many", "how much", "berechne", "rechne", "calculate", "compute", "uhr", "minuten", "stunden", "durchschnitt", "average", "kostet", "cost"];
         let signal = nums.len() >= 2 || !found.is_empty() || (nums.len() == 1 && (words.iter().any(|w| low.contains(w)) || MORE.iter().any(|w| low.contains(w))));
+        // knowledge before formalization (TC-008 §4): stored facts that match a request with at most one number answer it from the
+        // knowledge store; formalizing "Wie viele Einwohner hat Berlin 2024?" would spend two model calls first
+        let facts0: Vec<crocmonster::memory::Fact> = self.mem.as_mut().map(|m| m.search(q, 6, 0.5)).unwrap_or_default().into_iter().take(3).collect();
+        let signal = signal && (facts0.is_empty() || nums.len() >= 2);
+        // a long input (a document or a long conversation) is read through retrieval and the compiled context, never formalized
+        // as a whole: its numbers are content, not the operands of the question (TC-008 §4, context before formalization)
+        let signal = signal && q.len() <= 2400;
+        let factual = ["wer ", "was ", "wann ", "wo ", "welche", "wie viele", "wie hoch", "wie groß", "who ", "what ", "when ", "where ", "which ", "how many", "how tall", "how big"].iter().any(|w| format!("{} ", q.to_lowercase()).contains(w));
         if signal && self.sv.is_some() && self.m.available() {
             self.live.status("Übersetze die Aufgabe in ein Rechenprogramm (RustedDuck rechnet exakt) …");
             let mut sv = self.sv.take().unwrap();
@@ -437,7 +484,19 @@ impl St {
                 _ => st.steps.push("no computing program: not a calculation".into()),
             }
         }
-        if !self.m.available() { st.route = "no model".into(); return (NO_MODEL.into(), String::new()); }
+        // without weights the knowledge routes still answer, extractively: the stored or fetched text itself, with its source
+        if !self.m.available() {
+            let kw0: Vec<String> = context::keywords(q).into_iter().collect();
+            let fetched = (facts0.is_empty() && factual && !kw0.is_empty() && msgs.len() == 1).then(|| web::wikipedia(&kw0.join(" "), lang_of(q))).flatten().map(|(title, text, url)| {
+                let name = format!("wiki/{}/{title}", lang_of(q));
+                if let Some(m) = self.mem.as_mut() { let _ = m.add_fact(&name, &text, "Wikipedia", &url, 30); }
+                crocmonster::memory::Fact { name, text, source: "Wikipedia".into(), url, fetched: 0, score: 1.0 } });
+            if let Some(f) = facts0.first().cloned().or(fetched) {
+                st.route = if facts0.is_empty() { "6 web retrieval (extractive)".into() } else { "5 knowledge store (extractive)".into() };
+                return (format!("{}\n\nQuelle: {} {}", excerpt(&f.text, &kw0), f.source, f.url), "Wissensspeicher / Wikipedia, wörtlicher Auszug ohne Modell".into());
+            }
+            st.route = "no model".into(); return (NO_MODEL.into(), String::new());
+        }
         // context: conversation history + long inputs, compiled with the real tokenizer (CogC port) when they exceed the budget
         let count = |s: &str| self.m.count(s);
         // retrieval before compression: fragments of the supplied text (earlier messages, paragraphs of a long request) are first
@@ -479,10 +538,15 @@ impl St {
             st.steps.push(format!("context compiled: {} -> {} tokens, {} units kept, {} duplicates, left out (budget/shortened) {:?}, substitutions {:?} (-{} tok), fidelity {}", r.source_tokens, r.compiled_tokens, r.kept_units, r.dup_removed, r.expandable, r.substitutions, r.substitution_saved, r.fidelity_ok));
             doc = true;
             if r.fidelity_ok { sys_ctx = Some(format!("Verdichteter Gesprächskontext (Quellen in eckigen Klammern):\n{body}")); }
-        } else if units.len() > 1 { sys_ctx = Some(msgs[..msgs.len() - 1].iter().map(|(r, c)| format!("{r}: {c}")).collect::<Vec<_>>().join("\n")); }
+        } else if units.len() > 1 {
+            // below the compile budget the selected units are the context as they are: the retrieved fragments of a long input,
+            // else the earlier messages (TC-008 §4: the context reaches the model also when no compilation is needed)
+            sys_ctx = Some(if long { units.iter().filter(|u| u.kind != "question").map(|u| u.text.as_str()).collect::<Vec<_>>().join("\n\n") }
+                           else { msgs[..msgs.len() - 1].iter().map(|(r, c)| format!("{r}: {c}")).collect::<Vec<_>>().join("\n") });
+        }
         // 5 knowledge store
         let kw: Vec<String> = context::keywords(&question).into_iter().collect();
-        let facts: Vec<crocmonster::memory::Fact> = self.mem.as_mut().map(|m| m.search(&question, 6, 0.5)).unwrap_or_default().into_iter().take(3).collect();
+        let facts: Vec<crocmonster::memory::Fact> = if long { self.mem.as_mut().map(|m| m.search(&question, 6, 0.5)).unwrap_or_default().into_iter().take(3).collect() } else { facts0.clone() };
         let answer_with = |s: &mut St, facts: &[crocmonster::memory::Fact], st: &mut Stats, how: &str| -> (String, String) {
             let mut us: Vec<context::Unit> = facts.iter().enumerate().map(|(i, f)| context::Unit::new(&format!("F{} {}", i + 1, f.source), "fact", &f.text)).collect();
             us.push(context::Unit::new("q", "question", &question));
@@ -496,11 +560,6 @@ impl St {
             (format!("{a}\n\nQuelle: {}", srcs.join("; ")), how.to_string())
         };
         if !facts.is_empty() { st.route = "5 knowledge store".into(); return answer_with(self, &facts, st, "Wissensspeicher (RustedDuck) + Modell ohne Denken"); }
-        // exact reuse of a model answer for exactly these inputs (only routes whose inputs are all in the key are stored)
-        if let (Some(k), Some(mem)) = (self.memo.clone(), self.mem.as_mut()) {
-            if let Some((a, src, r)) = mem.answer(&k) { st.route = format!("memo ({r})"); st.steps.push("identical request with identical model and settings: stored answer reused".into());
-                return (a, format!("{src}; wiederverwendet ohne Modellaufruf")); }
-        }
         // 5 document: read the answer from the compiled context without reasoning; every number in the answer must occur in the
         // supplied text (exact grounding check), else the bounded-reasoning route below runs with the same context
         if let (true, Some(ctx)) = (doc, sys_ctx.clone()) {
@@ -518,17 +577,10 @@ impl St {
             }
             st.steps.push(format!("document answer not grounded (numbers {missing:?} not in the text)"));
         }
-        // 6 probe without reasoning; unsure -> structured retrieval; nothing found -> bounded reasoning
-        if !doc { // a document answer was already tried without reasoning
-            let (p, u) = self.ask(sys_ctx.as_deref(), false, &question, false, 64, None, st);
-            if u.conf >= self.tau && u.generated < 64 { st.route = "6 model without reasoning".into(); return (p, format!("Modell ohne Denken (Konfidenz {:.3} ≥ {})", u.conf, self.tau)); }
-            st.steps.push(format!("probe confidence {:.3} < {}", u.conf, self.tau));
-        }
-        let factual = ["wer ", "was ", "wann ", "wo ", "welche", "wie viele", "wie hoch", "wie groß", "who ", "what ", "when ", "where ", "which ", "how many", "how tall", "how big"].iter().any(|w| format!("{} ", q.to_lowercase()).contains(w));
+        // 6 external knowledge before any neural probe (TC-008 §4): a fetch is cheaper than a generation and gives a source
         // the conversation itself is the evidence when there is one (a question about "my text" is not a web question)
         if factual && !kw.is_empty() && sys_ctx.is_none() {
-            let lq = format!(" {} ", q.to_lowercase());
-            let lang = if q.contains(['ä', 'ö', 'ü', 'ß', 'Ä', 'Ö', 'Ü']) || [" der ", " die ", " das ", " und ", " ist ", " hat ", " welche", " wie ", " wer ", " was ", " wann ", " wo ", " ein", " von "].iter().any(|w| lq.contains(w)) { "de" } else { "en" };
+            let lang = lang_of(q);
             if let Some((title, text, url)) = web::wikipedia(&kw.join(" "), lang) {
                 let name = format!("wiki/{lang}/{title}");
                 if let Some(m) = self.mem.as_mut() { let _ = m.add_fact(&name, &text, "Wikipedia", &url, 30); }
@@ -536,6 +588,12 @@ impl St {
                 st.route = "6 web retrieval".into();
                 return answer_with(self, &[f], st, "Wikipedia (abgerufen, gespeichert) + Modell ohne Denken");
             }
+        }
+        // 6 probe without reasoning; unsure -> structured retrieval; nothing found -> bounded reasoning
+        if !doc { // a document answer was already tried without reasoning
+            let (p, u) = self.ask(sys_ctx.as_deref(), false, &question, false, 64, None, st);
+            if u.conf >= self.tau && u.generated < 64 { st.route = "6 model without reasoning".into(); return (p, format!("Modell ohne Denken (Konfidenz {:.3} ≥ {})", u.conf, self.tau)); }
+            st.steps.push(format!("probe confidence {:.3} < {}", u.conf, self.tau));
         }
         st.route = "6 bounded reasoning".into();
         (self.think(&question, sys_ctx.as_deref(), 384, st), "Modell mit begrenztem Denken (384 Token)".into())
@@ -598,6 +656,10 @@ fn main() {
     let cmd = a.get(1).filter(|x| !x.starts_with("--")).cloned().unwrap_or("serve".into());
     let data = data_dir(&a);
     for d in ["cap", "mem", "state", "models"] { let _ = std::fs::create_dir_all(data.join(d)); }
+    // configuration: DATA/config.env (KEY=VALUE lines, '#' comments); the process environment keeps priority
+    if let Ok(t) = std::fs::read_to_string(data.join("config.env")) {
+        for l in t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) { if let Some((k, v)) = l.split_once('=') { if std::env::var(k.trim()).is_err() { std::env::set_var(k.trim(), v.trim()); } } }
+    }
     if cmd == "models" { for m in models(&data) { println!("{}\t{:.1} GB", m.display(), std::fs::metadata(&m).map(|x| x.len() as f64 / 1e9).unwrap_or(0.0)); } return; }
     // explicit directories (CROC_CAPDIR, CROC_MEMDIR, CROC_STATEDIR) keep priority over the data dir
     for (k, d) in [("CROC_CAPDIR", "cap/capabilities"), ("CROC_MEMDIR", "mem"), ("CROC_STATEDIR", "state"), ("CROC_KBDIR", "knowledge")] { if std::env::var(k).is_err() { std::env::set_var(k, data.join(d)); } } // CAPDIR is a RustedDuck database file
@@ -611,7 +673,7 @@ fn main() {
         let dom = crocmonster::symbolic::Capabilities::open(env("CROC_CAPDIR")).map(|mut x| x.domains()).unwrap_or_default();
         let d = |k: &str| dom.iter().filter(|(n, _)| n == k).map(|x| x.1).sum::<usize>();
         let states = StateCache::open(env("CROC_STATEDIR")).map(|mut x| x.len()).unwrap_or(0);
-        println!("L4 executable capabilities   templates {} (cosmetic+reword keys incl.), candidates {}, intents {intent} rows, verified intent mappings {imap}", d("crocformal"), d("crocformal-cand"));
+        println!("L4 executable capabilities   verified templates {}, candidate templates {} (rows incl. normal forms), unconfirmed formalizations {}, intents {intent} rows, verified intent mappings {imap}", d("crocformal"), d("crocformal-candidate"), d("crocformal-cand"));
         println!("L3 algebraic identities      symbolic formulas {} (exact polynomial fit runs per request: intent next)", dom.iter().filter(|(n, _)| !n.starts_with("crocformal")).map(|x| x.1).sum::<usize>());
         println!("L2 semantic evidence         facts {fact} (+{hist} superseded), lexical relations {lex}, synonym sets {set}, answer memo {answer}, turns {turn}");
         println!("L1 compressed context        context dictionary {abbr} rows (number, operation, abbreviation); documents segmented on demand (Knowledge::retrieve)");
@@ -630,7 +692,7 @@ fn main() {
     let model = flag(&a, "--model").or_else(|| std::env::var("CROC_MODEL").ok()).or_else(|| models(&data).first().map(|p| p.display().to_string()));
     if let Some(m) = &model { if !std::path::Path::new(m).is_file() { eprintln!("model file not found: {m}"); std::process::exit(2) } }
     if model.is_none() { eprintln!("crocmonster: no model (a .gguf file in {}/models or --model): non-neural routes only", data.display()); }
-    let port = flag(&a, "--port").unwrap_or("8098".into());
+    let port = flag(&a, "--port").or_else(|| std::env::var("CROC_PORT").ok()).unwrap_or("8098".into());
     let bind = flag(&a, "--bind").or_else(|| std::env::var("CROC_BIND").ok()).unwrap_or("127.0.0.1".into());
     banner();
     let t0 = std::time::Instant::now();
@@ -715,5 +777,18 @@ fn main() {
         let o = out.to_string();
         let code = if out.get("error").is_some() { "404 Not Found" } else { "200 OK" };
         let _ = write!(c, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{o}", o.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn expression_route_reads_only_arithmetic() {
+        let e = super::expression("Was ist (3/4 + 5/6) * 12?").unwrap();
+        assert_eq!(e, "(3/4 + 5/6) * 12");
+        let p = super::formal::Program::parse(&format!("answer = {e}")).unwrap();
+        assert_eq!(crocmonster::sqlexec::execute(&p).map(|x| x.0.integer()), Some(Some(19)));
+        assert_eq!(super::expression("Berechne 2,5 * 4"), Some("2.5 * 4".into()));
+        for t in ["Was ist ein Primzahlzwilling?", "Wie viele Plätze gibt es?", "Was ist 2024?", "max(1,5)"] { assert_eq!(super::expression(t), None, "{t}"); }
     }
 }

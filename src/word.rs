@@ -30,7 +30,6 @@ pub enum Outcome { Unique(Solution), Ambiguous(Vec<(String, Q)>), None }
 
 const NEG: &[&str] = &["besetzt", "belegt", "vergeben", "reserviert", "occupied", "taken", "kauft", "bezahlt", "zahlt", "already", "leak", "leaks", "spends", "spent", "buys", "bought", "pays", "paid", "loses", "lost", "sold", "eaten", "eats", "drains", "bereits", "schon", "ab", "ausgegeben", "weniger", "verliert", "verloren", "entnommen", "abgezogen", "weg", "leck", "verkauft", "abgepumpt", "abgegeben"];
 const SUM: &[&str] = &["insgesamt", "zusammen", "gesamt", "beide", "alle", "total", "together", "both", "altogether"];
-const PER: &[&str] = &["pro", "je", "per", "each"];
 const COST: &[&str] = &["kostet", "kosten", "wiegt", "wiegen", "costs", "cost", "weighs", "weigh"];
 /// English words that are not counted nouns after a number
 const EN_STOP: &[&str] = &["and", "the", "for", "per", "each", "with", "more", "less", "times", "of", "in", "at", "to", "is", "are", "was", "were", "left", "km/h"];
@@ -146,7 +145,7 @@ fn solve_in(text: &str) -> Option<Outcome> {
         if v.num < 0 { return None; }
         let after: Vec<&str> = text[e..].split_whitespace().take(4).collect();
         let stop = after.first().is_some_and(|w| w.ends_with([',', '.', '?', '!', ';']));
-        let (mut d, mut sc, label) = after.first().and_then(|w| cx.unit(w)).unwrap_or((Dims::new(), q(1, 1), String::new()));
+        let (mut d, sc, label) = after.first().and_then(|w| cx.unit(w)).unwrap_or((Dims::new(), q(1, 1), String::new()));
         let pct = { let l = label.to_lowercase(); l.starts_with("prozent") || l.starts_with("percent") || label == "%" };
         let (cs, ce) = clause_of(text, s);
         let cw = words(&text[cs..ce]);
@@ -355,8 +354,13 @@ mod tests {
         c("3 apples cost 2 euros. How much do 7 apples cost?", "14/3", "Euro");
     }
     #[test]
+    fn types_areas_and_volumes() {
+        assert_eq!(val("Ein Garten ist 12 Meter lang und 8 Meter breit. Wie viele Quadratmeter hat er?").map(|x| x.0), Some("96".into()));
+        assert_eq!(val("Ein Becken ist 4 Meter lang, 3 Meter breit und 2 Meter tief. Wie viele Kubikmeter fasst es?").map(|x| x.0), Some("24".into()));
+    }
+    #[test]
     fn declines_what_it_cannot_type() {
-        for t in ["Anna hat 5 Äpfel, Bert hat 3 Äpfel. Welche Farbe haben sie?", "Ein Garten ist 12 Meter lang und 8 Meter breit. Wie viele Quadratmeter hat er?", "Peter ist 3 Jahre älter als Anna, die 10 ist. Wie alt ist Peter?",
+        for t in ["Anna hat 5 Äpfel, Bert hat 3 Äpfel. Welche Farbe haben sie?", "Peter ist 3 Jahre älter als Anna, die 10 ist. Wie alt ist Peter?",
                   "Wie spät ist es?"] {
             assert!(val(t).is_none(), "{t}");
         }

@@ -2,7 +2,7 @@
 
 **Mathematics First. Assembly Last. Hardware Limits as Reference.**
 
-## The product (TC-007, 29 December 2026)
+## The product (TC-008, 29 December 2026)
 
 CrocMonster is one installable program: a customized Qwen3.6-35B-A3B system on the own CPU inference engine E1, with
 RustedDuck (Rust database technology; upstream engine plus our exact mathematical kernels) embedded as its computing,
@@ -14,7 +14,8 @@ database operations, stored verified capabilities, a knowledge graph with docume
 only where needed, the neural model. Which art runs where: [INTEGRATION.md](INTEGRATION.md).
 
 ```
-./install.sh                     # cargo build --release --locked, installs ~/.local/bin/crocmonster
+./install.sh                     # cargo build --release --locked, installs ~/.local/bin/crocmonster, initializes the data dir
+CROC_WEIGHTS=/path/Qwen3.6-35B-A3B-GQ3T.gguf ./install.sh   # also provisions the supported weights (sha256 checked)
 crocmonster serve --model Qwen3.6-35B-A3B-GQ3T.gguf    # web app + API on http://127.0.0.1:8098/
 crocmonster serve                # without weights: exact math, learned programs, dictionary, knowledge
 crocmonster ask "Wie viele Primzahlen gibt es zwischen 10 und 30?"
@@ -45,10 +46,12 @@ access control). API: `POST /v1/chat/completions` (OpenAI-compatible; `croc_even
 answer events and reports route, sources, steps, model calls, tokens, CPU time and peak memory), `GET /health`,
 `POST /tokenize`.
 
-Every request takes the cheapest correct path and stops there: verified capability → operation dictionary (RustedDuck
-SQL, 0 model calls) → formalization under a grammar with two agreeing programs executed in RustedDuck (else abstention)
-→ dictionary → knowledge store → supplied document (answer read without reasoning, every number checked against the
-text) → model without reasoning → structured retrieval → bounded reasoning. The mechanisms and their sources are listed
+Every request takes the cheapest correct path and stops there: stored answer (memo) → verified capability → exact
+expression → native intents → typed word problem → operation dictionary (RustedDuck SQL, 0 model calls) → dictionary →
+formalization under a grammar with two agreeing programs executed in RustedDuck (else abstention; skipped for long inputs)
+→ knowledge store or web retrieval (extractive without model) → supplied document (retrieved segments only, every number
+checked against the text) → model without reasoning → bounded reasoning. Default budget: 5 model calls, 300 s per request.
+Settings live in `<data>/config.env` (written once by `install.sh`: port, bind address, budget). The mechanisms and their sources are listed
 in `INTEGRATION.md`; third-party notices in `THIRD-PARTY.md`. RustedDuck stays an independent product and
 is used here through its public crate interface.
 

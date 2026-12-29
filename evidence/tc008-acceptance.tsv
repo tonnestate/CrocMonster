@@ -1,0 +1,25 @@
+label	answer(80)	route	model_calls	prompt_tok	reused_tok	gen_tok	wall_s	cpu_s	peak_rss_mb
+math	**19**	2 exact expression	0	0	0	0	0.007	0.00	36
+intent	**11**	2 intent count_primes	0	0	0	0	0.203	0.20	36
+recurrence	**18**	2 intent next	0	0	0	0	0.008	0.00	36
+word	**240** Plätze	2 word problem	0	0	0	0	0.006	0.00	36
+dictionary	Zu „schnell“ habe ich im Wörterbuch keinen Eintrag (Synonyme) gefunden. Ich rate	4 dictionary	0	0	0	0	0.206	0.02	36
+remember	Gemerkt: Mein Lieblingsfluss ist die Elbe	2 intent remember	0	0	0	0	0.017	0.01	36
+capability_learn	**60**	3 formalization	2	80	557	64	175.938	502.97	6981
+knowledge_fetch	Ada Lovelace war eine britische Mathematikerin und Gesellschaftsdame sowie die T	6 web retrieval	1	113	0	26	36.768	111.42	6981
+recall_after_restart	- Mein Lieblingsfluss ist die Elbe (Quelle: Nutzer)	2 intent recall	0	0	0	0	0.162	0.15	36
+capability_reuse	**24**	3 formalization	2	80	557	80	61.658	180.98	6852
+knowledge_store	Ada Lovelace war eine britische Mathematikerin und Gesellschaftsdame sowie die T	5 knowledge store	1	113	0	26	34.895	112.14	6888
+neural	„Hättest du heute Mittag Zeit für ein gemeinsames Essen? Ich würde mich sehr fre	6 bounded reasoning	3	87	414	474	248.461	748.85	6930
+capability_reuse_validated	**24**	1 capability	0	0	0	0	0.018	0.00	37
+capability_reuse_verified	**30**	1 capability	0	0	0	0	0.006	0.00	37
+dictionary_meaning	Bedeutungen zu **schnell**: 1. eine hohe Geschwindigkeit habend, das Gegenteil v	4 dictionary	0	0	0	0	0.173	0.17	37
+context_document	Das Rechenbudget dieser Anfrage ist erschöpft; ich gebe keine ungeprüfte Teilant	6 bounded reasoning: budget	1	1553	258	1	463.883	1125.56	7094
+context_document	Die Antwort steht nicht im Kontext.	5 document	1	66	0	8	21.705	65.14	6160
+neural_final	„Hättest du heute Mittag Zeit für ein gemeinsames Essen? Ich würde mich sehr fre	6 bounded reasoning	3	87	414	474	285.262	782.18	6932
+memo_repeat	„Hättest du heute Mittag Zeit für ein gemeinsames Essen? Ich würde mich sehr fre	memo (6 bounded reasoning)	0	0	0	0	0.008	0.00	6932
+nomodel_knowledge_store	Augusta Ada King-Noel, Countess of Lovelace, allgemein als Ada Lovelace bzw. Lad	2 intent knowledge	0	0	0	0	0.189	0.18	18
+nomodel_web	Alan Mathison Turing OBE, FRS [ˈælən ˈmæθɪsən ˈtjʊəɹɪŋ] war ein britischer Logik	2 intent knowledge	0	0	0	0	0.680	0.00	19
+nomodel_math	**19**	2 exact expression	0	0	0	0	0.013	0.00	19
+context_document_final	Die Antwort steht nicht im Kontext.	5 document	1	367	0	8	75.833	225.66	6737
+context_document_retrieval	42	5 document	1	345	0	2	65.770	202.22	6775

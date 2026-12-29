@@ -17,6 +17,7 @@ pub fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNI
 
 const SCHEMA: i64 = 4;
 
+#[derive(Clone)]
 pub struct Fact { pub name: String, pub text: String, pub source: String, pub url: String, pub fetched: i64, pub score: f64 }
 
 pub struct Memory { k: Knowledge, map: Map, db: DurableDatabase, pub dir: PathBuf }
