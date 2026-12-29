@@ -132,7 +132,7 @@ pub fn compile(task: &str, units: Vec<Unit>, procedures: &[Procedure], dict: &[E
         if rem == 0 { r.expandable.push(u.id.clone()); continue; }
         let mut c = u.clone();
         if count(&c.text) > rem { // extractive shortening by sentence relevance (CogC _extractive_shorten)
-            let mut sents: Vec<(usize, f64, &str)> = u.text.split_inclusive(['.', '!', '?']).enumerate().map(|(i, s)| (i, keywords(s).intersection(&q).count() as f64 * 5.0 + if i == 0 { 1.0 } else { 0.0 }, s)).collect();
+            let mut sents: Vec<(usize, f64, &str)> = sentences(&u.text).into_iter().enumerate().map(|(i, s)| (i, keywords(s).intersection(&q).count() as f64 * 5.0 + if i == 0 { 1.0 } else { 0.0 }, s)).collect();
             sents.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
             let mut pick: Vec<(usize, &str)> = Vec::new(); let mut k = 0;
             for (i, _, s) in sents { let t = count(s); if k + t <= rem { pick.push((i, s)); k += t; } }
@@ -156,6 +156,21 @@ pub fn compile(task: &str, units: Vec<Unit>, procedures: &[Procedure], dict: &[E
     (body, r)
 }
 
+/// Sentences end at . ! ? followed by whitespace ("48.500" and "e. V." style abbreviations inside a sentence stay whole enough).
+fn sentences(t: &str) -> Vec<&str> {
+    let b = t.as_bytes(); let mut out = Vec::new(); let mut s = 0;
+    for i in 0..b.len() { if b"!?.".contains(&b[i]) && b.get(i + 1).is_none_or(|c| c.is_ascii_whitespace()) { out.push(&t[s..=i]); s = i + 1; } }
+    if s < t.len() { out.push(&t[s..]); }
+    out
+}
+
+/// Units longer than `max` tokens are split into paragraph units (ids `<id>.<k>`), so selection works per paragraph.
+pub fn split_long(units: Vec<Unit>, max: usize, count: &dyn Fn(&str) -> usize) -> Vec<Unit> {
+    units.into_iter().flat_map(|u| if count(&u.text) > max && u.text.contains("\n\n") {
+        u.text.split("\n\n").filter(|p| !p.trim().is_empty()).enumerate().map(|(k, p)| { let mut v = Unit::new(&format!("{}.{k}", u.id), &u.kind, p.trim()); v.crit = u.crit; v }).collect::<Vec<_>>()
+    } else { vec![u] }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,5 +185,14 @@ mod tests {
         assert!(txt.contains("330") && txt.contains("2024") && !txt.contains("Hallo"), "{txt}");
         assert!(r.fidelity_ok);
         assert!(r.substitutions.is_empty(), "word count is unchanged by the substitution, so it must not apply");
+    }
+    #[test]
+    fn long_history_keeps_the_relevant_paragraph() { // TC-006 c1
+        let count = |s: &str| s.split_whitespace().count();
+        let filler = "Der Verein plant viele Dinge im Stadtteil und informiert regelmäßig. ".repeat(12);
+        let doc = format!("{filler}\n\nFinanzierung: Das Budget beträgt 48.500 Euro. Davon stammen 30.000 Euro aus Fördermitteln.\n\n{filler}");
+        let us = split_long(vec![Unit::new("m0", "history", &doc), Unit::new("q", "question", "Wie hoch ist das Budget laut meinem Text?")], 60, &count);
+        let (txt, _) = compile("Wie hoch ist das Budget laut meinem Text?", us, &[], &[], 60, &count);
+        assert!(txt.contains("48.500"), "{txt}");
     }
 }

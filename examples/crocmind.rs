@@ -170,6 +170,7 @@ impl St {
         if long { for (i, p) in q.split("\n\n").enumerate() { units.push(context::Unit::new(&format!("p{i}"), "supporting", p)); } }
         let question = if long { q.rsplit_once(['\n']).map(|x| x.1.to_string()).unwrap_or_else(|| q.to_string()) } else { q.to_string() };
         units.push(context::Unit::new("q", "question", &question));
+        let units = context::split_long(units, 150, &count);
         let mut sys_ctx: Option<String> = None;
         let dict: Vec<context::Entry> = self.mem.as_mut().map(|m| m.lexicon("abbreviation")).unwrap_or_default().into_iter().map(|(p, c)| context::Entry { phrase: p, canon: c }).collect();
         let src_tok: usize = units.iter().map(|u| count(&u.text)).sum();
