@@ -548,12 +548,12 @@ struct Entry { buf: ABuf, t: [T; 3], last: u64 }
 pub struct ECache { f: std::fs::File, cap: usize, pub used: usize, map: HashMap<(usize, usize), Entry>, clock: u64, pub hits: u64, pub misses: u64, pub read_s: f64, pub pf: u64, pub pf_s: f64, free: Vec<ABuf>,
     // E1-58 (Ferry 2612.14885, fetch decoupled from retention), opt-in ENG_ADMIT=transient: misses of a multi-token step live here for that
     // layer only; measured: prefill misses -36 %, decode misses only -5..-8 %, no clear time gain (q14 E1-58), so not the default
-    transient: HashMap<(usize, usize), Entry>, tfree: Vec<ABuf> }
+    transient: HashMap<(usize, usize), Entry>, tfree: Vec<ABuf>, pub talloc: u64, pub mcalls: u64 }
 impl ECache {
     fn open(path: &str, cap: usize) -> ECache {
         use std::os::unix::fs::OpenOptionsExt;
         let f = std::fs::OpenOptions::new().read(true).custom_flags(0o40000 /* O_DIRECT */).open(path).unwrap();
-        ECache { f, cap, used: 0, map: HashMap::new(), clock: 0, hits: 0, misses: 0, read_s: 0.0, pf: 0, pf_s: 0.0, free: Vec::new(), transient: HashMap::new(), tfree: Vec::new() }
+        ECache { f, cap, used: 0, map: HashMap::new(), clock: 0, hits: 0, misses: 0, read_s: 0.0, pf: 0, pf_s: 0.0, free: Vec::new(), transient: HashMap::new(), tfree: Vec::new(), talloc: 0, mcalls: 0 }
     }
     /// make experts `es` of layer il resident; ts = [gate, up, down] tensors (mmap views), base = mmap start
     /// pf = speculative prefetch (pre-gate prediction, runs while the next layer's mixer computes): own counters, no hit/miss stats
@@ -566,7 +566,7 @@ impl ECache {
         let mut miss = Vec::new();
         for &e in es { match self.map.get_mut(&(il, e)) { Some(en) => { en.last = self.clock; if !pf { self.hits += 1; } } None => miss.push(e) } }
         if miss.is_empty() { return; }
-        if pf { self.pf += miss.len() as u64; } else { self.misses += miss.len() as u64; }
+        if pf { self.pf += miss.len() as u64; } else { self.misses += miss.len() as u64; self.mcalls += 1; }
         let t0 = std::time::Instant::now();
         let base = base as usize;
         let ranges = move |e: usize| sub(e).map(|s| { let off = s.p as usize - base; let a = off & !4095; (a, off - a, (off + s.n1 * s.rb + 4095 & !4095) - a, s) });
@@ -576,9 +576,11 @@ impl ECache {
             let v = self.map.remove(&k).unwrap(); self.used -= v.buf.n; self.free.push(v.buf);
         }
         // reuse evicted buffers of the same size (fresh allocations cost page faults + clear_page, E1-8)
+        let mut talloc = 0u64;
         let mut jobs: Vec<(usize, ABuf)> = miss.iter().map(|&e| { let n: usize = ranges(e).iter().map(|x| x.2).sum();
             let pool = if admit { &mut self.free } else { &mut self.tfree };
-            let b = match pool.iter().position(|b| b.n == n) { Some(i) => pool.swap_remove(i), None => ABuf::new(n) }; (e, b) }).collect();
+            let b = match pool.iter().position(|b| b.n == n) { Some(i) => pool.swap_remove(i), None => { talloc += 1; ABuf::new(n) } }; (e, b) }).collect();
+        self.talloc += talloc;
         self.free.truncate(8);
         let mut groups: Vec<Vec<(usize, ABuf)>> = Vec::new(); let gsz = jobs.len().div_ceil(8);
         while !jobs.is_empty() { let rest = jobs.split_off(gsz.min(jobs.len())); groups.push(std::mem::replace(&mut jobs, rest)); }

@@ -15,12 +15,13 @@ fn main() {
     if let Ok(pd) = std::env::var("ENG_PD") {
         let v: Vec<usize> = pd.split(',').map(|x| x.parse().unwrap()).collect(); let (p, d) = (v[0], v[1]);
         let stat = |e: &engine::Engine| e.ec.as_ref().map(|c| { let c = c.lock().unwrap(); (c.misses, c.read_s) }).unwrap_or((0, 0.0));
+        let cnt = |e: &engine::Engine| e.ec.as_ref().map(|c| { let c = c.lock().unwrap(); (c.talloc, c.mcalls) }).unwrap_or((0, 0));
         let mut at = 0; let mut phase = 0;
         while at + p + d <= toks.len() {
-            let (m0, r0) = stat(&e); let t0 = std::time::Instant::now();
+            let (m0, r0) = stat(&e); let c0 = cnt(&e); let t0 = std::time::Instant::now();
             let lg = e.eval(&toks[at..at + p], &mut st, &mut |_, _, _| {});
             let top = (0..lg.len()).max_by(|&i, &j| lg[i].partial_cmp(&lg[j]).unwrap().then(j.cmp(&i))).unwrap();
-            let (m1, r1) = stat(&e); println!("phase {phase} prefill {p} {:.2}s misses {} read {:.2}s top1 {top}", t0.elapsed().as_secs_f64(), m1 - m0, r1 - r0);
+            let (m1, r1) = stat(&e); let c1 = cnt(&e); println!("phase {phase} prefill {p} {:.2}s misses {} read {:.2}s fresh {} calls {} top1 {top}", t0.elapsed().as_secs_f64(), m1 - m0, r1 - r0, c1.0 - c0.0, c1.1 - c0.1);
             let t0 = std::time::Instant::now(); let mut tops = Vec::new();
             for &tk in &toks[at + p..at + p + d] { let lg = e.step(tk, &mut st, &mut |_, _| {}); tops.push((0..lg.len()).max_by(|&i, &j| lg[i].partial_cmp(&lg[j]).unwrap().then(j.cmp(&i))).unwrap()); }
             let (m2, r2) = stat(&e); println!("phase {phase} decode {d} {:.2}s misses {} read {:.2}s tops {:?}", t0.elapsed().as_secs_f64(), m2 - m1, r2 - r1, tops);
