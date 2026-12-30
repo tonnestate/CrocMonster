@@ -403,3 +403,16 @@ after sharing the certificate across scenarios (it depends only on states and po
 - Self-review 2026-12-30: request body capped at 8 MiB (413 before allocation, 6972003); tool input digest canonical.
   External: frequency-based expert eviction (arXiv 2611.15842, 12-27 % fewer copies than LRU): no gain on the short Q9-8 trace
   (48 decode tokens per corpus, history LFU = LRU 47.8 misses/token at C=5000); decayed LFU on longer traces untested; ECache stays LRU for now, the lookahead part is the existing next-layer prefetch (E1-5).
+
+## TC-010 completion, 2026-12-30 (second part)
+
+- Runtime sources live in `runtime/src/` (moved from `tools/`, history kept); a copy of `runtime/` alone passes its tests offline.
+- Model input preservation: dictionary substitution on whole words only, ambiguous entries removed; `ein`/`eine` are articles,
+  not the quantity 1; without a model the verbatim excerpt answers only plain look-ups (no calculation, negation, condition,
+  and no digits for a new fetch); the intent suggestion comes only after the deterministic routes. Generic stop-word removal
+  is not used: its semantic equivalence is not established (the context compiler, like its template, never drops words
+  inside a sentence).
+- Acceptance (single run, empty data dirs): 14 model-free cases against f2b0315, every former correct answer unchanged, 5
+  former wrong answers now "model needed"; 4 model cases: 3 correct (9 not prime, 2x+1 = 7, 79), "Was ist nicht 3+4?" gave
+  −7 (negation read as minus; ambiguous question, not verified correct). Correction: the message of commit 4e36645 says
+  "4 targeted cases correct"; correct is 3 of 4 plus one unverified reading.
