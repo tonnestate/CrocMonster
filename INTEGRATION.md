@@ -175,7 +175,7 @@ Remaining limitations: dictionary answers depend on Wiktionary coverage; 18 of t
 a stored task text, and they, like the room-wall template, stay candidates until a task with a unique typed reading confirms
 them; tasks that the typed composition cannot read are always answered through the model; formalization costs 60–180 s on
 4 vCPU; the memo is invalidated by every binary change (by design); document retrieval ranks by terms and lexical proximity,
-not by meaning; tensor-train compression is not used in the product (no benefit found for the IQ3_S weights); one run per
+not by meaning; tensor-train compression of the IQ3_S weights gives no smaller exact form in the four tensorizations tested (TC-008C correction below); one run per
 case.
 
 ## TC-008B — recombination of existing database capabilities (2026-12-29)
@@ -222,8 +222,8 @@ F-V12 "only what can change the result is necessary"). No research was reopened;
 | T269/T271 parity compensation (XOR-defect identity, primal–dual side) | Boolean constraint problems; T269.1 proved, T271 class-specific | `src/compensate.rs`, `src/select.rs` | count/solve primitives of `formal.rs` and `sqlexec.rs` | work on the smaller of primal/dual side instead of 2^n assignments | as in the sources | select/compensate tests |
 | T138 exact-one residual closure | small hard Exact-One instances | `src/search.rs` | `select` | closure replaced by short search where closure needs linear degree | as in the source | `select.rs` tests |
 | Program equivalence (exact normal form) | rational-function fragment | `src/exact.rs` (`decide`) | capability acceptance (`pipeline.rs`) | repeated formalization and model calls once two templates are proved equal | proof inside the fragment, evidence only outside | `exact.rs` tests |
-| T97 implicit rank reconstruction (A = UV + R over GF(2)) | GF(2) matrix–vector products | `src/linear.rs` | **none**: no GF(2) matrix–vector evaluation lies on a production path | — | not integrated (not forced into a domain without its assumptions) | — |
-| Tensor-train compression / separability | low TT rank of the represented tensor | tools (`tt_weights` test) | **none** | — | not integrated: no benefit found for the IQ3_S weights (TC-007); assessment memberships fit in two machine words, a TT form would add work | `tests/tt_weights.rs` |
+| T97 implicit rank reconstruction (A = UV + R over GF(2)) | GF(2) matrix–vector products y = Ax | `src/linear.rs` (`Factors::find`) | none yet: the production GF(2) work (parity space in `compensate.rs`, affine route in `select.rs`) eliminates by rank but does not evaluate a fixed matrix on many vectors, which is where A = UV + R saves work | — | implemented, no consumer (see rank-reduction table) | `linear.rs` tests |
+| Tensor-train compression / separability (V16 §9.27/§9.32, T266: TT rank depends on axis order) | low TT rank in some axis order | RustedDuck `TensorTrain::try_compress` | weight-tile applicability check (`tests/tt_weights.rs`); no production consumer | — | corrected 2026-12-30: three of four orders had been rejected by a dimension guard before factorization; fixed, all four now factorized (table below) | `tests/tt_weights.rs`, RustedDuck b74f204c |
 
 Costs of the certificate (included in all numbers above): construction 0.2–0.5 ms per process, 2 888 bytes (threshold lists and
 tables), rebuilt instead of stored. Invalidation: the contract string holds every decision-relevant parameter (local cover,
@@ -242,6 +242,41 @@ measurable on this machine.
 | Knowledge graph | none applicable: ranking orders candidates, no certificate | not integrated |
 | Persistent memory | exact canonical keys (answer memo: digest of every input that determines the answer) | existing |
 | Context compilation | exact duplicates removed losslessly; near duplicates merged only with equal numbers and negations | existing (TC-008B) |
-| Tensor operations, attention, inference | exact state reuse for identical prefixes (deterministic kernels); tensor-train not beneficial | existing; TT not integrated |
-| Database execution | RustedDuck kernels (dependency graph, BM25, exact rationals) | existing |
+| Tensor operations, attention, inference | exact state reuse for identical prefixes (deterministic kernels); exact TT over weight tiles now executable in every order, no smaller form found | existing; TT without consumer |
+| Database execution | RustedDuck kernels (dependency graph, BM25, exact rationals); composite GROUP BY keys drop dependent coordinates (rank certificate or other functional dependency), now counted | existing; counters new (RustedDuck e4d21ff0) |
 | Operational assessment | observational quotient, functional dependency tables, slot elimination with reconstruction | **new in TC-008C** |
+
+### Tensor train and rank reduction — correction (2026-12-30)
+
+**Tensor-train guard.** RustedDuck `TensorTrain::compress_uncached` rejected every unfolding with more than `MAX_DIM` = 32
+columns before factorization (`rows>MAX_DIM||suffix>MAX_DIM`). Of the four tensorizations in `tests/tt_weights.rs` only
+32×32 was therefore factorized; [4,8,4,8], [4,4,8,8] and [8,8,4,4] (first unfoldings with 256, 256 and 128 columns) never were.
+The earlier statement "no benefit for the IQ3_S weights" was not supported for those three orders and is withdrawn. Fix
+(RustedDuck b74f204c): bond ranks are bounded by the row count, so only `rows ≤ MAX_DIM` is required; wide unfoldings go to
+the existing exact row kernel (`factor_uncached` → `factor_rows_checked`, work-metered). No new kernel. Tests: equality
+tensor [a=c][b=d] declined in sequential order and compressed interleaved to ranks [1,4,1,8,1] (axis order decides, as in
+V16 §9.27); a separable tensor gives rank one; all-ones [2,8,8] now compresses to 18 of 128 coefficients.
+
+Re-run once with the corrected kernel (file reads only, no inference), 64 tiles (32 each of `blk.20.ffn_gate_exps` and
+`ffn_up_exps`, `Qwen3.6-35B-A3B-GQ3T.gguf`), 4 orders each, 0.34 s in total: all 256 attempts now reach factorization;
+none yields fewer than 1 024 coefficients. For 32×32 a decline means rank ≥ 16 (the train is smaller iff r·64 < 1 024, and a
+32×32 elimination is within the work budget). The middle cut of [4,8,4,8] is the same 32×32 matrix, so that order needs at
+least 4·4 + 4·8·16 + 16·4·8 + 8·8 = 1 104 > 1 024 coefficients: no exact train in that order can be smaller. For the two
+interleaved orders the unfoldings were factorized and gave no smaller train; `try_compress` does not report the ranks of a
+declined train. Status: implemented and executable, no production consumer, no gain on these tiles.
+
+**Rank reduction across the paths.** Domain stays explicit: GF(2) (parity), Q/Z (exact integer/rational elimination),
+Boolean (bitmaps, closure).
+
+| Mechanism (domain) | Kernel | Consumer | Measured | Category |
+|---|---|---|---|---|
+| GF(2) rank elimination, count = 2^(n−rank) (Schaefer affine route; T269/T271 parity space) | `select.rs`, `compensate.rs` on RustedDuck `gf2` | `formal.rs`, `sqlexec.rs` count/solve | work on the smaller of im L / ker Lᵀ instead of 2^n assignments (`compensate.rs` tests) | implemented, production consumer |
+| GF(2) implicit factorization A = UV + R (T97) | `linear.rs` `Factors::find` | none: no fixed GF(2) matrix is applied to many vectors on a production path | — | implemented, no consumer |
+| Composite-key coordinate elimination (Q: Newton coefficient row in the exact row span = rank certificate; other functional dependencies) | RustedDuck `CompositeKeySpace::bind` | every GROUP BY / join over 2–16 stored columns | counters new (e4d21ff0), shown by the shell `.timer`. Native run of the Telekom regression batch (71 statements): 0 binds, 0 declines (its GROUP BYs run on computed CTE relations; the key-space path works on stored columns). Controls through the shell: `GROUP BY a,q,s` on a generated table 3 → 1 coordinates, 2 eliminated as other dependencies (a injective affine); `GROUP BY q,s` (q non-injective quadratic, s = 1000q + 42) 2 → 1, 1 rank-certified, groups exact | implemented, consumer reachable; not reached by this workload |
+| Exact integer TT / matrix factorization (Q) | RustedDuck `tensor.rs` (`factor_rows_checked`, `rank_certificate::factor_runtime`) | weight tiles (check only); SQL observation quotients inside RustedDuck | above | implemented; blocked by representation until b74f204c, now executable, no gain on the tiles |
+| Exact linear solve (Q) | RustedDuck `solve_exact_linear` | `symbolic.rs` (formula fitting) | — | implemented, production consumer |
+| Linear recurrence (Q) | RustedDuck `observable::ScalarRecurrence::fit` | `calc::next_recurrence` (sequences in `sqlexec`, intents) | fitted (Berlekamp–Massey), not certified; the certified `from_transition` needs an explicit transition matrix, which the input does not give | implemented, consumer; certification not applicable |
+| Observational quotient, canonical membership (Boolean) | `assess.rs` (threshold tables, interned membership bitmaps) | `crocmonster assess` | 121 join rows instead of 12 100; 0 policy evaluations; certificate 2 888 bytes, 0.2–0.5 ms | implemented, production consumer |
+| Minimal DFA (Boolean, Myhill–Nerode quotient) | `regex-automata` | intent recognition | — | implemented, production consumer (standard construction) |
+| Rank reduction of attention / model states (floating point) | — | — | an exact rank cut would change outputs; decision equivalence requires exact reuse (`statecache`) | not applicable (assumption fails) |
+| Knowledge graph, context compilation (text) | — | — | no algebraic matrix whose rank decides anything; exact canonical keys and duplicate removal are used | not applicable |

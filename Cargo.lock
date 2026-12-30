@@ -252,7 +252,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "rustedduck"
 version = "0.1.0"
-source = "git+https://github.com/tonnestate/RustedDuck?rev=b11f59a071c2deabe80774081740db985ba68848#b11f59a071c2deabe80774081740db985ba68848"
+source = "git+https://github.com/tonnestate/RustedDuck?rev=b74f204ca840cc323ea7b6f17e380f57058f2659#b74f204ca840cc323ea7b6f17e380f57058f2659"
 dependencies = [
  "getrandom",
  "libc",
