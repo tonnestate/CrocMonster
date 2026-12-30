@@ -581,16 +581,22 @@ fn ranking_around_seeds_equals_full_ranking() {
     add(&mut batch, "c.md", b"# Elsewhere\n\nNothing in common with the others.\n\n");
     k.commit(batch, "first").unwrap();
     let view = k.view("lexical-v1").unwrap().unwrap();
-    let policy = [Follow { label: CONTAINS, forward: 1.0, backward: 1.0 }];
     let seed = [(&a.revision.key, 1.0)];
-    let full = view.graph.ranking(&policy).unwrap().rank(&seed, 99).unwrap();
-    let near = view.graph.ranking_around(&policy, &[a.revision.key.clone()]).unwrap().rank(&seed, 99).unwrap();
-    let positive = |r: &[(crocmonster::version::ObjectKey, f64)]| r.iter().filter(|x| x.1 > 0.0).cloned().collect::<Vec<_>>();
-    let (full, near) = (positive(&full), positive(&near));
-    assert_eq!(full.len(), near.len());
-    for (f, n) in full.iter().zip(&near) {
-        assert_eq!(f.0, n.0);
-        assert!((f.1 - n.1).abs() <= 1e-12 * f.1.abs().max(1.0), "{f:?} vs {n:?}");
+    let docs = |r: Vec<(crocmonster::version::ObjectKey, f64)>| r.into_iter().filter(|x| x.1 > 0.0 && x.0.name.ends_with(".md")).collect::<Vec<_>>();
+    // symmetric weights: the cost rule picks the two-step document graph (no segment nodes); backward 0: bipartite stream
+    for (backward, tolerance) in [(1.0, 1e-8), (0.0, 1e-12)] {
+        let policy = [Follow { label: CONTAINS, forward: 1.0, backward }];
+        let full = docs(view.graph.ranking(&policy).unwrap().rank(&seed, 99).unwrap());
+        let all = view.graph.ranking_around(&policy, &[a.revision.key.clone()]).unwrap().rank(&seed, 99).unwrap();
+        assert_eq!(all.iter().all(|x| x.0.name.ends_with(".md")), backward > 0.0, "mode for backward {backward}");
+        let near = docs(all);
+        assert_eq!(full.len(), near.len());
+        for (f, n) in full.iter().zip(&near) {
+            assert_eq!(f.0, n.0);
+            assert!((f.1 - n.1).abs() <= tolerance * f.1.abs().max(1.0), "{f:?} vs {n:?}");
+        }
+        if backward > 0.0 {
+            assert!(near.iter().any(|r| r.0.name.ends_with("b.md")) && !near.iter().any(|r| r.0.name.ends_with("c.md")));
+        }
     }
-    assert!(near.iter().any(|r| r.0.name.ends_with("b.md")) && !near.iter().any(|r| r.0.name.ends_with("c.md")));
 }

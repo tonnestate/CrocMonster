@@ -393,6 +393,7 @@ impl<'a> Graph<'a> {
         Ok(Ranking {
             graph,
             links: self,
+            two_step: false,
             #[cfg(unix)]
             _held: held,
         })
@@ -410,7 +411,11 @@ impl<'a> Graph<'a> {
         #[cfg(unix)]
         let held = self.db.reserve_memory(RANKING + (4 << 20)).map_err(Error::Memory)?;
         let mut builder = StreamedGraphBuilder::new(self.directory, RANKING);
+        let (forward, backward): (f64, f64) = (policy.iter().map(|f| f.forward).sum(), policy.iter().map(|f| f.backward).sum());
         let (mut documents, mut segments) = (BTreeSet::new(), HashSet::new());
+        // occurrences (document, segment, multiplicity) of the component, kept for the two-step choice up to a bound
+        let mut occurrences: BTreeMap<(NodeName, NodeName), f64> = BTreeMap::new();
+        let mut streamed = false;
         let mut queue: VecDeque<ObjectKey> = seeds.iter().filter(|k| documents.insert((*k).clone())).cloned().collect();
         while let Some(key) = queue.pop_front() {
             let Some(bytes) = self.get(&key) else { continue };
@@ -419,9 +424,21 @@ impl<'a> Graph<'a> {
             for n in 0..manifest.parts() {
                 for e in manifest.part(n, |k| self.get(k)).ok_or(Error::Corrupt)?.1 {
                     let segment: NodeName = e[..32].try_into().expect("32 bytes");
-                    for f in policy {
-                        builder.push(document, segment, f.forward)?;
-                        builder.push(segment, document, f.backward)?;
+                    if streamed {
+                        for f in policy {
+                            builder.push(document, segment, f.forward)?;
+                            builder.push(segment, document, f.backward)?;
+                        }
+                    } else {
+                        *occurrences.entry((document, segment)).or_default() += 1.0;
+                        // ponytail: two-step only for components up to 2^20 occurrences; larger ones stream bipartite
+                        if occurrences.len() > 1 << 20 {
+                            for ((d, s), m) in std::mem::take(&mut occurrences) {
+                                builder.push(d, s, m * forward)?;
+                                builder.push(s, d, m * backward)?;
+                            }
+                            streamed = true;
+                        }
                     }
                     if segments.insert(segment) {
                         self.each_source(&segment_key(&segment), |o| {
@@ -434,10 +451,34 @@ impl<'a> Graph<'a> {
                 }
             }
         }
+        // Two-step operator Dokument -> Abschnitt -> Dokument (exact for document scores, see Ranking::rank) when it is cheaper:
+        // per iteration 3 visits per node plus one per edge; the two-step form needs half the iterations.
+        let mut two_step = false;
+        if !streamed && forward > 0.0 && backward > 0.0 {
+            let mut by_segment: BTreeMap<NodeName, Vec<(NodeName, f64)>> = BTreeMap::new();
+            for (&(d, s), &m) in &occurrences { by_segment.entry(s).or_default().push((d, m)); }
+            let docs: BTreeSet<NodeName> = occurrences.keys().map(|k| k.0).collect();
+            let bipartite = 3 * (docs.len() + by_segment.len()) + 2 * occurrences.len();
+            let folded = 3 * docs.len() + by_segment.values().map(|l| l.len() * l.len()).sum::<usize>();
+            two_step = folded < 2 * bipartite;
+            if two_step {
+                for list in by_segment.values() {
+                    let degree: f64 = list.iter().map(|x| x.1).sum();
+                    for &(i, mi) in list { for &(j, mj) in list { builder.push(i, j, mi * mj / degree)?; } }
+                }
+            }
+        }
+        if !two_step {
+            for ((d, s), m) in occurrences {
+                builder.push(d, s, m * forward)?;
+                builder.push(s, d, m * backward)?;
+            }
+        }
         let graph = builder.finish()?;
         Ok(Ranking {
             graph,
             links: self,
+            two_step,
             #[cfg(unix)]
             _held: held,
         })
@@ -477,6 +518,8 @@ fn least_key() -> ObjectKey {
 pub struct Ranking<'g, 'a> {
     graph: StreamedGraph,
     links: &'g Graph<'a>,
+    /// Graph over documents only (two-step operator): damping d², scores scaled by 1/(1+d), segments not ranked.
+    two_step: bool,
     #[cfg(unix)]
     _held: MemoryReservation,
 }
@@ -497,8 +540,13 @@ impl Ranking<'_, '_> {
             return Ok(vec![]);
         }
         // Any graph size: the number of iterations is limited, not the work.
-        let options = PprOptions { max_work: usize::MAX, ..PprOptions::default() };
-        let result = self.graph.personalized_pagerank(&usable, options, limit)?;
+        let mut options = PprOptions { max_work: usize::MAX, ..PprOptions::default() };
+        // Document seeds on a bipartite graph: every second step returns to the documents, so the document part of the fixed
+        // point is the PPR of the two-step operator with damping d², times 1/(1+d).
+        let d = options.damping;
+        if self.two_step { options.damping = d * d; }
+        let mut result = self.graph.personalized_pagerank(&usable, options, limit)?;
+        if self.two_step { for r in &mut result.ranked { r.1 /= 1.0 + d; } }
         if !result.converged {
             return Err(StreamedGraphError::Graph(GraphError::NumericalFailure).into());
         }
