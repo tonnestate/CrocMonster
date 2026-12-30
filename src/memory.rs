@@ -80,6 +80,8 @@ impl Memory {
         }
         if v < 6 {
             // v6 (TC-010): "das heißt" and "that is" are not always "d. h." / "i.e." ("wie das heißt", "that is wrong"): removed
+            // "ein"/"eine" are articles, not the quantity 1, in "Ist 9 eine Primzahl?" (was read as primes(9, 1) = 0); "eins" stays
+            for p in ["ein", "eine"] { self.db.execute(&format!("DELETE FROM croc_lexicon WHERE phrase='{}' AND kind='{}'", hex(p.as_bytes()), hex(b"number"))).map_err(|e| format!("{e:?}"))?; }
             for p in ["das heißt", "that is"] { self.db.execute(&format!("DELETE FROM croc_lexicon WHERE phrase='{}'", hex(p.as_bytes()))).map_err(|e| format!("{e:?}"))?; }
         }
         self.db.execute("DELETE FROM croc_meta WHERE k='schema'").map_err(|e| format!("{e:?}"))?;
@@ -211,7 +213,6 @@ impl Memory {
         let de = ["null", "eins", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun", "zehn", "elf", "zwölf", "dreizehn", "vierzehn", "fünfzehn", "sechzehn", "siebzehn", "achtzehn", "neunzehn", "zwanzig"];
         let en = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
         for (i, (d, e)) in de.iter().zip(en).enumerate() { self.add_lexicon(d, &i.to_string(), "number")?; self.add_lexicon(e, &i.to_string(), "number")?; }
-        self.add_lexicon("ein", "1", "number")?; self.add_lexicon("eine", "1", "number")?;
         for (d, e, v) in [("dreißig", "thirty", 30), ("vierzig", "forty", 40), ("fünfzig", "fifty", 50), ("sechzig", "sixty", 60), ("siebzig", "seventy", 70), ("achtzig", "eighty", 80), ("neunzig", "ninety", 90), ("hundert", "hundred", 100), ("tausend", "thousand", 1000)] {
             self.add_lexicon(d, &v.to_string(), "number")?; self.add_lexicon(e, &v.to_string(), "number")?;
         }

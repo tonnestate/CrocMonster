@@ -68,7 +68,7 @@ pub struct Receipt {
 }
 
 /// Negation words of a text (German and English), compared before two near-duplicates are merged.
-fn negations(s: &str) -> Vec<String> {
+pub fn negations(s: &str) -> Vec<String> {
     const NEG: [&str; 16] = ["nicht", "kein", "keine", "keinen", "keiner", "keinem", "keines", "nie", "niemals", "ohne", "not", "no", "never", "none", "without", "nor"];
     let mut v: Vec<String> = s.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| NEG.contains(w) || w.ends_with("n't")).map(str::to_string).collect();
     v.sort();

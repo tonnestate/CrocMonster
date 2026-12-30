@@ -36,7 +36,9 @@ fn admit_call(txt: &str, cut: bool, think: bool) -> bool {
 }
 
 #[derive(Default, Clone, Debug)]
-struct Stats { calls: usize, calls_reused: usize, prompt: usize, reused: usize, generated: usize, prompt_ms: f64, gen_ms: f64, route: String, steps: Vec<String> }
+struct Stats { calls: usize, calls_reused: usize, prompt: usize, reused: usize, generated: usize, prompt_ms: f64, gen_ms: f64, route: String, steps: Vec<String>,
+    /// intent suggestion without a model: answered only when no later deterministic route (word problem, operations) applies
+    suggestion: Option<(String, String)> }
 impl Stats {
     fn add(&mut self, u: &llm::Use) { self.calls += 1; self.prompt += u.prompt; self.reused += u.reused; self.generated += u.generated; self.prompt_ms += u.prompt_ms; self.gen_ms += u.gen_ms; }
 }
@@ -246,8 +248,8 @@ impl St {
             }
             Outcome::None => {
                 if !self.m.available() { if let Some(r) = rec.suggest(&u.form) {
-                    st.route = "2 intent: suggestion".into(); st.steps.push(format!("no grammar accepts \"{}\"; nearest example of {} (similarity only, nothing executed)", u.form, r.intent));
-                    return Some((format!("Das kann ich so nicht sicher zuordnen. Meinst du eine Frage der Form „{}“? Bitte formuliere sie so, dann rechne ich exakt.", r.example), "Intent-Erkennung: Vorschlag, nichts ausgeführt".into()));
+                    st.steps.push(format!("no grammar accepts \"{}\"; nearest example of {} (similarity only, nothing executed)", u.form, r.intent));
+                    st.suggestion = Some((format!("Das kann ich so nicht sicher zuordnen. Meinst du eine Frage der Form „{}“? Bitte formuliere sie so, dann rechne ich exakt.", r.example), "Intent-Erkennung: Vorschlag, nichts ausgeführt".into()));
                 } }
                 None
             }
@@ -572,7 +574,13 @@ impl St {
         // without weights the knowledge routes still answer, extractively: the stored or fetched text itself, with its source
         if !self.m.available() {
             let kw0: Vec<String> = context::keywords(q).into_iter().collect();
-            let fetched = (facts0.is_empty() && factual && !kw0.is_empty() && msgs.len() == 1).then(|| web::wikipedia(&kw0.join(" "), lang_of(q))).flatten().map(|(title, text, url)| {
+            // a verbatim excerpt answers only plain look-ups: a calculation, a negation or a condition would be dropped by the
+            // keyword excerpt ("Was ist nicht 3+4?", "Wenn x gleich 3 ist, ...") and the answer would not be the one asked for; a new
+            // keyword fetch also needs a question without digits ("Was ist ein Drittel von 9?" fetched the article on 3)
+            let lq = format!(" {} ", q.to_lowercase());
+            let plain = !signal && context::negations(q).is_empty() && ![" wenn ", " falls ", " sofern ", " if ", " unless "].iter().any(|w| lq.contains(w));
+            let facts0: Vec<crocmonster::memory::Fact> = if plain { facts0 } else { Vec::new() };
+            let fetched = (plain && !q.chars().any(|c| c.is_ascii_digit()) && facts0.is_empty() && factual && !kw0.is_empty() && msgs.len() == 1).then(|| web::wikipedia(&kw0.join(" "), lang_of(q))).flatten().map(|(title, text, url)| {
                 let name = format!("wiki/{}/{title}", lang_of(q));
                 if let Some(m) = self.mem.as_mut() { let _ = m.add_fact(&name, &text, "Wikipedia", &url, 30); }
                 crocmonster::memory::Fact { name, text, source: "Wikipedia".into(), url, fetched: 0, score: 1.0 } });
@@ -580,6 +588,7 @@ impl St {
                 st.route = if facts0.is_empty() { "6 web retrieval (extractive)".into() } else { "5 knowledge store (extractive)".into() };
                 return (format!("{}\n\nQuelle: {} {}", excerpt(&f.text, &kw0), f.source, f.url), "Wissensspeicher / Wikipedia, wörtlicher Auszug ohne Modell".into());
             }
+            if let Some(r) = st.suggestion.take() { st.route = "2 intent: suggestion".into(); return r; }
             st.route = "no model".into(); return (NO_MODEL.into(), String::new());
         }
         // context: conversation history + long inputs, compiled with the real tokenizer (CogC port) when they exceed the budget
