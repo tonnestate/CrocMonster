@@ -38,7 +38,7 @@ Status: **proposed**, 2026-12-22. These parts exist in code: CrocIR (`src/ir.rs`
 | CrocSymbol | object → symbol with content hash and expansion | versioned in RustedDuck | `symbol.column-encoding`, `context.plan` |
 | CrocGraph | graph and seeds → ranked nodes | graph version in RustedDuck | `graph.*` |
 | CrocAtlas | query, `Bounds` → `Candidate`s | none of its own | `retrieval.*`, `graph.*`, `context.plan` |
-| CrocCore | tokens, state → output, state | session state | no existing implementation |
+| CrocCore | tokens, state → output, state | session state | E1 runtime, package `crocmonster-runtime`, contract §8 |
 | CrocAttention | query, state handle → candidates, state | owned by the CrocCore session | no existing implementation |
 | RustedDuck | commit or query → version or rows | all durable state | `persistence.*` |
 | CogC | context request → context packet and receipt | none | `context.plan`; Python version as reference |
@@ -93,3 +93,38 @@ An error or cancellation before step 4 leaves no durable change.
 | Receipts and knowledge | They use two RustedDuck stores; `UnifiedDatabase` could commit both together |
 | 100 GB limit | All files of the store count, indexes included. Open: temporary files of a ranking, models and caches |
 | Cancellation and permissions | Who may stop or start an operation |
+
+## 8. E1 inference runtime contract `e1/1` (TC-010, 2026-12-30)
+
+Fixed before the extraction; the extraction only moved the build unit. Package `crocmonster-runtime` (directory
+`runtime/`) compiles the same files CrocMonster compiled before (`tools/engine.rs`, `tok.rs`, `sample.rs`, `e1.rs` with
+`gguf.rs`, `vdot.rs`, `iqtables.rs`, `uniflags.rs`): one implementation, no fork, no copied kernel. CrocMonster re-exports
+them as `crocmonster::{e1, engine, tok, sample}`, so every existing path still resolves. Dependencies of the runtime:
+the standard library and `regex-automata` only (no RustedDuck). Standalone use: `cargo install --path runtime`, binary
+`croc-e1 MODEL.gguf [--max N] [--program] < prompt`.
+
+Stable surface (`crocmonster_runtime::e1`; additive changes keep `e1/1`, any other change needs `e1/2` and owner approval):
+
+| Item | Contract |
+|---|---|
+| `NAME = "e1"`, `CONTRACT = "e1/1"` | backend and contract identity, part of every execution record |
+| `PROGRAM_GRAMMAR` | regular language of the formalization programs; `generate` compiles it to a byte DFA |
+| `backend_files(lib) -> Vec<String>` | files whose change invalidates stored states (the executable; `lib` ignored) |
+| `Use {prompt, reused, generated, prompt_ms, gen_ms, conf}` | per-call usage: evaluated prompt tokens, reused prefix tokens, generated tokens, times, confidence |
+| `Llm::load(lib, model, n_ctx, threads, batch)` | loads tokenizer and weights from one GGUF file; `lib`, `n_ctx`, `batch` ignored (reference-backend arguments), threads from the engine settings |
+| `encode`, `count`, `piece`, `decode`, `is_eog` | tokenizer: text → ids, id count, bytes of one id, ids → text (lossy UTF-8), end-of-generation ids |
+| `feed(toks) -> Result<Use>` | context becomes exactly `toks`: continue if the history is a prefix, else restore the longest snapshot that is a strict prefix, else start from zero; at least one token is evaluated; error on empty rest or deadline |
+| `keep(toks) -> Result<Vec<u8>>` | keeps the state after `toks` as a snapshot (at most `CROC_SNAPS`, default 6, least recently used out) and returns its bytes |
+| `state()`, `set_state(bytes, toks) -> bool` | state bytes of the current context; adopting bytes succeeds only if their position equals `toks.len()`, otherwise the context is reset and false returned. State bytes are valid only with the same `backend_files` content |
+| `has_snap(toks) -> bool` | whether a snapshot for exactly `toks` is held |
+| `generate(prompt, max, grammar, stop) -> Result<(String, Use)>` | `feed(prompt)`, then greedy decoding of at most `max` tokens; with a grammar every token keeps the text inside the language and end-of-generation is allowed only where the text is complete; `stop(text)` ends early; `deadline` ends prompt processing and generation |
+| public fields | `n_vocab`, `hist` (evaluated ids), `snaps`, `total` (sum of `Use`), `deadline`, `want_conf` (false skips the confidence pass) |
+
+Settings in the contract: `CROC_SNAPS`, `CROC_CHUNK` (prompt chunk, default 512), `CROC_ECACHE_MB`, `ENG_NTH` (threads,
+default 4). Unset variables give the contract behaviour. All other `ENG_*` variables are research levers outside the
+contract and may change. Not in the contract: `engine` and `tok` internals, the byte layout of states.
+
+Checks: `cargo test -p crocmonster-runtime` (compile-time signature check of every item above, grammar compiles, engine
+unit tests); CrocMonster builds against the re-export unchanged, its tests run unchanged. Non-regression of latency,
+memory and output follows from identical sources and the identical release profile; it is checked by build and tests,
+not by new model runs.

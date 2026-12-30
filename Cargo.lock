@@ -87,10 +87,18 @@ name = "crocmonster"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crocmonster-runtime",
  "petgraph",
  "regex-automata",
  "rustedduck",
  "serde_json",
+]
+
+[[package]]
+name = "crocmonster-runtime"
+version = "1.0.0"
+dependencies = [
+ "regex-automata",
 ]
 
 [[package]]

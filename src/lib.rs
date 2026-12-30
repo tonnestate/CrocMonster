@@ -35,10 +35,8 @@ pub mod symbol;
 pub mod units;
 pub mod word;
 // TC-007: the native inference engine E1 and its adapters are library modules of the product
-#[path = "../tools/engine.rs"] #[allow(dead_code, unused_variables, unused_mut)] pub mod engine;
-#[path = "../tools/tok.rs"] #[allow(dead_code)] pub mod tok;
-#[path = "../tools/sample.rs"] #[allow(dead_code)] pub mod sample;
-#[path = "../tools/e1.rs"] pub mod e1;
+// TC-010: they live in the separately installable package `crocmonster-runtime` (same source files); old paths unchanged
+pub use crocmonster_runtime::{e1, engine, sample, tok};
 #[path = "../tools/web.rs"] pub mod web;
 
 pub use rustedduck::gf2::dynamic::BitVector;

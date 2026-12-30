@@ -1,0 +1,14 @@
+[package]
+name = "crocmonster-runtime"
+version = "1.0.0"
+edition = "2021"
+description = "CrocMonster E1 inference runtime: native GGUF engine, tokenizer, grammar-constrained decoding (contract: INTERFACES.md §8)"
+publish = false
+
+[dependencies]
+# grammar-constrained decoding (byte DFA over token pieces); same pin as crocmonster
+regex-automata = { version = "=0.4.19", default-features = false, features = ["std", "syntax", "dfa-build", "dfa-search"] }
+
+[[bin]]
+name = "croc-e1"
+path = "src/main.rs"
