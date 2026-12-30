@@ -15,7 +15,7 @@ fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 fn unhex(s: &str) -> String { String::from_utf8_lossy(&(0..s.len() / 2).filter_map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect::<Vec<u8>>()).into_owned() }
 pub fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 
-const SCHEMA: i64 = 5;
+const SCHEMA: i64 = 6;
 
 #[derive(Clone)]
 pub struct Fact { pub name: String, pub text: String, pub source: String, pub url: String, pub fetched: i64, pub score: f64 }
@@ -77,6 +77,10 @@ impl Memory {
                 self.put_doc(&n, &t)?;
                 self.db.execute(&format!("UPDATE croc_fact SET text='' WHERE name='{}'", r[0])).map_err(|e| format!("{e:?}"))?;
             }
+        }
+        if v < 6 {
+            // v6 (TC-010): "das heißt" and "that is" are not always "d. h." / "i.e." ("wie das heißt", "that is wrong"): removed
+            for p in ["das heißt", "that is"] { self.db.execute(&format!("DELETE FROM croc_lexicon WHERE phrase='{}'", hex(p.as_bytes()))).map_err(|e| format!("{e:?}"))?; }
         }
         self.db.execute("DELETE FROM croc_meta WHERE k='schema'").map_err(|e| format!("{e:?}"))?;
         self.db.execute(&format!("INSERT INTO croc_meta VALUES('schema','{SCHEMA}')")).map_err(|e| format!("{e:?}"))?;
@@ -217,7 +221,7 @@ impl Memory {
                         ("folgt als nächstes", "next"), ("nächste zahl", "next"), ("nächste glied", "next"), ("next number", "next"), ("next term", "next"), ("comes next", "next")] {
             self.add_lexicon(p, op, "operation")?;
         }
-        for (p, c) in [("zum beispiel", "z. B."), ("beziehungsweise", "bzw."), ("unter anderem", "u. a."), ("das heißt", "d. h."), ("for example", "e.g."), ("that is", "i.e."),
+        for (p, c) in [("zum beispiel", "z. B."), ("beziehungsweise", "bzw."), ("unter anderem", "u. a."), ("for example", "e.g."),
                        ("kilometer pro stunde", "km/h"), ("quadratmeter", "m²"), ("prozent", "%"), ("percent", "%")] {
             self.add_lexicon(p, c, "abbreviation")?;
         }
@@ -336,7 +340,7 @@ mod tests {
         assert!(m.fact("wiki/de/Gold").unwrap().text.contains("hat die Ordnungszahl"));
         m.add_answer("k1", "48.500 Euro", "Text", "5 document");
         assert_eq!(m.answer("k1", "Was kostet das Dach?").map(|a| a.0), Some("48.500 Euro".to_string()));
-        assert_eq!(m.rows("SELECT v FROM croc_meta WHERE k='schema'")[0][0], "5");
+        assert_eq!(m.rows("SELECT v FROM croc_meta WHERE k='schema'")[0][0], "6");
         let h = m.rows("SELECT text FROM croc_fact_hist");
         assert!(unhex(&h[0][0]).contains("chemisches Element"), "history keeps the superseded text");
         assert!(m.rows("SELECT name FROM croc_fact WHERE text <> ''").is_empty(), "fact text stored once, in croc_doc");

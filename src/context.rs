@@ -84,21 +84,26 @@ fn numbers(s: &str) -> Vec<String> {
 }
 
 /// Apply dictionary entries whose replacement costs fewer real tokens than the phrase (measured on the whole text, not on
-/// character length). Returns (text, applied entries, tokens saved).
+/// character length). Returns (text, applied entries, tokens saved). Only whole words are replaced ("prozentsatz" stays), and a
+/// text whose lower-case form changes byte length is left unchanged (no index drift): the input reaches the model as it was
+/// unless the replacement is the same word sequence.
 pub fn substitute(text: &str, dict: &[Entry], count: &dyn Fn(&str) -> usize) -> (String, Vec<String>, usize) {
     let mut t = text.to_string();
     let (mut applied, mut saved) = (Vec::new(), 0usize);
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
     for e in dict {
-        if e.phrase.is_empty() { continue; }
+        let ph = e.phrase.to_lowercase();
+        if ph.is_empty() { continue; }
         let lower = t.to_lowercase();
-        if !lower.contains(&e.phrase.to_lowercase()) { continue; }
-        let mut out = String::new();
-        let mut rest = t.as_str();
-        while let Some(i) = rest.to_lowercase().find(&e.phrase.to_lowercase()) {
-            if !rest.is_char_boundary(i) || !rest.is_char_boundary(i + e.phrase.len()) { break; }
-            out.push_str(&rest[..i]); out.push_str(&e.canon); rest = &rest[i + e.phrase.len()..];
+        if lower.len() != t.len() || !lower.contains(&ph) { continue; }
+        let (mut out, mut last) = (String::new(), 0);
+        for (i, _) in lower.match_indices(&ph) {
+            let j = i + ph.len();
+            if i < last || !t.is_char_boundary(i) || !t.is_char_boundary(j) || word(lower[..i].chars().next_back()) || word(lower[j..].chars().next()) { continue; }
+            out.push_str(&t[last..i]); out.push_str(&e.canon); last = j;
         }
-        out.push_str(rest);
+        if last == 0 { continue; }
+        out.push_str(&t[last..]);
         let (before, after) = (count(&t), count(&out));
         if after < before { saved += before - after; applied.push(format!("{} -> {}", e.phrase, e.canon)); t = out; }
     }
@@ -201,6 +206,16 @@ mod tests {
         assert!(r.fidelity_ok);
         assert!(r.substitutions.is_empty(), "word count is unchanged by the substitution, so it must not apply");
         assert_eq!((r.exact_dups, r.near_merged), (0, 1));
+    }
+    #[test]
+    fn substitution_replaces_whole_words_only() { // TC-010: the model input changes only by an equal word sequence
+        let count = |s: &str| s.chars().count();
+        let dict = vec![Entry { phrase: "prozent".into(), canon: "%".into() }, Entry { phrase: "zum beispiel".into(), canon: "z. B.".into() }];
+        let (t, applied, _) = substitute("Der Prozentsatz steigt um 20 Prozent, zum Beispiel heute.", &dict, &count);
+        assert_eq!(t, "Der Prozentsatz steigt um 20 %, z. B. heute.");
+        assert_eq!(applied.len(), 2);
+        let (t, applied, _) = substitute("Prozentual nicht, Beispielprozent auch nicht.", &dict, &count);
+        assert_eq!((t.as_str(), applied.len()), ("Prozentual nicht, Beispielprozent auch nicht.", 0));
     }
     #[test]
     fn contradictory_near_duplicates_are_kept_apart() { // TC-008B §6
