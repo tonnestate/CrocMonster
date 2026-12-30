@@ -16,6 +16,7 @@ pub mod ir;
 #[cfg(unix)]
 pub mod knowledge;
 pub mod lexicon;
+pub mod input;
 pub mod intent;
 pub mod exact;
 pub mod linear;
@@ -26,6 +27,7 @@ pub mod select;
 pub mod sqlexec;
 pub mod context;
 pub mod memory;
+pub mod numread;
 pub mod startup;
 pub mod statecache;
 mod runs;

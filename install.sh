@@ -5,6 +5,7 @@
 #
 #   ./install.sh [PREFIX]                      installs PREFIX/bin/crocmonster (default ~/.local) and initializes the data dir
 #   CROC_WEIGHTS=FILE.gguf ./install.sh        also provisions the supported weights into DATA/models (checksum verified)
+#   CROC_LID=lid.176.bin ./install.sh          also provisions the language identification model (checksum verified)
 #   CROC_LEXICON=openthesaurus.txt ./install.sh  imports a synonym-set file (OpenThesaurus text format, LGPL, not shipped)
 #
 # Without weights every non-neural route works (exact mathematics, verified capabilities, intents, dictionary, knowledge,
@@ -29,6 +30,13 @@ if [ -n "${CROC_WEIGHTS:-}" ]; then
   fi
   ln -f "$CROC_WEIGHTS" "$DATA/models/$name" 2>/dev/null || cp "$CROC_WEIGHTS" "$DATA/models/$name"
   echo "weights: $DATA/models/$name"
+fi
+
+# optional language identification model (fastText lid.176, CC BY-SA 3.0; https://dl.fbaipublicfiles.com/fasttext/supervised-models/lid.176.bin)
+if [ -n "${CROC_LID:-}" ]; then
+  got=$(sha256sum "$CROC_LID" | awk '{print $1}')
+  [ "$got" = "7e69ec5451bc261cc7844e49e4792a85d7f09c06789ec800fc4a44aec362764e" ] || { echo "checksum mismatch for $CROC_LID"; exit 2; }
+  cp "$CROC_LID" "$DATA/models/lid.176.bin"; echo "language model: $DATA/models/lid.176.bin"
 fi
 
 # configuration template (the process environment keeps priority); written once, never overwritten

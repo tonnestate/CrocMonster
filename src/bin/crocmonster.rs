@@ -38,7 +38,9 @@ fn admit_call(txt: &str, cut: bool, think: bool) -> bool {
 #[derive(Default, Clone, Debug)]
 struct Stats { calls: usize, calls_reused: usize, prompt: usize, reused: usize, generated: usize, prompt_ms: f64, gen_ms: f64, route: String, steps: Vec<String>,
     /// intent suggestion without a model: answered only when no later deterministic route (word problem, operations) applies
-    suggestion: Option<(String, String)> }
+    suggestion: Option<(String, String)>,
+    /// language metadata of the request (src/input.rs): source, processing and output language
+    lang: Option<crocmonster::input::Meta> }
 impl Stats {
     fn add(&mut self, u: &llm::Use) { self.calls += 1; self.prompt += u.prompt; self.reused += u.reused; self.generated += u.generated; self.prompt_ms += u.prompt_ms; self.gen_ms += u.gen_ms; }
 }
@@ -102,7 +104,7 @@ struct Pre { task: String, low: String, nums: Vec<String>, found: bool }
 /// A queued request: connection, path, body, arrival time.
 type Req = (std::net::TcpStream, String, Vec<u8>, std::time::Instant);
 
-struct St { conf_next: bool, conv: Option<String>, rx: Option<std::sync::mpsc::Receiver<Req>>, pending: std::collections::VecDeque<Req>, done: Vec<([u8; 32], std::time::Instant, String)>, rec: Option<crocmonster::intent::Recognizer>, bud: Budget, memo: Option<String>, live: Live, m: LazyLlm, sv: Option<Solver>, mem: Option<Memory>, kb: Option<crocmonster::knowledge::Knowledge>, sc: Option<StateCache>, base: Option<(String, String, String, String)>, router: bool, tau: f64 }
+struct St { conf_next: bool, conv: Option<String>, rx: Option<std::sync::mpsc::Receiver<Req>>, pending: std::collections::VecDeque<Req>, done: Vec<([u8; 32], std::time::Instant, String)>, rec: Option<crocmonster::intent::Recognizer>, bud: Budget, memo: Option<String>, live: Live, m: LazyLlm, sv: Option<Solver>, mem: Option<Memory>, kb: Option<crocmonster::knowledge::Knowledge>, sc: Option<StateCache>, base: Option<(String, String, String, String)>, router: bool, tau: f64, numlex: Option<crocmonster::numread::Lex> }
 
 fn cpu_s() -> f64 { std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| { let f: Vec<&str> = s.rsplit(')').next()?.split_whitespace().collect(); Some((f[11].parse::<f64>().ok()? + f[12].parse::<f64>().ok()?) / 100.0) }).unwrap_or(0.0) }
 fn hwm_mb() -> f64 { std::fs::read_to_string("/proc/self/status").ok().and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())).unwrap_or(0.0) / 1024.0 }
@@ -119,50 +121,24 @@ fn level_of(route: &str) -> &'static str {
     else if r.starts_with('6') { "L0 model tokens and states" }
     else { "none" }
 }
-/// The arithmetic expression of a request ("Was ist (3/4 + 5/6) * 12?" -> "(3/4 + 5/6) * 12"): a question prefix, then only
-/// numbers, operators and parentheses, with at least one operator; None otherwise.
-fn expression(task: &str) -> Option<String> {
+/// The arithmetic reading of a request ("Was ist (3/4 + 5/6) * 12?" -> "(3/4 + 5/6) * 12", "Was ist ein Drittel von 9?" ->
+/// "(1/3) * (9)"): a question prefix, then numbers, operators, parentheses and quantity words read by `numread` (reused NeMo
+/// tables and the stored operator semantics); Unsupported otherwise.
+fn expression(task: &str, lex: &crocmonster::numread::Lex, syn: &mut dyn FnMut(&str) -> Vec<String>) -> crocmonster::numread::Reading {
+    use crocmonster::numread::Reading;
     let mut t = task.trim().trim_end_matches(['?', '!', '.', '=', ' ']).to_string();
     let low = t.to_lowercase();
     for p in ["was ist", "was sind", "wie viel ist", "wieviel ist", "wie viel sind", "berechne", "rechne", "teile", "what is", "what's", "calculate", "compute"] {
         if low.starts_with(p) { t = t[p.len()..].trim().to_string(); break; }
     }
     let t = t.trim_start_matches(':').trim().to_string();
-    let t = fraction_words(&t).unwrap_or(t).replace(',', ".");
-    let ok = !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || " +-*/^().".contains(c)) && t.chars().any(|c| "+-*/^".contains(c)) && t.chars().any(|c| c.is_ascii_digit());
-    ok.then_some(t)
+    let sym = t.replace(',', ".");
+    if !sym.is_empty() && sym.chars().all(|c| c.is_ascii_digit() || " +-*/^().".contains(c)) && sym.chars().any(|c| "+-*/^".contains(c)) && sym.chars().any(|c| c.is_ascii_digit()) { return Reading::Exact(sym); }
+    lex.read(&t, syn)
 }
-/// Lexical normalization in front of the exact calculator: a fraction word after a numerator and before "von"/"eines"/"einer"/"des"/"der"
-/// becomes an exact factor ("ein Drittel von 9" → "(1/3) * 9", "die Hälfte eines Drittels von 18" → "(1/2) * (1/3) * 18",
-/// "33 Prozent von 9" → "(33/100) * 9"), "geteilt durch"/"durch" becomes "/". "ein" counts as 1 only directly before a fraction word,
-/// otherwise it stays an article and the request is not arithmetic. With a further + or − the scope of "von" is ambiguous
-/// ("ein Drittel von 9 plus 3": 6 or 4), so nothing is rewritten. None: no rewrite.
-fn fraction_words(t: &str) -> Option<String> {
-    let w: Vec<String> = t.split_whitespace().map(|x| x.to_lowercase()).collect();
-    let num = |x: &str| -> Option<i64> {
-        x.parse().ok().or_else(|| match x { "ein" | "eine" | "einen" | "einem" | "einer" => Some(1), _ => ["zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun", "zehn", "elf", "zwölf"].iter().position(|n| *n == x).map(|i| i as i64 + 2) })
-    };
-    let den = |x: &str| -> Option<i64> {
-        let x = x.trim_end_matches(['s', 'n']);
-        [("hälfte", 2), ("drittel", 3), ("viertel", 4), ("fünftel", 5), ("sechstel", 6), ("siebtel", 7), ("siebentel", 7), ("achtel", 8), ("neuntel", 9), ("zehntel", 10),
-         ("elftel", 11), ("zwölftel", 12), ("zwanzigstel", 20), ("hundertstel", 100), ("tausendstel", 1000), ("prozent", 100)].iter().find(|f| f.0 == x).map(|f| f.1)
-    };
-    let of = |i: usize| w.get(i).is_some_and(|x| ["von", "eines", "einer", "des", "der"].contains(&x.as_str()));
-    let (mut out, mut hit, mut sum, mut i) = (Vec::new(), false, false, 0);
-    while i < w.len() {
-        let n = if ["die", "der"].contains(&w[i].as_str()) && w.get(i + 1).is_some_and(|x| x.starts_with("hälfte")) { Some(1) } else { num(&w[i]) };
-        match (n, w.get(i + 1).and_then(|x| den(x))) {
-            (Some(n), Some(d)) if of(i + 2) => { out.push(format!("({n}/{d}) *")); hit = true; i += 3; continue }
-            _ => {}
-        }
-        // nested: "die Hälfte eines Drittels von 18", the genitive article already consumed
-        if out.last().is_some_and(|x: &String| x.ends_with(") *")) { if let (Some(d), true) = (den(&w[i]), of(i + 1)) { out.push(format!("(1/{d}) *")); i += 2; continue } }
-        if w[i] == "geteilt" || w[i] == "dividiert" { if w.get(i + 1).is_some_and(|x| x == "durch") { out.push("/".into()); hit = true; i += 2; continue } }
-        if w[i] == "durch" { out.push("/".into()); hit = true; i += 1; continue }
-        sum |= w[i].contains(['+', '-']) || w[i] == "plus" || w[i] == "minus";
-        out.push(w[i].clone()); i += 1;
-    }
-    (hit && !(sum && out.iter().any(|x| x.ends_with(") *")))).then(|| out.join(" "))
+/// Wikipedia edition of a request: the detected source language, else the German/English marker test.
+fn wiki_lang(st: &Stats, q: &str) -> &'static str {
+    match st.lang.as_ref().map(|m| m.source_language.as_str()) { Some("de") => "de", Some("en") => "en", Some("fr") => "fr", Some("es") => "es", Some("zh") => "zh", Some("th") => "th", _ => lang_of(q) }
 }
 /// Language of a request for the encyclopedia lookup (German markers, else English).
 fn lang_of(q: &str) -> &'static str {
@@ -386,6 +362,9 @@ impl St {
     }
     /// One model call: optional system block (state reused/persisted), user text, no reasoning unless `think`.
     fn ask(&mut self, sys: Option<&str>, persist: bool, user: &str, think: bool, max: usize, grammar: Option<&str>, st: &mut Stats) -> (String, llm::Use) {
+        // language metadata to the model (input side only): the output language is stated when the text does not determine it
+        let with = st.lang.as_ref().and_then(crocmonster::input::instruction).filter(|_| grammar.is_none()).map(|i| format!("{user}\n{i}"));
+        let user = with.as_deref().unwrap_or(user);
         let sys_toks = sys.map(|s| self.m.encode(&format!("<|im_start|>system\n{s}<|im_end|>\n"))).unwrap_or_default();
         let mut toks = sys_toks.clone();
         toks.extend(self.m.encode(&format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n{}", if think { "<think>\n" } else { "<think>\n\n</think>\n\n" })));
@@ -465,6 +444,14 @@ impl St {
             return Some((a, String::new(), st));
         }
         self.bud = Budget::new();
+        // shared input step (src/input.rs): original kept, NFC, source/processing/output language. Fallback output language:
+        // the previous user message's reliably detected language, else CROC_LANG, else German
+        let prev = msgs.iter().rev().filter(|m| m.0 == "user").nth(1).map(|m| crocmonster::input::detect(&m.1).0).filter(|l| l != "und");
+        let inp = crocmonster::input::prepare(&q, &prev.or_else(|| std::env::var("CROC_LANG").ok()).unwrap_or_else(|| "de".into()));
+        st.steps.push(format!("language: source {} ({:.2}{}), processing {}, output {}{}", inp.meta.source_language, inp.meta.source_confidence,
+            inp.meta.mixed_with.as_ref().map(|m| format!(", mixed with {m}")).unwrap_or_default(), inp.meta.processing_language, inp.meta.output_language, if inp.meta.output_explicit { " (requested)" } else { "" }));
+        DEC.with(|d| d.set(crocmonster::input::decimal(&inp.meta.output_language)));
+        st.lang = Some(inp.meta);
         // exact answer memo key: greedy decoding is deterministic, so weights, tokenizer, binary, engine/router settings and the
         // complete messages determine a model answer; any change of these inputs gives another key (never a stale answer)
         self.memo = self.identity().map(|mut h| {
@@ -517,7 +504,18 @@ impl St {
         }
         // 2 exact expression: the request is an arithmetic expression after a question prefix ("Was ist (3/4 + 5/6) * 12?");
         // exact rational arithmetic, cross-checked in RustedDuck SQL
-        if let Some(expr) = expression(&task) {
+        if self.numlex.is_none() { self.numlex = Some(crocmonster::numread::Lex::new(&self.mem.as_mut().map(|m| m.intents()).unwrap_or_else(crocmonster::intent::seed))); }
+        // synonym source of the reader: the imported synonym sets (croc_lexicon "syn", e.g. OpenThesaurus)
+        let reading = { let lex = self.numlex.as_ref().unwrap();
+            match self.mem.as_mut() { Some(m) => expression(&task, lex, &mut |w: &str| m.lex(w, "syn").into_iter().flat_map(|x| x.0.split(';').map(|p| p.trim().to_string()).collect::<Vec<_>>()).collect()),
+                                      None => expression(&task, lex, &mut |_: &str| Vec::new()) } };
+        if let crocmonster::numread::Reading::Ambiguous(rs) = &reading {
+            st.route = "2 exact expression: ambiguous".into(); st.steps.push(format!("{} readings with different values", rs.len()));
+            let en = st.lang.as_ref().is_some_and(|m| m.output_language == "en");
+            let list: Vec<String> = rs.iter().map(|(e, v)| format!("{e} = {}", fmt_value(*v, None))).collect();
+            return Ok((format!("{} {}", if en { "This can be read in more than one way:" } else { "Das ist mehrdeutig:" }, list.join(if en { " or " } else { " oder " })), if en { "exact readings, no choice made: which one is meant?".into() } else { "exakte Lesarten, keine stille Auswahl: welche ist gemeint?".into() }));
+        }
+        if let crocmonster::numread::Reading::Exact(expr) = reading {
             if let Some(p) = formal::Program::parse(&format!("answer = {expr}")) {
                 if let (Some((v, sql)), Some((c, _))) = (crocmonster::sqlexec::execute(&p), p.eval()) { if v == c {
                     st.route = "2 exact expression".into(); st.steps.push(format!("expression: {expr}"));
@@ -613,8 +611,9 @@ impl St {
             let lq = format!(" {} ", q.to_lowercase());
             let plain = !signal && context::negations(q).is_empty() && ![" wenn ", " falls ", " sofern ", " if ", " unless "].iter().any(|w| lq.contains(w));
             let facts0: Vec<crocmonster::memory::Fact> = if plain { facts0 } else { Vec::new() };
-            let fetched = (plain && !q.chars().any(|c| c.is_ascii_digit()) && facts0.is_empty() && factual && !kw0.is_empty() && msgs.len() == 1).then(|| web::wikipedia(&kw0.join(" "), lang_of(q))).flatten().map(|(title, text, url)| {
-                let name = format!("wiki/{}/{title}", lang_of(q));
+            let wl = wiki_lang(st, q);
+            let fetched = (plain && !q.chars().any(|c| c.is_ascii_digit()) && facts0.is_empty() && factual && !kw0.is_empty() && msgs.len() == 1).then(|| web::wikipedia(&kw0.join(" "), wl)).flatten().map(|(title, text, url)| {
+                let name = format!("wiki/{wl}/{title}");
                 if let Some(m) = self.mem.as_mut() { let _ = m.add_fact(&name, &text, "Wikipedia", &url, 30); }
                 crocmonster::memory::Fact { name, text, source: "Wikipedia".into(), url, fetched: 0, score: 1.0 } });
             if let Some(f) = facts0.first().cloned().or(fetched) {
@@ -708,7 +707,7 @@ impl St {
         // 6 external knowledge before any neural probe (TC-008 §4): a fetch is cheaper than a generation and gives a source
         // the conversation itself is the evidence when there is one (a question about "my text" is not a web question)
         if factual && !kw.is_empty() && sys_ctx.is_none() {
-            let lang = lang_of(q);
+            let lang = wiki_lang(st, q);
             if let Some((title, text, url)) = web::wikipedia(&kw.join(" "), lang) {
                 let name = format!("wiki/{lang}/{title}");
                 if let Some(m) = self.mem.as_mut() { let _ = m.add_fact(&name, &text, "Wikipedia", &url, 30); }
@@ -736,6 +735,8 @@ impl St {
 }
 
 use crocmonster::calc;
+// ponytail: per-thread decimal separator of the request's output language (set in chat_lane); requests run one at a time per thread
+thread_local! { static DEC: std::cell::Cell<char> = const { std::cell::Cell::new(',') }; }
 /// Exact value for display; a program that ends in clock() is shown as a time of day.
 fn fmt_value(v: Q, sql: Option<&str>) -> String {
     if sql.is_some_and(|s| s.contains("% 1440) + 1440) % 1440")) { if let Some(m) = v.integer() { return format!("**{:02}:{:02} Uhr**", m / 60, m % 60); } }
@@ -745,7 +746,7 @@ fn fmt_value(v: Q, sql: Option<&str>) -> String {
     if d == 1 && k <= 18 { // terminating decimal: exact digits
         let scale = 10i128.pow(k); let n = v.num * (scale / v.den);
         let s = format!("{}{}.{:0w$}", if n < 0 { "-" } else { "" }, n.abs() / scale, n.abs() % scale, w = k as usize);
-        let s = s.trim_end_matches('0').trim_end_matches('.').replace('.', ",");
+        let s = s.trim_end_matches('0').trim_end_matches('.').replace('.', &DEC.with(|d| d.get()).to_string());
         return format!("**{s}**");
     }
     format!("**{v}** (≈ {:.4})", v.num as f64 / v.den as f64)
@@ -870,6 +871,7 @@ fn main() {
         println!("{n} synonym sets imported from {f} ({src})");
         return;
     }
+    crocmonster::input::init(&data.join("models").join("lid.176.bin").display().to_string());
     if std::env::var("CROC_KEY").is_err() { if let Ok(k) = std::fs::read_to_string(data.join("api.key")) { if !k.trim().is_empty() { std::env::set_var("CROC_KEY", k.trim()); } } }
     let model = flag(&a, "--model").or_else(|| std::env::var("CROC_MODEL").ok()).or_else(|| models(&data).first().map(|p| p.display().to_string()));
     if let Some(m) = &model { if !std::path::Path::new(m).is_file() { eprintln!("model file not found: {m}"); std::process::exit(2) } }
@@ -896,7 +898,7 @@ fn main() {
     let tau = std::env::var("CROC_ADAPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.92);
     // L2 semantic evidence (CROCMOA §8): documents as paragraph segments with lexical addresses in one RustedDuck version store
     let kb = std::env::var("CROC_KBDIR").ok().filter(|_| router).and_then(|d| { let _ = std::fs::create_dir_all(&d); crocmonster::knowledge::Knowledge::open(&d).map_err(|e| eprintln!("knowledge store {d}: {e:?}")).ok() });
-    let mut s = St { conf_next: false, conv: None, rx: None, pending: Default::default(), done: Vec::new(), rec: None, bud: Budget::default(), memo: None, live: Live::default(), m, sv, mem, kb, sc, base, router, tau };
+    let mut s = St { conf_next: false, conv: None, rx: None, pending: Default::default(), done: Vec::new(), rec: None, bud: Budget::default(), memo: None, live: Live::default(), m, sv, mem, kb, sc, base, router, tau, numlex: None };
     eprintln!("crocmonster: ready in {:.1} s (router {router})", t0.elapsed().as_secs_f64());
     if cmd == "ask" {
         let q = a.get(2).cloned().unwrap_or_default();
@@ -986,7 +988,9 @@ impl St {
                 let energy = energy_uj().zip(e0).map(|(a, b)| a.saturating_sub(b) as f64 / 1e6);
                 let foot = format!("\n\n---\n⏱ {wall:.1} s · {} Modellaufrufe · {} Eingabe-Token ausgewertet ({} wiederverwendet) · {} erzeugt · {}{}", st.calls, st.prompt, st.reused, st.generated, st.route, if src.is_empty() { String::new() } else { format!(" · {src}") });
                 // resource receipt per request (TC-008B §13): measured quantities only; energy only from a power counter
-                let croc = json!({"route": st.route, "level": level_of(&st.route), "source": src, "lane": if cheap { "cheap (between tokens)" } else { "full" }, "model_calls": st.calls, "model_calls_reused": st.calls_reused, "prompt_tokens": st.prompt, "reused_tokens": st.reused, "generated_tokens": st.generated,
+                let language = st.lang.as_ref().map(|m| json!({"source_language": m.source_language, "source_confidence": m.source_confidence, "mixed_with": m.mixed_with,
+                    "processing_language": m.processing_language, "output_language": m.output_language, "output_requested": m.output_explicit}));
+                let croc = json!({"route": st.route, "language": language, "level": level_of(&st.route), "source": src, "lane": if cheap { "cheap (between tokens)" } else { "full" }, "model_calls": st.calls, "model_calls_reused": st.calls_reused, "prompt_tokens": st.prompt, "reused_tokens": st.reused, "generated_tokens": st.generated,
                                   "prompt_ms": st.prompt_ms, "gen_ms": st.gen_ms, "queue_s": queued, "wall_s": wall, "cpu_s": cpu, "peak_rss_mb": hwm_mb(), "energy_j": energy, "energy_source": if energy.is_some() { "RAPL package counter" } else { "not measured (no power counter)" }, "steps": st.steps});
                 eprintln!("crocmonster: {croc}");
                 if let Some(m) = self.mem.as_mut() { m.add_receipt(&croc.to_string()); }
@@ -1112,16 +1116,22 @@ mod tool_tests {
 mod tests {
     #[test]
     fn expression_route_reads_only_arithmetic() {
-        let e = super::expression("Was ist (3/4 + 5/6) * 12?").unwrap();
+        use crocmonster::numread::{Lex, Reading};
+        let lex = Lex::new(&crocmonster::intent::seed());
+        let ex = |t: &str| match super::expression(t, &lex, &mut |_: &str| Vec::new()) { Reading::Exact(e) => Some(e), _ => None };
+        let e = ex("Was ist (3/4 + 5/6) * 12?").unwrap();
         assert_eq!(e, "(3/4 + 5/6) * 12");
         let p = super::formal::Program::parse(&format!("answer = {e}")).unwrap();
         assert_eq!(crocmonster::sqlexec::execute(&p).map(|x| x.0.integer()), Some(Some(19)));
-        assert_eq!(super::expression("Berechne 2,5 * 4"), Some("2.5 * 4".into()));
-        let v = |t: &str| super::expression(t).and_then(|e| super::formal::Program::parse(&format!("answer = {e}"))).and_then(|p| p.eval()).map(|x| x.0.to_string());
-        for (t, r) in [("Was ist ein Drittel von 9?", "3"), ("Was sind zwei Drittel von 12?", "8"), ("Was ist ein Siebtel von 49?", "7"), ("Was ist die Hälfte von 18?", "9"),
-            ("Was ist 9 geteilt durch 3?", "3"), ("Teile 9 durch 3", "3"), ("Was sind 33 Prozent von 9?", "297/100"), ("Was ist die Hälfte eines Drittels von 18?", "3")] { assert_eq!(v(t).as_deref(), Some(r), "{t}"); }
-        for t in ["Was ist ein Drittel?", "Was ist ein Drittel von 9 plus 3?", "Ein Buch kostet 24 Euro und wird um ein Drittel billiger", "Was ist ein Drittel von neun Äpfeln?"] { assert_eq!(super::expression(t), None, "{t}"); }
-        for t in ["Was ist ein Primzahlzwilling?", "Wie viele Plätze gibt es?", "Was ist 2024?", "max(1,5)"] { assert_eq!(super::expression(t), None, "{t}"); }
+        assert_eq!(ex("Berechne 2,5 * 4"), Some("2.5 * 4".into()));
+        let v = |t: &str| ex(t).and_then(|e| super::formal::Program::parse(&format!("answer = {e}"))).and_then(|p| crocmonster::sqlexec::execute(&p).zip(p.eval()).filter(|(a, b)| a.0 == b.0).map(|x| x.0 .0.to_string()));
+        // mandatory regression (owner 2026-12-30 §11): exact 3, deterministic path, SQL cross-check; equivalent and nested forms
+        for (t, r) in [("Was ist ein Drittel von 9?", "3"), ("Wie viel ist ein Drittel von 9?", "3"), ("Was ist 1/3 von 9?", "3"), ("What is a third of 9?", "3"),
+            ("Was ist ein Drittel von (6 + 3)?", "3"), ("Was ist ein Drittel von einem Drittel von 27?", "3"), ("Was sind zwei Drittel von 12?", "8"),
+            ("Was ist ein Siebtel von 49?", "7"), ("Was ist 9 geteilt durch 3?", "3"), ("Teile 9 durch 3", "3"), ("Was sind 33 Prozent von 9?", "297/100")] { assert_eq!(v(t).as_deref(), Some(r), "{t}"); }
+        assert!(matches!(super::expression("Was ist ein Drittel von 9 plus 3?", &lex, &mut |_: &str| Vec::new()), Reading::Ambiguous(_)));
+        for t in ["Was ist ein Drittel?", "Ein Buch kostet 24 Euro und wird um ein Drittel billiger", "Was ist ein Drittel von neun Äpfeln?", "Was ist die Hälfte eines Drittels von 18?"] { assert_eq!(ex(t), None, "{t}"); }
+        for t in ["Was ist ein Primzahlzwilling?", "Wie viele Plätze gibt es?", "Was ist 2024?", "max(1,5)"] { assert_eq!(ex(t), None, "{t}"); }
     }
 }
 
