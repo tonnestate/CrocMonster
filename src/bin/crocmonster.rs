@@ -960,6 +960,8 @@ impl St {
                 json!({"object": "chat.completion", "model": "crocmonster", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
                        "usage": {"prompt_tokens": st.prompt + st.reused, "completion_tokens": st.generated}, "answer": ans, "croc": croc})
             }
+            "/v1/tools" => tool_defs(),
+            "/v1/tools/call" => { let r = tool_call(&body, self.mem.as_mut()); if let Some(m) = self.mem.as_mut() { m.add_receipt(&r["receipt"].to_string()); } r }
             _ => json!({"error": "not found"}),
         };
         let o = out.to_string();
@@ -967,6 +969,97 @@ impl St {
         let _ = write!(c, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{o}", if ok { "200 OK" } else { "404 Not Found" }, o.len());
         if ok { self.done.push((key, std::time::Instant::now(), o)); if self.done.len() > 32 { self.done.remove(0); } }
         None
+    }
+}
+
+/// TC-010: provider-independent tool contract `croc-tools/1`. Definitions in the OpenAI `tools` form; name, description
+/// and `parameters` (an OpenAPI 3 schema subset) also form a Gemini `functionDeclaration`. Every tool is deterministic and
+/// calls no model; a caller resolves it before a model invocation or relays a model-initiated function call to it.
+const TOOLS_CONTRACT: &str = "croc-tools/1";
+
+fn tool_defs() -> Value {
+    let f = |name: &str, description: &str, parameters: Value| json!({"type": "function", "function": {"name": name, "description": description, "parameters": parameters}});
+    json!({"contract": TOOLS_CONTRACT, "tools": [
+        f("exact_calc", "Exact rational arithmetic (+ - * / parentheses, decimals); result cross-checked by a second, SQL execution.",
+          json!({"type": "object", "properties": {"expression": {"type": "string"}}, "required": ["expression"]})),
+        f("assess_admissibility", "Read-only reassessment of admissible operating states after observation changes (policy two-site/1). Verdict CHANGED, UNCHANGED or UNKNOWN about the admissible set only; it never asserts that the optimal decision is unchanged.",
+          json!({"type": "object", "properties": {"policy_version": {"type": "string", "enum": ["two-site/1"]}, "observations": {"type": "array", "items": {"type": "object",
+              "properties": {"slot": {"type": "integer"}, "east_old": {"type": "integer"}, "west_old": {"type": "integer"}, "east_new": {"type": "integer"}, "west_new": {"type": "integer"}},
+              "required": ["slot", "east_old", "west_old", "east_new", "west_new"]}}}, "required": ["policy_version", "observations"]})),
+        f("knowledge_search", "Read-only search of the persistent memory: facts with source and score.",
+          json!({"type": "object", "properties": {"query": {"type": "string"}, "k": {"type": "integer"}}, "required": ["query"]})),
+    ]})
+}
+
+/// One tool call: {"name", "arguments", "provider_metadata"?} -> structured result with receipt. `provider_metadata`
+/// (for example an opaque thought signature) is returned as received and never read.
+fn tool_call(body: &Value, mem: Option<&mut Memory>) -> Value {
+    let (name, args) = (body["name"].as_str().unwrap_or(""), &body["arguments"]);
+    let result: Result<Value, String> = match name {
+        "exact_calc" => (|| {
+            let expr = args["expression"].as_str().ok_or("expression missing")?;
+            let p = formal::Program::parse(&format!("answer = {expr}")).ok_or("not an arithmetic expression")?;
+            match (crocmonster::sqlexec::execute(&p), p.eval()) {
+                (Some((v, _)), Some((c, _))) if v == c => Ok(json!({"value": v.to_string(), "num": v.num.to_string(), "den": v.den.to_string(), "exact": true, "cross_checked": "sql"})),
+                (Some(_), Some(_)) => Err("SQL and calculator disagree".into()),
+                _ => Err("not evaluable".into()),
+            }
+        })(),
+        "assess_admissibility" => (|| {
+            use crocmonster::assess::{grid, Assessment, TwoSite, Verdict};
+            if args["policy_version"] != "two-site/1" { return Err("unknown policy version".into()); }
+            let rows: Vec<[u64; 5]> = args["observations"].as_array().ok_or("observations missing")?.iter().map(|o| {
+                let g = |k: &str| o[k].as_u64().ok_or(format!("{k} missing or not a non-negative integer"));
+                Ok([g("slot")?, g("east_old")?, g("west_old")?, g("east_new")?, g("west_new")?])
+            }).collect::<Result<_, String>>()?;
+            let old: Vec<_> = rows.iter().map(|r| (r[0], r[1], r[2])).collect();
+            let mut x = Assessment::new(grid(2), TwoSite::default(), &old, 10_000, true)?;
+            match x.observe(&rows.iter().map(|r| (r[0], r[3], r[4])).collect::<Vec<_>>()) {
+                Verdict::Unknown(e) => Err(e),
+                Verdict::Assessed(r) => Ok(json!({"verdict": if r.changed_memberships > 0 { "CHANGED" } else { "UNCHANGED" },
+                    "scope": "admissible operating states; not a statement about the optimal decision",
+                    "admissible_before": r.admissible_before.to_string(), "admissible_after": r.admissible_after.to_string(),
+                    "changed_memberships": r.changed_memberships, "changed_slots": r.changed_slots, "policy_evaluations": r.policy_evaluations,
+                    "certificate": x.quotient.as_ref().map(|q| q.contract.clone())})),
+            }
+        })(),
+        "knowledge_search" => match mem {
+            None => Err("no memory configured (CROC_MEMDIR)".into()),
+            Some(m) => {
+                let k = args["k"].as_u64().unwrap_or(5).clamp(1, 50) as usize;
+                Ok(json!({"facts": m.search(args["query"].as_str().unwrap_or(""), k, 0.0).iter().map(|f| json!({"name": f.name, "text": f.text, "source": f.source, "url": f.url, "score": f.score})).collect::<Vec<_>>()}))
+            }
+        },
+        _ => Err(format!("unknown tool {name:?}")),
+    };
+    let input = blake3::hash(json!({"name": name, "arguments": args}).to_string().as_bytes()).to_hex().to_string();
+    let (status, out) = match result { Ok(v) => ("ok", v), Err(e) => ("unknown", json!({"verdict": "UNKNOWN", "reason": e})) };
+    let receipt = json!({"contract": TOOLS_CONTRACT, "tool": name, "status": status, "input_digest": input,
+        "result_digest": blake3::hash(out.to_string().as_bytes()).to_hex().to_string(), "deterministic": true, "model_calls": 0});
+    let mut r = json!({"name": name, "status": status, "result": out, "receipt": receipt});
+    if !body["provider_metadata"].is_null() { r["provider_metadata"] = body["provider_metadata"].clone(); }
+    r
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+    #[test]
+    fn tools_resolve_without_a_model_and_keep_provider_metadata() {
+        let names: Vec<String> = tool_defs()["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names, ["exact_calc", "assess_admissibility", "knowledge_search"]);
+        let sig = "Cq8BAdHtim9+opaque/signature==";
+        let r = tool_call(&json!({"name": "exact_calc", "arguments": {"expression": "(3/4 + 5/6) * 12"}, "provider_metadata": {"thoughtSignature": sig}}), None);
+        assert_eq!((r["status"].as_str(), r["result"]["value"].as_str()), (Some("ok"), Some("19")));
+        assert_eq!(r["provider_metadata"]["thoughtSignature"].as_str(), Some(sig));
+        assert_eq!(r["receipt"]["model_calls"], 0);
+        let obs = |e: u64| json!({"name": "assess_admissibility", "arguments": {"policy_version": "two-site/1",
+            "observations": [{"slot": 1, "east_old": 40, "west_old": 40, "east_new": e, "west_new": 40}]}});
+        assert_eq!(tool_call(&obs(40), None)["result"]["verdict"], "UNCHANGED");
+        assert_eq!(tool_call(&obs(150), None)["result"]["verdict"], "CHANGED");
+        let mut bad = obs(40); bad["arguments"]["policy_version"] = json!("two-site/2");
+        assert_eq!((tool_call(&bad, None)["status"].as_str(), tool_call(&bad, None)["result"]["verdict"].as_str()), (Some("unknown"), Some("UNKNOWN")));
+        assert_eq!(tool_call(&json!({"name": "knowledge_search", "arguments": {"query": "x"}}), None)["result"]["verdict"], "UNKNOWN");
     }
 }
 
