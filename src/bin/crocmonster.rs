@@ -124,12 +124,45 @@ fn level_of(route: &str) -> &'static str {
 fn expression(task: &str) -> Option<String> {
     let mut t = task.trim().trim_end_matches(['?', '!', '.', '=', ' ']).to_string();
     let low = t.to_lowercase();
-    for p in ["was ist", "was sind", "wie viel ist", "wieviel ist", "wie viel sind", "berechne", "rechne", "what is", "what's", "calculate", "compute"] {
+    for p in ["was ist", "was sind", "wie viel ist", "wieviel ist", "wie viel sind", "berechne", "rechne", "teile", "what is", "what's", "calculate", "compute"] {
         if low.starts_with(p) { t = t[p.len()..].trim().to_string(); break; }
     }
-    let t = t.trim_start_matches(':').trim().replace(',', ".");
+    let t = t.trim_start_matches(':').trim().to_string();
+    let t = fraction_words(&t).unwrap_or(t).replace(',', ".");
     let ok = !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || " +-*/^().".contains(c)) && t.chars().any(|c| "+-*/^".contains(c)) && t.chars().any(|c| c.is_ascii_digit());
     ok.then_some(t)
+}
+/// Lexical normalization in front of the exact calculator: a fraction word after a numerator and before "von"/"eines"/"einer"/"des"/"der"
+/// becomes an exact factor ("ein Drittel von 9" → "(1/3) * 9", "die Hälfte eines Drittels von 18" → "(1/2) * (1/3) * 18",
+/// "33 Prozent von 9" → "(33/100) * 9"), "geteilt durch"/"durch" becomes "/". "ein" counts as 1 only directly before a fraction word,
+/// otherwise it stays an article and the request is not arithmetic. With a further + or − the scope of "von" is ambiguous
+/// ("ein Drittel von 9 plus 3": 6 or 4), so nothing is rewritten. None: no rewrite.
+fn fraction_words(t: &str) -> Option<String> {
+    let w: Vec<String> = t.split_whitespace().map(|x| x.to_lowercase()).collect();
+    let num = |x: &str| -> Option<i64> {
+        x.parse().ok().or_else(|| match x { "ein" | "eine" | "einen" | "einem" | "einer" => Some(1), _ => ["zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun", "zehn", "elf", "zwölf"].iter().position(|n| *n == x).map(|i| i as i64 + 2) })
+    };
+    let den = |x: &str| -> Option<i64> {
+        let x = x.trim_end_matches(['s', 'n']);
+        [("hälfte", 2), ("drittel", 3), ("viertel", 4), ("fünftel", 5), ("sechstel", 6), ("siebtel", 7), ("siebentel", 7), ("achtel", 8), ("neuntel", 9), ("zehntel", 10),
+         ("elftel", 11), ("zwölftel", 12), ("zwanzigstel", 20), ("hundertstel", 100), ("tausendstel", 1000), ("prozent", 100)].iter().find(|f| f.0 == x).map(|f| f.1)
+    };
+    let of = |i: usize| w.get(i).is_some_and(|x| ["von", "eines", "einer", "des", "der"].contains(&x.as_str()));
+    let (mut out, mut hit, mut sum, mut i) = (Vec::new(), false, false, 0);
+    while i < w.len() {
+        let n = if ["die", "der"].contains(&w[i].as_str()) && w.get(i + 1).is_some_and(|x| x.starts_with("hälfte")) { Some(1) } else { num(&w[i]) };
+        match (n, w.get(i + 1).and_then(|x| den(x))) {
+            (Some(n), Some(d)) if of(i + 2) => { out.push(format!("({n}/{d}) *")); hit = true; i += 3; continue }
+            _ => {}
+        }
+        // nested: "die Hälfte eines Drittels von 18", the genitive article already consumed
+        if out.last().is_some_and(|x: &String| x.ends_with(") *")) { if let (Some(d), true) = (den(&w[i]), of(i + 1)) { out.push(format!("(1/{d}) *")); i += 2; continue } }
+        if w[i] == "geteilt" || w[i] == "dividiert" { if w.get(i + 1).is_some_and(|x| x == "durch") { out.push("/".into()); hit = true; i += 2; continue } }
+        if w[i] == "durch" { out.push("/".into()); hit = true; i += 1; continue }
+        sum |= w[i].contains(['+', '-']) || w[i] == "plus" || w[i] == "minus";
+        out.push(w[i].clone()); i += 1;
+    }
+    (hit && !(sum && out.iter().any(|x| x.ends_with(") *")))).then(|| out.join(" "))
 }
 /// Language of a request for the encyclopedia lookup (German markers, else English).
 fn lang_of(q: &str) -> &'static str {
@@ -1084,6 +1117,10 @@ mod tests {
         let p = super::formal::Program::parse(&format!("answer = {e}")).unwrap();
         assert_eq!(crocmonster::sqlexec::execute(&p).map(|x| x.0.integer()), Some(Some(19)));
         assert_eq!(super::expression("Berechne 2,5 * 4"), Some("2.5 * 4".into()));
+        let v = |t: &str| super::expression(t).and_then(|e| super::formal::Program::parse(&format!("answer = {e}"))).and_then(|p| p.eval()).map(|x| x.0.to_string());
+        for (t, r) in [("Was ist ein Drittel von 9?", "3"), ("Was sind zwei Drittel von 12?", "8"), ("Was ist ein Siebtel von 49?", "7"), ("Was ist die Hälfte von 18?", "9"),
+            ("Was ist 9 geteilt durch 3?", "3"), ("Teile 9 durch 3", "3"), ("Was sind 33 Prozent von 9?", "297/100"), ("Was ist die Hälfte eines Drittels von 18?", "3")] { assert_eq!(v(t).as_deref(), Some(r), "{t}"); }
+        for t in ["Was ist ein Drittel?", "Was ist ein Drittel von 9 plus 3?", "Ein Buch kostet 24 Euro und wird um ein Drittel billiger", "Was ist ein Drittel von neun Äpfeln?"] { assert_eq!(super::expression(t), None, "{t}"); }
         for t in ["Was ist ein Primzahlzwilling?", "Wie viele Plätze gibt es?", "Was ist 2024?", "max(1,5)"] { assert_eq!(super::expression(t), None, "{t}"); }
     }
 }

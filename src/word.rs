@@ -128,7 +128,20 @@ fn target(text: &str, qs: usize, items: &[Item], cx: &mut Cx) -> Option<(Dims, Q
 
 /// Read and compose. `None` when the text is not a word problem of this fragment.
 pub fn solve(text: &str) -> Outcome {
+    if words_quantity(text) { return Outcome::None; }
     match solve_in(text) { Some(o) => o, None => Outcome::None }
+}
+
+/// A quantity written as a word that the reading below does not convert ("um ein Drittel billiger", "die Hälfte",
+/// "doppelt so viel", "dreifach"): every number must be used, so a text with such a word has no complete reading here
+/// ("Ein Buch kostet 24 Euro und wird um ein Drittel billiger" was answered 24).
+fn words_quantity(text: &str) -> bool {
+    words(text).iter().any(|w| {
+        let w = w.to_lowercase();
+        w.starts_with("halb") || w.starts_with("hälft") || w.starts_with("doppel") || w.ends_with("fach") || w.ends_with("fache") || w.ends_with("fachen")
+            || ["drittel", "viertel", "fünftel", "sechstel", "siebtel", "siebentel", "achtel", "neuntel", "zehntel", "zwölftel"].iter().any(|f| w.ends_with(f))
+            || (w.ends_with("stel") && w.len() > 8) || matches!(w.as_str(), "half" | "halves" | "third" | "thirds" | "quarter" | "quarters" | "twice" | "double" | "triple" | "thrice")
+    })
 }
 
 fn solve_in(text: &str) -> Option<Outcome> {
@@ -317,6 +330,11 @@ fn solve_in(text: &str) -> Option<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quantity_words_have_no_reading() {
+        assert!(matches!(solve("Ein Buch kostet 24 Euro und wird um ein Drittel billiger. Was kostet es jetzt in Euro?"), Outcome::None));
+        assert!(matches!(solve("Ein Hemd kostet 40 Euro und wird um 25 Prozent reduziert. Wie viel kostet es jetzt?"), Outcome::Unique(_)));
+    }
     fn val(t: &str) -> Option<(String, String)> {
         match solve(t) {
             Outcome::Unique(s) => {
