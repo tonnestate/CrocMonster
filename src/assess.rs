@@ -1,11 +1,13 @@
 //! Incremental operational assessment (TC-008B §5, §12; TC-008C §2) on RustedDuck's dependency graph.
 //!
 //! Factor model. Observations become a source factor D[key] whose natural-number weight is the number of slots whose demand
-//! lies in that key; the policy is a source factor A[key, state] (admissibility of each operating state for each key); the
-//! derived nodes are J = D ⋈ A [key, state] and the total T = project(J, []). An observation change is a pair of row edits on
+//! lies in that key; the policy is a source factor A[key] = |members(key)|, the number of admissible operating states: STATE is
+//! eliminated before the join (Σ_state D[key]·A[key, state] = D[key]·Σ_state A[key, state], since D does not depend on STATE),
+//! so J = D ⋈ A holds one row per key instead of one per (key, admissible state). The state-level membership stays
+//! reconstructible from the key map (`membership`). The total is T = project(J, []). An observation change is a pair of row edits on
 //! D (weight − 1 at the old key, + 1 at the new); RustedDuck's `apply_rows` recomputes only the nodes the edit reaches, keeps
 //! unchanged values shared and stops where an output is equal. A key not yet covered by A changes an applicability condition:
-//! its rows are added in the same update. Missing, duplicate or out-of-range evidence yields `Unknown`.
+//! its row is added in the same update. Missing, duplicate or out-of-range evidence yields `Unknown`.
 //!
 //! Exactness of the slot elimination: the total is Σ_slot |members(key(slot))| = Σ_key n_key·|members(key)|, and the
 //! membership of one slot is members(key(slot)), reconstructed from the key map (`membership`); summing slots of equal key with
@@ -24,7 +26,6 @@ use rustedduck::Factor;
 use std::collections::BTreeMap;
 
 const KEY: u32 = 0;
-const STATE: u32 = 1;
 const WORK: usize = 50_000_000;
 
 /// Two-site capacity policy of the published decision-equivalence workload: state (a, b, c, d) = units of four kinds,
@@ -174,7 +175,7 @@ impl Assessment {
         }
         let mut b = DependencyBuilder::new(WORK);
         let d = b.source(Factor::new(vec![KEY], weight.iter().map(|(&k, &n)| (vec![k], n))).map_err(|e| format!("{e:?}"))?).map_err(|e| format!("{e:?}"))?;
-        let a = b.source(Factor::new(vec![KEY, STATE], members.iter().flat_map(|(&k, &bits)| Self::rows(k, bits))).map_err(|e| format!("{e:?}"))?).map_err(|e| format!("{e:?}"))?;
+        let a = b.source(Factor::new(vec![KEY], members.iter().filter(|x| *x.1 != 0).map(|(&k, &bits)| (vec![k], bits.count_ones() as u128))).map_err(|e| format!("{e:?}"))?).map_err(|e| format!("{e:?}"))?;
         let j = b.join(d, a).map_err(|e| format!("{e:?}"))?;
         let total = b.project(j, &[]).map_err(|e| format!("{e:?}"))?;
         Ok(Self { g: b.finish(), d, a, j, total, obs, key, members, weight, canon, states, policy, quotient, max_demand, build_evaluations: evals })
@@ -201,8 +202,6 @@ impl Assessment {
             None => (states.iter().enumerate().filter(|(_, s)| p.admissible(s, e, w)).fold(0u128, |b, (i, _)| b | 1 << i), states.len()),
         }
     }
-
-    fn rows(k: u64, bits: u128) -> Vec<(Vec<u64>, u128)> { (0..128u64).filter(|i| bits >> i & 1 == 1).map(|i| (vec![k, i], 1)).collect() }
 
     pub fn count(&self) -> u128 { self.g.value(self.total).map(|v| v.rows().values().sum()).unwrap_or(0) }
 
@@ -236,7 +235,8 @@ impl Assessment {
             if old == new { r.same_cell_slots += 1; continue; }
             if self.members.len() > known {
                 r.new_keys += 1;
-                a_edits.extend(Self::rows(new, self.members[&new]).into_iter().map(|(k, _)| FactorRowEdit { source: self.a, coordinate: k, expected: 0, replacement: 1 }));
+                let n = self.members[&new].count_ones() as u128;
+                if n != 0 { a_edits.push(FactorRowEdit { source: self.a, coordinate: vec![new], expected: 0, replacement: n }); }
             }
             r.changed_memberships += (self.members[&old] ^ self.members[&new]).count_ones() as usize;
             self.key.insert(s, new);

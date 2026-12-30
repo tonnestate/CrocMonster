@@ -125,6 +125,10 @@ impl Memory {
         if self.search(question, 3, 0.5).iter().any(|f| f.fetched >= at) { return None; }
         Some((unhex(&r[0]), unhex(&r[1]), unhex(&r[2])))
     }
+    /// Stored output under an exact key whose inputs already contain every fact used (model-call memo): no invalidation needed.
+    pub fn stored(&mut self, key: &str) -> Option<String> {
+        self.rows(&format!("SELECT answer FROM croc_answer WHERE key='{}'", hex(key.as_bytes()))).into_iter().next().map(|r| unhex(&r[0]))
+    }
     pub fn add_answer(&mut self, key: &str, answer: &str, source: &str, route: &str) {
         let k = hex(key.as_bytes());
         let _ = self.db.execute(&format!("DELETE FROM croc_answer WHERE key='{k}'"));

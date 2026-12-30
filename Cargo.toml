@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 # Private, proprietary repository: building requires access to it.
-rustedduck = { git = "https://github.com/tonnestate/RustedDuck", rev = "b74f204ca840cc323ea7b6f17e380f57058f2659" }
+rustedduck = { git = "https://github.com/tonnestate/RustedDuck", rev = "abe010890190c2eda17aef3a37ba4a0159740a28" }
 # "pure": Rust only, no C compiler; SSE2 up to AVX2 chosen at run time.
 blake3 = { version = "=1.8.9", features = ["pure"] }
 # general-graph maximum matching (Gabow) for occurrence-two exact-one instances (V28 Prop 5.6)

@@ -18,7 +18,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 const GRAMMAR: &str = llm::PROGRAM_GRAMMAR;
 
 #[derive(Default, Clone, Debug)]
-struct Stats { calls: usize, prompt: usize, reused: usize, generated: usize, prompt_ms: f64, gen_ms: f64, route: String, steps: Vec<String> }
+struct Stats { calls: usize, calls_reused: usize, prompt: usize, reused: usize, generated: usize, prompt_ms: f64, gen_ms: f64, route: String, steps: Vec<String> }
 impl Stats {
     fn add(&mut self, u: &llm::Use) { self.calls += 1; self.prompt += u.prompt; self.reused += u.reused; self.generated += u.generated; self.prompt_ms += u.prompt_ms; self.gen_ms += u.gen_ms; }
 }
@@ -320,6 +320,17 @@ impl St {
             }
         } else { let _ = self.m.keep(toks); }
     }
+    /// Model identity: weights, tokenizer, binary, engine/router settings. Greedy decoding is deterministic, so this plus the exact
+    /// model input determines the output.
+    fn identity(&self) -> Option<blake3::Hasher> {
+        let (w, t, b, e) = self.base.as_ref()?;
+        let mut h = blake3::Hasher::new();
+        for x in [w, t, b, e] { h.update(x.as_bytes()); h.update(b"\0"); }
+            let mut env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| (k.starts_with("ENG_") || k.starts_with("CROC_")) && !k.ends_with("DIR") && !["CROC_KEY", "CROC_DATA", "CROC_BIND", "CROC_DEADLINE_S", "CROC_MAX_CALLS"].contains(&k.as_str())).collect();
+        env.sort();
+        for (k, v) in env { h.update(format!("{k}={v}\0").as_bytes()); }
+        Some(h)
+    }
     /// One model call: optional system block (state reused/persisted), user text, no reasoning unless `think`.
     fn ask(&mut self, sys: Option<&str>, persist: bool, user: &str, think: bool, max: usize, grammar: Option<&str>, st: &mut Stats) -> (String, llm::Use) {
         let mut toks = Vec::new();
@@ -327,6 +338,16 @@ impl St {
         toks.extend(self.m.encode(&format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n{}", if think { "<think>\n" } else { "<think>\n\n</think>\n\n" })));
         let g = grammar.is_some();
         if self.live.gone { return (String::new(), llm::Use::default()); }
+        // canonical call key: the exact token sequence and decoding parameters under the model identity. Different requests that
+        // compile to the same model input (lexicon canonicalisation, identical context) reuse the stored output; no model call.
+        let call = self.identity().map(|mut h| {
+            h.update(format!("{max}\0{grammar:?}\0{think}\0{}\0", self.conf_next).as_bytes());
+            for t in &toks { h.update(&t.to_le_bytes()); }
+            format!("call-v1-{}", h.finalize().to_hex())
+        });
+        if let (Some(k), Some(mem)) = (call.as_ref(), self.mem.as_mut()) {
+            if let Some(txt) = mem.stored(k) { st.steps.push("identical model input: stored model output reused, no model call".into()); st.calls_reused += 1; return (txt, llm::Use::default()); }
+        }
         if self.bud.calls >= self.bud.max_calls || self.bud.late() { self.bud.hit = true; return (String::new(), llm::Use::default()); }
         self.bud.calls += 1;
         self.live.sent = 0;
@@ -336,6 +357,8 @@ impl St {
         let r = m.generate(&toks, max, grammar, &mut |t: &str| { self.poll_cheap(); let (live, bud) = (&mut self.live, &mut self.bud); live.delta(t); if bud.late() { bud.hit = true; } live.gone || bud.hit || (g && t.lines().last().is_some_and(|l| l.trim_start().starts_with("answer")) && (t.ends_with('\n') || t.ends_with(';'))) });
         self.m = m;
         let (txt, u) = r.unwrap_or_default();
+        // store only complete, time-independent generations (no deadline/budget cut, no client disconnect)
+        if !self.bud.hit && !self.live.gone && !txt.is_empty() { if let (Some(k), Some(mem)) = (call.as_ref(), self.mem.as_mut()) { mem.add_answer(k, &txt, "model", "call"); } }
         if g { eprintln!("crocmind-formal: {}", txt.replace('\n', " ⏎ ")); }
         st.add(&u);
         (txt.trim_end_matches([';', '\n']).to_string(), u)
@@ -380,12 +403,7 @@ impl St {
         self.bud = Budget::new();
         // exact answer memo key: greedy decoding is deterministic, so weights, tokenizer, binary, engine/router settings and the
         // complete messages determine a model answer; any change of these inputs gives another key (never a stale answer)
-        self.memo = self.base.as_ref().map(|(w, t, b, e)| {
-            let mut h = blake3::Hasher::new();
-            for x in [w, t, b, e] { h.update(x.as_bytes()); h.update(b"\0"); }
-            let mut env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| (k.starts_with("ENG_") || k.starts_with("CROC_")) && !k.ends_with("DIR") && !["CROC_KEY", "CROC_DATA", "CROC_BIND", "CROC_DEADLINE_S", "CROC_MAX_CALLS"].contains(&k.as_str())).collect();
-            env.sort();
-            for (k, v) in env { h.update(format!("{k}={v}\0").as_bytes()); }
+        self.memo = self.identity().map(|mut h| {
             for (r, c) in msgs { h.update(format!("{r}\x1f{c}\x1e").as_bytes()); }
             format!("answer-v1-{}", h.finalize().to_hex())
         });
@@ -893,7 +911,7 @@ impl St {
                 let energy = energy_uj().zip(e0).map(|(a, b)| a.saturating_sub(b) as f64 / 1e6);
                 let foot = format!("\n\n---\n⏱ {wall:.1} s · {} Modellaufrufe · {} Eingabe-Token ausgewertet ({} wiederverwendet) · {} erzeugt · {}{}", st.calls, st.prompt, st.reused, st.generated, st.route, if src.is_empty() { String::new() } else { format!(" · {src}") });
                 // resource receipt per request (TC-008B §13): measured quantities only; energy only from a power counter
-                let croc = json!({"route": st.route, "level": level_of(&st.route), "source": src, "lane": if cheap { "cheap (between tokens)" } else { "full" }, "model_calls": st.calls, "prompt_tokens": st.prompt, "reused_tokens": st.reused, "generated_tokens": st.generated,
+                let croc = json!({"route": st.route, "level": level_of(&st.route), "source": src, "lane": if cheap { "cheap (between tokens)" } else { "full" }, "model_calls": st.calls, "model_calls_reused": st.calls_reused, "prompt_tokens": st.prompt, "reused_tokens": st.reused, "generated_tokens": st.generated,
                                   "prompt_ms": st.prompt_ms, "gen_ms": st.gen_ms, "queue_s": queued, "wall_s": wall, "cpu_s": cpu, "peak_rss_mb": hwm_mb(), "energy_j": energy, "energy_source": if energy.is_some() { "RAPL package counter" } else { "not measured (no power counter)" }, "steps": st.steps});
                 eprintln!("crocmonster: {croc}");
                 if let Some(m) = self.mem.as_mut() { m.add_receipt(&croc.to_string()); }

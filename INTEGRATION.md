@@ -257,13 +257,18 @@ the existing exact row kernel (`factor_uncached` → `factor_rows_checked`, work
 tensor [a=c][b=d] declined in sequential order and compressed interleaved to ranks [1,4,1,8,1] (axis order decides, as in
 V16 §9.27); a separable tensor gives rank one; all-ones [2,8,8] now compresses to 18 of 128 coefficients.
 
-Re-run once with the corrected kernel (file reads only, no inference), 64 tiles (32 each of `blk.20.ffn_gate_exps` and
-`ffn_up_exps`, `Qwen3.6-35B-A3B-GQ3T.gguf`), 4 orders each, 0.34 s in total: all 256 attempts now reach factorization;
-none yields fewer than 1 024 coefficients. For 32×32 a decline means rank ≥ 16 (the train is smaller iff r·64 < 1 024, and a
-32×32 elimination is within the work budget). The middle cut of [4,8,4,8] is the same 32×32 matrix, so that order needs at
-least 4·4 + 4·8·16 + 16·4·8 + 8·8 = 1 104 > 1 024 coefficients: no exact train in that order can be smaller. For the two
-interleaved orders the unfoldings were factorized and gave no smaller train; `try_compress` does not report the ranks of a
-declined train. Status: implemented and executable, no production consumer, no gain on these tiles.
+Re-run with the corrected kernel (file reads only, no inference), 64 tiles (32 each of `blk.20.ffn_gate_exps` and
+`ffn_up_exps`, `Qwen3.6-35B-A3B-GQ3T.gguf`), 4 orders each, 0.48 s. `try_compress` declines all 256; a decline alone does not
+say why (exact i128 elimination of these codes overflows: Bareiss intermediates reach ~10^100). Correction 2026-12-30: an
+earlier sentence here inferred "rank ≥ 16" from the 32×32 decline; that inference was unfounded and is replaced by a proof.
+The test now computes every unfolding rank: exactly over Q where the shared kernel (`exact_row_rank`, RustedDuck abe01089)
+stays in range, otherwise the rank mod 3 of a ≤ 128-column block (RustedDuck GF(3) vector arithmetic), which is a proved lower
+bound of the rank over Q. The minimal TT ranks of an order are the unfolding ranks, so Σ r_{k−1}·n_k·r_k with these bounds is a
+proved lower bound of the smallest exact train. Result (min over tiles): gate 1 088 / 1 168 / 1 360 / 1 224, up 1 152 / 1 232 /
+1 360 / 1 224 coefficients for [32×32, r1r2c1c2, r1c1r2c2, r2c2r1c1], against 1 024 dense. 32×32 tile ranks ≥ 17 (17..30),
+so eliminating dependent rows first (A = UV) also costs ≥ 17·64 = 1 088. Proved negative for these tiles and orders over Q:
+no exact train and no exact rank factorization is smaller than the tile. The IQ3_S block itself already stores the
+1 024 weights as exactly reconstructible independent data in 440 bytes (scale, grid index, sign bits).
 
 **Rank reduction across the paths.** Domain stays explicit: GF(2) (parity), Q/Z (exact integer/rational elimination),
 Boolean (bitmaps, closure).
@@ -276,7 +281,43 @@ Boolean (bitmaps, closure).
 | Exact integer TT / matrix factorization (Q) | RustedDuck `tensor.rs` (`factor_rows_checked`, `rank_certificate::factor_runtime`) | weight tiles (check only); SQL observation quotients inside RustedDuck | above | implemented; blocked by representation until b74f204c, now executable, no gain on the tiles |
 | Exact linear solve (Q) | RustedDuck `solve_exact_linear` | `symbolic.rs` (formula fitting) | — | implemented, production consumer |
 | Linear recurrence (Q) | RustedDuck `observable::ScalarRecurrence::fit` | `calc::next_recurrence` (sequences in `sqlexec`, intents) | fitted (Berlekamp–Massey), not certified; the certified `from_transition` needs an explicit transition matrix, which the input does not give | implemented, consumer; certification not applicable |
-| Observational quotient, canonical membership (Boolean) | `assess.rs` (threshold tables, interned membership bitmaps) | `crocmonster assess` | 121 join rows instead of 12 100; 0 policy evaluations; certificate 2 888 bytes, 0.2–0.5 ms | implemented, production consumer |
+| Observational quotient, canonical membership (Boolean) | `assess.rs` (threshold tables, interned membership bitmaps) | `crocmonster assess` | 4 join rows instead of 12 100 (TC-009: STATE eliminated before the join); 0 policy evaluations; certificate 2 888 bytes, 0.2–0.5 ms | implemented, production consumer |
 | Minimal DFA (Boolean, Myhill–Nerode quotient) | `regex-automata` | intent recognition | — | implemented, production consumer (standard construction) |
 | Rank reduction of attention / model states (floating point) | — | — | an exact rank cut would change outputs; decision equivalence requires exact reuse (`statecache`) | not applicable (assumption fails) |
 | Knowledge graph, context compilation (text) | — | — | no algebraic matrix whose rank decides anything; exact canonical keys and duplicate removal are used | not applicable |
+
+## TC-009 — final transfer audit PNP/YM (2026-12-30)
+
+Contract: `TC-009` (final audit, no new research). Sources read on the current main (statements and status taken from the files):
+PNP T279 (`lean/PNP_TONN_T279_EliminationFramework.lean`, exact elimination `elimAll_sat`, witness reconstruction `wit_sat`,
+cost `runCost_le`; Boolean Shannon elimination), T283 (`lean/PNP_TONN_T283_SharedDAG.lean`: hash-consed DAG, exact node
+accounting `PNP_TONN_accounting`, restriction does not grow the DAG `dist_subst_le`), T369/T420 (`theory/T420-…`, Lean
+`lean_oai/PNP_TONN_A_Accounting.lean`, 17 theorems, 0 sorry: amortised work Σw_i + Ψ_T ≤ Ψ_0 + Q·Σd_i), T422 (`theory/T422-…`,
+43 Lean theorems: projection ∃z F = F₀ ∨ F₁ through the cofactor violation sets); "T422Mixed" does not occur in the readable
+corpus files. YM T148 (Satz 54 trace-Jensen compression step, Satz 55 leakage dichotomy, BEWIESEN; restricted to isometric or
+contractive linear compressions), T150 (Feshbach–Schur isospectral reduction, Satz 56 vacuum dominance, Satz 57 time-doubling
+identity, Satz 58 monotonicity, BEWIESEN). All YM statements concern positive transfer operators over R.
+
+| Source | Preconditions | Implementation | Production consumer | Combined mechanisms | Avoided (measured) | Memory | Certificate / reconstruction | Limits |
+|---|---|---|---|---|---|---|---|---|
+| T279 elimination + F-V9/T66 quotient | variable absent from the other factor; behaviour determined by thresholds | `assess.rs` (A[key] = \|members\|), RustedDuck dependency graph | `crocmonster assess` | quotient → canonical key → elimination of STATE before the join → incremental row edits | scenario 1: join rows 121 → 4 (exact mode 484 → 16), scenario 2: row edits 42 → 3, work units 2 621 → 114; exact mode scenario 1: edits 475 → 34, work 45 726 → 3 718; 0 policy evaluations certified | factor rows [4,121,121] → [4,4,4] | certificate 2 888 B, 0.3–0.5 ms per process; membership reconstructed from the key map | thresholds must be integer comparisons (two-site policy); > 128 states → exact key |
+| Rank certificate (exact row span) + functional dependency | key columns without NULLs, values in Q-span of admitted columns | RustedDuck `observed_span_det` on `factor_observation_rows` (abe01089) | every GROUP BY/join over 2–16 stored or CTE columns | rank test → coordinate elimination → smaller slot table | `GROUP BY a,b,s` (s = 90a+65b): 3 → 2 axes, 1 rank-certified, exact groups; was declined before | slot table radix 3·3 instead of 3·3·311 | O(m²n) exact elimination, work-metered (262 144 units), declines are safe | affine dependencies only; Telekom batch: its GROUP BYs reach the multiway/aggregate path (0 binds) |
+| T283 hash-consing | equal subterms | CrocIR (`ir.rs`, hash-consed, blake3 identity) | stored procedures (`symbol.rs`) | canonical program identity → reuse | existing | shared subterms stored once | hash per program | — |
+| Canonical model input + persistent memory (exact reuse) | greedy decoding deterministic; output determined by model identity + token sequence | `ask`: call key over identity, tokens, max, grammar, think; `Memory::stored` | every model call (formalization, document, bounded reasoning) | lexicon canonicalisation and context compilation → identical token input → stored output | a repeated model input costs 0 model calls (`model_calls_reused` in the receipt); not exercised in the acceptance run (no model benchmark) | one row per distinct call | blake3 over the input; outputs cut by deadline or disconnect are never stored | only bit-identical inputs; facts are part of the input, so no invalidation is needed |
+| T420/T369 amortised accounting | potential Ψ = stored certificate | receipts (`croc_receipt`) | `assess`, chat receipts | certificate built once, Ψ amortised over updates | accounting framework, no extra computation | — | — | accounting, not an optimisation by itself |
+| TT + rank reduction (V16 §9.27, T266) | exact over Q | RustedDuck TT (b74f204c), `exact_row_rank`, GF(3) lower bound | weight-tile check only | rank elimination → TT in 4 orders | proved: smallest exact train ≥ 1 088 > 1 024 (see above) | none possible exactly | — | **proved negative** for these tiles; IQ3_S already stores independent data only |
+| YM T150 Satz 57 time doubling / Krylov | linear recurrence or explicit transition matrix | RustedDuck `observable` (`polynomial_power`, `ScalarRecurrence::term`) | sequence route (`calc::next_recurrence`) | recurrence → reduced polynomial powering instead of n steps | existing; certified only with an explicit transition matrix (`from_transition`), fitted otherwise | — | — | fitted recurrences are hypotheses (labelled) |
+| YM T148/T150 operator compression, Feshbach–Schur, Gram/HS | positive operators; isometric/contractive compressions; error bounds in operator norm | RustedDuck `TensorTrain::transform_gram`, `solve_exact_linear` | none for attention/model states | — | — | — | — | **not applicable on the model path**: decisions require bit-exact states; an approximate spectral cut needs an error bound on the model output, which these results do not give (they bound spectra of positive transfer operators). Valid negative; exact state reuse (`statecache`) stays |
+| Knowledge graph PPR (Krylov) | stochastic transition matrix | `graph.rs` `Ranking::rank` (floating point) | none (no production caller) | — | — | — | — | missing consumer; `recall` (bounded BFS) is the used path |
+| GF(2) A = UV + R (T97) | fixed GF(2) matrix applied to many vectors | `linear.rs` | none | — | — | — | — | missing consumer; the parity contraction already uses RustedDuck's adaptive/hybrid routes |
+
+Exclusions reassessed (TC-009 §3): Tensor Train and rank reduction on weights — proved negative over Q (not an implementation
+limit any more); rank reduction in SQL — was an unsupported representation (row-index polynomials only), now integrated on
+observed values; knowledge graph — missing consumer; attention/model states and spectral compression — assumption fails
+(exactness); context compilation — exact deduplication exists, no algebraic object; intermediate SQL representations — the
+Telekom batch's aggregates run on the multiway/aggregate path, and its natively failing sections are SQL-surface gaps
+(expression-node limit sql.rs:1612, computed JOIN outputs), not mathematical limits.
+
+Acceptance (one bounded run, revisions RustedDuck abe01089, CrocMonster this commit): `run-assess.sh` certified and exact equal
+to `expected.csv`; RustedDuck lib 3 210 passed; `tt_weights` 3 passed incl. the tile check; native batch EQUIVALENCE equal to
+`expected.csv`.
