@@ -308,7 +308,7 @@ identity, Satz 58 monotonicity, BEWIESEN). All YM statements concern positive tr
 | TT + rank reduction (V16 §9.27, T266) | exact over Q | RustedDuck TT (b74f204c), `exact_row_rank`, GF(3) lower bound | weight-tile check only | rank elimination → TT in 4 orders | proved: smallest exact train ≥ 1 088 > 1 024 (see above) | none possible exactly | — | **proved negative** for these tiles; IQ3_S already stores independent data only |
 | YM T150 Satz 57 time doubling / Krylov | linear recurrence or explicit transition matrix | RustedDuck `observable` (`polynomial_power`, `ScalarRecurrence::term`) | sequence route (`calc::next_recurrence`) | recurrence → reduced polynomial powering instead of n steps | existing; certified only with an explicit transition matrix (`from_transition`), fitted otherwise | — | — | fitted recurrences are hypotheses (labelled) |
 | YM T148/T150 operator compression, Feshbach–Schur, Gram/HS | positive operators; isometric/contractive compressions; error bounds in operator norm | RustedDuck `TensorTrain::transform_gram`, `solve_exact_linear` | none for attention/model states | — | — | — | — | **not applicable on the model path**: decisions require bit-exact states; an approximate spectral cut needs an error bound on the model output, which these results do not give (they bound spectra of positive transfer operators). Valid negative; exact state reuse (`statecache`) stays |
-| Knowledge graph PPR (Krylov) | stochastic transition matrix | `graph.rs` `Ranking::rank` (floating point) | none (no production caller) | — | — | — | — | missing consumer; `recall` (bounded BFS) is the used path |
+| Knowledge graph PPR (Krylov) | stochastic transition matrix; seeds from term evidence | RustedDuck `StreamedGraph::personalized_pagerank` via `graph.rs` `Ranking::rank` | `Memory::search` fill (TC-009A, see below) | BM25 hits → seeds → PPR over documents and shared segments → atlas | see TC-009A | streamed graph, `RANKING` reservation | ranking only; validity + keyword overlap verify every fact | single-document `retrieve`: star graph, uniform scores, not used there |
 | GF(2) A = UV + R (T97) | fixed GF(2) matrix applied to many vectors | `linear.rs` | none | — | — | — | — | missing consumer; the parity contraction already uses RustedDuck's adaptive/hybrid routes |
 
 Exclusions reassessed (TC-009 §3): Tensor Train and rank reduction on weights — proved negative over Q (not an implementation
@@ -316,8 +316,53 @@ limit any more); rank reduction in SQL — was an unsupported representation (ro
 observed values; knowledge graph — missing consumer; attention/model states and spectral compression — assumption fails
 (exactness); context compilation — exact deduplication exists, no algebraic object; intermediate SQL representations — the
 Telekom batch's aggregates run on the multiway/aggregate path, and its natively failing sections are SQL-surface gaps
-(expression-node limit sql.rs:1612, computed JOIN outputs), not mathematical limits.
+(expression-node limit sql.rs:1612, computed JOIN outputs), not mathematical limits (closed in TC-009A).
 
 Acceptance (one bounded run, revisions RustedDuck abe01089, CrocMonster this commit): `run-assess.sh` certified and exact equal
 to `expected.csv`; RustedDuck lib 3 210 passed; `tt_weights` 3 passed incl. the tile check; native batch EQUIVALENCE equal to
 `expected.csv`.
+
+## TC-009A — final integration and product acceptance (2026-12-30)
+
+Model-call reuse (`src/bin/crocmonster.rs`, CrocMonster ef2ee89). The call memo key `call-v2-…` (model identity, tokens, max,
+grammar, think, confidence flag) is looked up before any state preparation (`block`) and before the budget check. An entry stores
+the text together with its execution record (`llm::Use`: prompt, reused, generated, prompt/gen time, confidence), so a hit returns
+the same `Use` as the fresh run; routes that read `u.conf` and `u.generated` behave identically. Only complete runs are admitted:
+not cut by budget, deadline or client loss, no error, non-empty, and with `think` only when an answer follows `</think>`, so a hit
+never needs a continuation state that was not stored (open reasoning continues from the live history and is never cached).
+Entries without the record (v1, text only) are not reused. Tests `call_reuse_tests` (3, no inference).
+
+Knowledge retrieval with PPR (`src/memory.rs`). `Memory::search` keeps BM25 term evidence first, but only rows with
+`lexical_score > 0` (as `Knowledge::retrieve` already did; zero-score rows used to fill the list in insertion order). When fewer
+than k remain, the BM25 hits seed personalised PageRank over the `contains` relation in both directions (documents ↔ their
+content-addressed segments); documents with positive score follow, then atlas neighbours. Validity and keyword overlap still decide
+every fact. Test `search_fills_with_structurally_linked_fact` with negative control: with PPR the fact sharing a segment with the
+BM25 hit is second; with PPR disabled a lexically closer unrelated fact takes that place (test fails). Cost: one streamed graph
+build over the store per fill (only when BM25 has fewer than k hits).
+
+Sources read (TC-009A §3, read only):
+PNP `lean_oai/PNP_TONN_TSP_Chain.lean:3960` `PNP_TONN_t422_mixed_endpoint` (file: 0 `sorry`, no `axiom` declaration; axioms printed
+at :4924, not re-run here). Transferable parts and their production counterparts:
+(a) merging of prefixes with equal key on the read coordinates, exact (`dag_exact`), level size ≤ 2^ρ with ρ the F₂ rank of the
+directions on the read variables → the same pattern over Q: composite keys reduced to rank-certified coordinates
+(`observed_span_det`) and the Telekom check's observational quotient (rows merged on the four demand values the decision reads;
+precondition: the membership expression reads only those columns and `tc_counts`, checked in the SQL text);
+(b) independent blocks, decision factorises, work additive → `assess.rs` factor model D⋈A;
+(c) one execution value read by decision, reconstruction and plan → the v2 call entry (text and execution record from one run);
+(d) work identity W_total + W_reuse = W_orig + W_comp → reductions are reported including construction cost (stage tables,
+graph build). F₂ parity structure itself has no consumer in this product.
+YM `formal/YM001/YM_TONN_GramContraction.lean` (strict pointwise q_a < q_b on a finite-dimensional span ⇒ uniform r < 1; weighted
+squaring needs w ≥ w_min > 0; counterexample without it) and `YM_TONN_HSProjection.lean` (0 `sorry`; for a positive transfer
+operator with spectrum in [0, λ₀] the projected certificate Tr Tⁿ·A(m)/A(m+n) − 1 bounds the excited trace and is antitone in m).
+Precondition check for PPR: the production graph (documents ↔ segments) is bipartite, so its walk operator has eigenvalue −1 and
+is not positive; the HS certificate does not apply without a lazy walk, which would change the ranking. Not adopted; the
+statements stay valid. Gram contraction is noted for TC-010 (uniform contraction of recurrent state error on finite spans).
+TT negative: unchanged and scoped to the measured IQ3_S gate/up weight tiles.
+
+Native SQL (RustedDuck 50a23392, Telekom 2276935). The full Telekom regression batch and the scale batch run natively with `-bail`
+and equal the reference CSV files and an SQLite run of the original SQL. Engine: per-projection-item expression budget with a
+metered statement total (safety limit kept), JOIN outputs admit deterministic numeric functions and resolved scalar subqueries.
+Workload: staged materialization (details in `NATIVE-EXECUTION.md` of the workload). Key coordinates over the regression batch:
+23 binds, 138 coordinates, 109 retained, 8 eliminated by rank certificate, 21 by functional dependency. Observational quotient in
+the scale check: 2 106 081 → 210 762 membership evaluations; remaining hotspot: CASE evaluation over cross products in RustedDuck
+(≈ 2.5 µs per row and expression).

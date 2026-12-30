@@ -270,10 +270,20 @@ impl Memory {
         if q.is_empty() { return vec![]; }
         let text: String = query.chars().filter(|c| !c.is_control()).take(2000).collect::<String>().replace('\'', "''");
         let mut names: Vec<String> = self.rows(&format!(
-            "SELECT id FROM hybrid_search('croc_doc','id','body','emb','{text}','[1]',{},{},'rrf',1,0) ORDER BY rank", 4 * k, 16 * k))
+            "SELECT id FROM hybrid_search('croc_doc','id','body','emb','{text}','[1]',{},{},'rrf',1,0) WHERE lexical_score > 0 ORDER BY rank", 4 * k, 16 * k))
             .into_iter().filter_map(|r| self.rows(&format!("SELECT name FROM croc_doc WHERE id={}", r[0])).into_iter().next().map(|mut n| n.remove(0))).collect();
         if names.len() < k {
             if let Ok(Some(v)) = self.k.view(&self.map.name) {
+                // Structural candidates first (TC-009A §2): personalised PageRank over documents and their shared
+                // content-addressed segments, seeded by the BM25 hits. It only orders candidates; validity and the keyword
+                // overlap below still decide every fact.
+                let seeds: Vec<_> = names.iter().map(|n| crate::symbol::document_key(n)).collect();
+                if !seeds.is_empty() {
+                    let follow = [crate::graph::Follow { label: crate::graph::CONTAINS, forward: 1.0, backward: 1.0 }];
+                    let ranked = v.graph.ranking(&follow).and_then(|r| r.rank(&seeds.iter().map(|s| (s, 1.0)).collect::<Vec<_>>(), 16 * k));
+                    names.extend(ranked.unwrap_or_default().into_iter().filter(|(key, score)| *score > 0.0 && crate::symbol::is_document(key))
+                        .map(|(key, _)| key.name.trim_start_matches(crate::symbol::DOCUMENT).to_string()));
+                }
                 names.extend(v.near(&lexical_point(query.as_bytes()), 4 * k).unwrap_or_default().iter()
                     .flat_map(|c| c.sources.iter().map(|o| o.document.key.name.trim_start_matches(crate::symbol::DOCUMENT).to_string()).collect::<Vec<_>>()));
             }
@@ -351,6 +361,27 @@ mod tests {
         let syn = m.lex("heiter", "syn");
         assert_eq!(syn.len(), 2, "both sets of 'heiter' found: {syn:?}");
         assert!(m.lex_known("FRÖHLICH") && !m.lex_known("unbekannt"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// TC-009A §2: BM25 rows without term evidence are not candidates; when BM25 finds fewer than k facts, personalised PageRank over shared segments ranks the fact that shares
+    /// content with the BM25 hit ahead of lexically similar but unrelated facts.
+    #[test]
+    fn search_fills_with_structurally_linked_fact() {
+        let d = std::env::temp_dir().join(format!("croc-memory-ppr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut m = Memory::open(d.to_str().unwrap()).unwrap();
+        let shared = "Bei Störung Ventil V-3 schließen und Leitstand informieren.";
+        m.add_fact("ops/kuehlung", &format!("Die Kühlmittelpumpe K-9 versorgt den Reaktorkreis.\n\n{shared}"), "Handbuch", "", 30).unwrap();
+        m.add_fact("ops/kuehlraum", "Kühlraum K-8 lagert Getränke der Kantine.", "Handbuch", "", 30).unwrap();
+        m.add_fact("ops/kuehlturm", "Kühlturm K-7 kühlt im Sommer zusätzlich.", "Handbuch", "", 30).unwrap();
+        // Lexically close to the question, but without a shared term or segment.
+        for c in "qxzjvwyfgh".chars() {
+            m.add_fact(&format!("ops/frage-{c}"), &format!("Welch{c} Kühlmittelpump{c} versorg{c} de{c} Reaktorkrei{c}?"), "Handbuch", "", 30).unwrap();
+        }
+        m.add_fact("ops/notfall", &format!("Notfallplan Halle 2, gültig ab Montag.\n\n{shared}"), "Handbuch", "", 30).unwrap();
+        let names = |f: Vec<Fact>| f.into_iter().map(|f| f.name).collect::<Vec<_>>();
+        let r = names(m.search("Welche Kühlmittelpumpe versorgt den Reaktorkreis?", 2, 0.0));
+        assert_eq!(r, ["ops/kuehlung", "ops/notfall"], "{r:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
     #[test]
