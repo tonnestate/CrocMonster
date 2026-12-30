@@ -663,7 +663,7 @@ fn fmt_value(v: Q, sql: Option<&str>) -> String {
 }
 
 /// Definition/translation request -> (term, language of the term).
-const USAGE: &str = "crocmonster [serve|ask \"QUESTION\"|models|levels|assess [FILE.csv]|import-lexicon FILE] [--model FILE.gguf] [--data DIR] [--port 8098] [--bind 127.0.0.1]
+const USAGE: &str = "crocmonster [serve|ask \"QUESTION\"|models|levels|assess [FILE.csv] [--exact]|import-lexicon FILE] [--model FILE.gguf] [--data DIR] [--port 8098] [--bind 127.0.0.1]
   data dir (default $CROC_DATA, $XDG_DATA_HOME/crocmonster or ~/.local/share/crocmonster): cap/ capabilities, mem/ knowledge+memory,
   state/ inference states, models/ weights (the first *.gguf is used without --model), api.key (optional bearer key; or CROC_KEY)";
 
@@ -710,11 +710,14 @@ fn main() {
     // explicit directories (CROC_CAPDIR, CROC_MEMDIR, CROC_STATEDIR) keep priority over the data dir
     for (k, d) in [("CROC_CAPDIR", "cap/capabilities"), ("CROC_MEMDIR", "mem"), ("CROC_STATEDIR", "state"), ("CROC_KBDIR", "knowledge")] { if std::env::var(k).is_err() { std::env::set_var(k, data.join(d)); } } // CAPDIR is a RustedDuck database file
     if cmd == "assess" {
-        // TC-008B §12: incremental reassessment of operating-state memberships after observation changes (RustedDuck dependency
-        // graph). Input CSV (file or stdin): scenario,slot,east_old,west_old,east_new,west_new. Output per scenario in the
-        // workload's result format; update statistics and the decision record go to stderr and the receipt store.
-        use crocmonster::assess::{grid, two_site, Assessment, Verdict};
-        let text = match a.get(2) { Some(p) => std::fs::read_to_string(p).expect("assess input"), None => std::io::read_to_string(std::io::stdin()).unwrap_or_default() };
+        // TC-008B §12, TC-008C §2: incremental reassessment of operating-state memberships after observation changes (RustedDuck
+        // dependency graph, certified observational quotient; `--exact` = the exact key without certificate, same results).
+        // Input CSV (file or stdin): scenario,slot,east_old,west_old,east_new,west_new. Output per scenario in the workload's
+        // result format; costs and the decision record go to stderr and the receipt store.
+        use crocmonster::assess::{grid, Assessment, TwoSite, Verdict};
+        let exact = a.iter().any(|x| x == "--exact");
+        let file = a.get(2).filter(|x| !x.starts_with("--"));
+        let text = match file { Some(p) => std::fs::read_to_string(p).expect("assess input"), None => std::io::read_to_string(std::io::stdin()).unwrap_or_default() };
         let mut by: std::collections::BTreeMap<u64, Vec<[u64; 5]>> = Default::default();
         for l in text.lines().filter(|l| l.chars().next().is_some_and(|c| c.is_ascii_digit())) {
             let v: Vec<u64> = l.split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -725,18 +728,24 @@ fn main() {
         for (sc, rows) in by {
             let old: Vec<(u64, u64, u64)> = rows.iter().map(|r| (r[0], r[1], r[2])).collect();
             let t = std::time::Instant::now();
-            let mut x = match Assessment::new(grid(2), two_site, &old, 10_000) { Ok(x) => x, Err(e) => { println!("{sc},UNKNOWN,{e}"); continue; } };
-            let build = t.elapsed();
+            let cert = (!exact).then(|| TwoSite::default().quotient(&grid(2))).flatten();
+            let cert_s = t.elapsed().as_secs_f64();
+            let t = std::time::Instant::now();
+            let mut x = match Assessment::new(grid(2), TwoSite::default(), &old, 10_000, !exact) { Ok(x) => x, Err(e) => { println!("{sc},UNKNOWN,{e}"); continue; } };
+            let build_s = t.elapsed().as_secs_f64();
+            let held0 = x.rows_held();
             let t = std::time::Instant::now();
             let v = x.observe(&rows.iter().map(|r| (r[0], r[3], r[4])).collect::<Vec<_>>());
-            let upd = t.elapsed();
+            let upd_s = t.elapsed().as_secs_f64();
             match v {
                 Verdict::Unknown(e) => println!("{sc},UNKNOWN,{e}"),
                 Verdict::Assessed(r) => {
                     let delta: i64 = rows.iter().map(|r| (r[3] + r[4]) as i64 - (r[1] + r[2]) as i64).sum();
                     println!("{sc},{},{},{},{},{},{delta}", rows.len(), r.changed_slots, r.admissible_before, r.admissible_after, r.changed_memberships);
-                    let rec = format!("{{\"kind\":\"assessment\",\"scenario\":{sc},\"decision_required\":{},\"changed_memberships\":{},\"policy_rows_added\":{},\"recomputed_nodes\":{},\"unchanged_results\":{},\"shared_values\":{},\"work_units\":{},\"build_s\":{:.6},\"update_s\":{:.6}}}",
-                        r.decision_required, r.changed_memberships, r.policy_rows_added, r.recomputed_nodes, r.unchanged_results, r.shared_values, r.work_units, build.as_secs_f64(), upd.as_secs_f64());
+                    let h = x.rows_held();
+                    let rec = format!("{{\"kind\":\"assessment\",\"scenario\":{sc},\"mode\":\"{}\",\"certificate\":{},\"certificate_s\":{cert_s:.6},\"certificate_bytes\":{},\"cells\":{},\"build_s\":{build_s:.6},\"build_policy_evaluations\":{},\"rows_after_build\":{:?},\"update_s\":{upd_s:.6},\"changed_slots\":{},\"same_cell_slots\":{},\"new_keys\":{},\"policy_evaluations\":{},\"row_edits\":{},\"recomputed_nodes\":{},\"unchanged_results\":{},\"shared_values\":{},\"work_units\":{},\"rows_after_update\":{:?},\"decision_required\":{},\"changed_memberships\":{}}}",
+                        if exact { "exact" } else { "certified" }, x.quotient.is_some(), cert.as_ref().map(|q| q.bytes()).unwrap_or(0), cert.as_ref().map(|q| q.cells()).unwrap_or(0),
+                        x.build_evaluations, held0, r.changed_slots, r.same_cell_slots, r.new_keys, r.policy_evaluations, r.row_edits, r.recomputed_nodes, r.unchanged_results, r.shared_values, r.work_units, h, r.decision_required, r.changed_memberships);
                     eprintln!("{rec}");
                     if let Some(m) = mem.as_mut() { m.add_receipt(&rec); }
                 }

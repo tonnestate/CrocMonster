@@ -204,3 +204,44 @@ Not integrated in this slice, with reason:
 - Effect admission: the product performs no external effects besides read-only lookups (dictionary, web page); none is
   repeated for a deferred request because fetched results are stored.
 - No benchmark campaign was run; the numbers above are single runs.
+
+## TC-008C — certified mathematical transfer (2026-12-30)
+
+Sources read (read-only): PNP-001 `theory/T66-…`, `T133-…`, `T269-…`, `T271-…`, `lean/PNP_TONN_T279_EliminationFramework.lean`,
+`theory/T97-…`, and the earlier transfer audit (decision-equivalence, foundation manuscripts F-V9 occupancy quotient Thm 3.1,
+F-V12 "only what can change the result is necessary"). No research was reopened; statuses are those of the sources.
+
+### Transfer matrix
+
+| PNP result | Mathematical assumptions | Existing implementation | Production consumer | Avoided operations | Certification status | Evidence |
+|---|---|---|---|---|---|---|
+| Observational quotient (F-V9 occupancy quotient Thm 3.1: identical behaviour ⇒ one class; T66 §1: quotient of histories by behaviour) | every policy condition is a comparison of east, west or east + west with an integer threshold (holds for the two-site policy after the case split east > local·a, west > local·b; derivation in `TwoSite::quotient`); ≤ 128 states | `src/assess.rs`: `TwoSite::quotient`, `Quotient::class`; certified key = interned membership bitmap (minimal quotient: equal key ⇔ equal complete membership) | `crocmonster assess` | workload scenario 1: 375 changed slots, all in an unchanged class → 0 graph edits, 0 policy evaluations, 0 work units (exact key: 475 edits, 1 215 evaluations, 45 726 work units); quotient size: 361 201 demand pairs (0..600)² → 479 occupied cells → 88 membership classes | derivation (comment in code) plus exhaustive machine check on (0..600)² for two parameter sets; not formalised in Lean | `certificate_is_sound_and_tables_reproduce_every_membership`, `run-assess.sh` (Telekom repo) |
+| Exact functional dependency / independent coordinates | admissibility depends on the state only through its 9 thresholds, on demand only through 3 ranks (east, west, east + west) | `Quotient::members`: tables B_j[k] = states whose threshold j has rank ≥ k; the policy as a formula over 12 words of 128 bits | `crocmonster assess` (every new key) | membership of a new class without visiting states: 0 instead of 81 policy evaluations per key; build of scenario 1: 0 instead of 324 | as above (tables equal direct evaluation at every point of the box) | same test |
+| Certified elimination with reconstruction (structure of T279: exact elimination `PNP_TONN_elimAll_sat`, reconstruction `PNP_TONN_wit_sat`) | T279 is stated for Boolean Shannon elimination; here the eliminated variable (slot) is summed with natural weights, so T279 is not used as the proof: Σ_slot \|members(key(slot))\| = Σ_key n_key·\|members(key)\| by distributivity | D[key] with slot counts as weights; `Assessment::membership(slot)` reconstructs each slot's complete membership from its key | `crocmonster assess` | join rows 12 100 (TC-008B, slot × state) → 484 (exact key) → 121 (certified); update scenario 1: 34 ms (TC-008B) → 4.3 ms (exact) → 0.3 ms (certified), single runs | direct proof (distributivity); slot-by-slot equality against the exact key tested | `quotient_and_exact_agree_slot_by_slot` |
+| T133 certified Krylov closure, T395 invariant subspaces | linear recurrence of bounded order; T133 conditional/checked, its invariance part closed in Lean via T395 (T133 header, 2026-12-29) | `calc::next_recurrence` on RustedDuck `observable::ScalarRecurrence::fit` (Berlekamp–Massey over Q) | sequence-continuation route (`sqlexec`, intents) | continuation without a model call; O(r² log t) instead of t steps | in the product a fit to observed terms (`RecurrenceOrigin::Fitted`): a hypothesis, not a certificate; the certified variant needs a transition system (`from_transition`), which no production request supplies | `minimal_recurrence_by_hankel_rank` |
+| T269/T271 parity compensation (XOR-defect identity, primal–dual side) | Boolean constraint problems; T269.1 proved, T271 class-specific | `src/compensate.rs`, `src/select.rs` | count/solve primitives of `formal.rs` and `sqlexec.rs` | work on the smaller of primal/dual side instead of 2^n assignments | as in the sources | select/compensate tests |
+| T138 exact-one residual closure | small hard Exact-One instances | `src/search.rs` | `select` | closure replaced by short search where closure needs linear degree | as in the source | `select.rs` tests |
+| Program equivalence (exact normal form) | rational-function fragment | `src/exact.rs` (`decide`) | capability acceptance (`pipeline.rs`) | repeated formalization and model calls once two templates are proved equal | proof inside the fragment, evidence only outside | `exact.rs` tests |
+| T97 implicit rank reconstruction (A = UV + R over GF(2)) | GF(2) matrix–vector products | `src/linear.rs` | **none**: no GF(2) matrix–vector evaluation lies on a production path | — | not integrated (not forced into a domain without its assumptions) | — |
+| Tensor-train compression / separability | low TT rank of the represented tensor | tools (`tt_weights` test) | **none** | — | not integrated: no benefit found for the IQ3_S weights (TC-007); assessment memberships fit in two machine words, a TT form would add work | `tests/tt_weights.rs` |
+
+Costs of the certificate (included in all numbers above): construction 0.2–0.5 ms per process, 2 888 bytes (threshold lists and
+tables), rebuilt instead of stored. Invalidation: the contract string holds every decision-relevant parameter (local cover,
+shared factors, site maximum, digest of the state list); any change means a new `Assessment` with a new certificate, at the same
+construction cost. Keys that no slot uses any more keep their policy rows (scenario 2: 89 rows, 40 live) so a return to them
+costs no evaluation. Certification failure (overflowing parameters, more than 128 states) falls back to the exact key with
+identical results (`no_certificate_falls_back_to_exact_keys`). Model calls on this path: 0 in both modes. Energy: not
+measurable on this machine.
+
+### Production paths (§3)
+
+| Path | Transfer | Status |
+|---|---|---|
+| Intent recognition | canonical minimal DFA (all patterns, minimised automaton) | existing; a standard construction, not a PNP result |
+| Mathematical computation | T133/T395 recurrence, T269/T271 compensation, T138 search, exact program equivalence | existing consumers (matrix rows above) |
+| Knowledge graph | none applicable: ranking orders candidates, no certificate | not integrated |
+| Persistent memory | exact canonical keys (answer memo: digest of every input that determines the answer) | existing |
+| Context compilation | exact duplicates removed losslessly; near duplicates merged only with equal numbers and negations | existing (TC-008B) |
+| Tensor operations, attention, inference | exact state reuse for identical prefixes (deterministic kernels); tensor-train not beneficial | existing; TT not integrated |
+| Database execution | RustedDuck kernels (dependency graph, BM25, exact rationals) | existing |
+| Operational assessment | observational quotient, functional dependency tables, slot elimination with reconstruction | **new in TC-008C** |
