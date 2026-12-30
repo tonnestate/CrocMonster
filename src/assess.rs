@@ -156,10 +156,16 @@ pub struct Assessment {
 impl Assessment {
     /// `certify`: use the observational quotient if its certificate can be built; else (or false) the exact key.
     pub fn new(states: Vec<[u64; 4]>, policy: TwoSite, obs: &[(u64, u64, u64)], max_demand: u64, certify: bool) -> Result<Self, String> {
+        let quotient = if certify { policy.quotient(&states) } else { None };
+        Self::with_quotient(states, policy, obs, max_demand, quotient)
+    }
+
+    /// Like `new` with a prebuilt certificate: it depends only on (states, policy), so many assessments share one build.
+    /// The caller guarantees `quotient` was built by `policy.quotient(&states)` (None = exact key).
+    pub fn with_quotient(states: Vec<[u64; 4]>, policy: TwoSite, obs: &[(u64, u64, u64)], max_demand: u64, quotient: Option<Quotient>) -> Result<Self, String> {
         if states.len() > 128 { return Err("more than 128 states".into()); }
         let obs: BTreeMap<u64, (u64, u64)> = obs.iter().map(|&(s, e, w)| (s, (e, w))).collect();
         if obs.values().any(|&(e, w)| e > max_demand || w > max_demand) { return Err("observation out of range".into()); }
-        let quotient = if certify { policy.quotient(&states) } else { None };
         let mut key = BTreeMap::new();
         let mut weight: BTreeMap<u64, u128> = BTreeMap::new();
         let mut members = BTreeMap::new();

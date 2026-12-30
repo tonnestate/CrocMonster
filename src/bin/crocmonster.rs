@@ -772,13 +772,14 @@ fn main() {
         }
         let mut mem = Memory::open(&std::env::var("CROC_MEMDIR").unwrap_or_default()).ok();
         println!("scenario,slots,changed_slots,old_admissible,new_admissible,changed_memberships,demand_delta_wh");
+        // the certificate depends only on (states, policy), not on the scenario: build it once and share it
+        let t = std::time::Instant::now();
+        let cert = (!exact).then(|| TwoSite::default().quotient(&grid(2))).flatten();
+        let mut cert_s = t.elapsed().as_secs_f64();
         for (sc, rows) in by {
             let old: Vec<(u64, u64, u64)> = rows.iter().map(|r| (r[0], r[1], r[2])).collect();
             let t = std::time::Instant::now();
-            let cert = (!exact).then(|| TwoSite::default().quotient(&grid(2))).flatten();
-            let cert_s = t.elapsed().as_secs_f64();
-            let t = std::time::Instant::now();
-            let mut x = match Assessment::new(grid(2), TwoSite::default(), &old, 10_000, !exact) { Ok(x) => x, Err(e) => { println!("{sc},UNKNOWN,{e}"); continue; } };
+            let mut x = match Assessment::with_quotient(grid(2), TwoSite::default(), &old, 10_000, cert.clone()) { Ok(x) => x, Err(e) => { println!("{sc},UNKNOWN,{e}"); continue; } };
             let build_s = t.elapsed().as_secs_f64();
             let held0 = x.rows_held();
             let t = std::time::Instant::now();
@@ -793,6 +794,7 @@ fn main() {
                     let rec = format!("{{\"kind\":\"assessment\",\"scenario\":{sc},\"mode\":\"{}\",\"certificate\":{},\"certificate_s\":{cert_s:.6},\"certificate_bytes\":{},\"cells\":{},\"build_s\":{build_s:.6},\"build_policy_evaluations\":{},\"rows_after_build\":{:?},\"update_s\":{upd_s:.6},\"changed_slots\":{},\"same_cell_slots\":{},\"new_keys\":{},\"policy_evaluations\":{},\"row_edits\":{},\"recomputed_nodes\":{},\"unchanged_results\":{},\"shared_values\":{},\"work_units\":{},\"rows_after_update\":{:?},\"decision_required\":{},\"changed_memberships\":{}}}",
                         if exact { "exact" } else { "certified" }, x.quotient.is_some(), cert.as_ref().map(|q| q.bytes()).unwrap_or(0), cert.as_ref().map(|q| q.cells()).unwrap_or(0),
                         x.build_evaluations, held0, r.changed_slots, r.same_cell_slots, r.new_keys, r.policy_evaluations, r.row_edits, r.recomputed_nodes, r.unchanged_results, r.shared_values, r.work_units, h, r.decision_required, r.changed_memberships);
+                    cert_s = 0.0; // reported once, with the first scenario that used it
                     eprintln!("{rec}");
                     if let Some(m) = mem.as_mut() { m.add_receipt(&rec); }
                 }
