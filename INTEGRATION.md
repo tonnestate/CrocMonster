@@ -393,5 +393,13 @@ after sharing the certificate across scenarios (it depends only on states and po
   (210 762 → 8 667 predicate evaluations, native scale batch 19 s → 2.4 s, equal to the reference).
 - PPR fill builds only the seeds' component (`Graph::ranking_around`); two-step operator analysis above.
 - Workload online plan: choice per (rank cell, previous state), regression batch 4.0 s -> 2.6 s, equal to the original.
-- Open: degree-1/2 segment elimination;
-  trace certificate as stop rule (unmeasured); speculative decoding, paged KV, continuous batching not built.
+- Two-step document graph built (02f530d): `ranking_around` folds segments into document→document edges
+  m_is·m_sj/deg(s) when 3·N_d + Σ_s d_s² < 2·(3·N + 2·E) (damping d², scores ×1/(1+d); degree-1/2 segments become a self-loop/edge);
+  components over 2^20 occurrences stay bipartite. Test: document scores equal the full ranking within 1e-8, both modes.
+- Closed by decision: trace certificate as stop rule (the change-based stop already follows the real convergence; a certificate
+  adds moments, not fewer iterations); speculative decoding (Q9-41 1.00x, Q9-42 0.81x, exact; DO-NOT-RE-ATTACK there);
+  prefix cache exists (-cram); paged KV and continuous batching not adopted (single stream; a multi-request batch touches the
+  union of experts like multi-token verify, expected).
+- Self-review 2026-12-30: request body capped at 8 MiB (413 before allocation, 6972003); tool input digest canonical.
+  External: frequency-based expert eviction (arXiv 2611.15842, 12-27 % fewer copies than LRU) does not transfer: Q9-8 trace
+  LFU = LRU (47.8 misses/token at C=5000); ECache stays LRU, the lookahead part is the existing next-layer prefetch (E1-5).
