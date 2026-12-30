@@ -392,5 +392,6 @@ after sharing the certificate across scenarios (it depends only on states and po
 - Cross product removed: `assess` certificate shared across scenarios; the workload's check query uses rank cells
   (210 762 → 8 667 predicate evaluations, native scale batch 19 s → 2.4 s, equal to the reference).
 - PPR fill builds only the seeds' component (`Graph::ranking_around`); two-step operator analysis above.
-- Open: cross products in the workload's two generation queries (regression batch only); degree-1/2 segment elimination;
+- Workload online plan: choice per (rank cell, previous state), regression batch 4.0 s -> 2.6 s, equal to the original.
+- Open: degree-1/2 segment elimination;
   trace certificate as stop rule (unmeasured); speculative decoding, paged KV, continuous batching not built.
