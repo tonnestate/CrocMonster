@@ -398,6 +398,51 @@ impl<'a> Graph<'a> {
         })
     }
 
+    /// Like [`Graph::ranking`] for a CONTAINS-only policy, but built over the connected component of the seed
+    /// documents only: personalised PageRank never moves mass out of the seeds' component (restart and dangling mass
+    /// return to the seeds), so every score is the same as on the whole graph, while documents outside it are never
+    /// read. The edge multiset inside the component is the one the full build pushes (each document's manifest).
+    /// Other policies fall back to the full build.
+    pub fn ranking_around(&self, policy: &[Follow], seeds: &[ObjectKey]) -> Result<Ranking<'_, 'a>, Error> {
+        if policy.iter().any(|f| f.label != CONTAINS) {
+            return self.ranking(policy);
+        }
+        #[cfg(unix)]
+        let held = self.db.reserve_memory(RANKING + (4 << 20)).map_err(Error::Memory)?;
+        let mut builder = StreamedGraphBuilder::new(self.directory, RANKING);
+        let (mut documents, mut segments) = (BTreeSet::new(), HashSet::new());
+        let mut queue: VecDeque<ObjectKey> = seeds.iter().filter(|k| documents.insert((*k).clone())).cloned().collect();
+        while let Some(key) = queue.pop_front() {
+            let Some(bytes) = self.get(&key) else { continue };
+            let Some(manifest) = Manifest::parse(bytes) else { continue }; // a seed that is no document
+            let document = node(&key);
+            for n in 0..manifest.parts() {
+                for e in manifest.part(n, |k| self.get(k)).ok_or(Error::Corrupt)?.1 {
+                    let segment: NodeName = e[..32].try_into().expect("32 bytes");
+                    for f in policy {
+                        builder.push(document, segment, f.forward)?;
+                        builder.push(segment, document, f.backward)?;
+                    }
+                    if segments.insert(segment) {
+                        self.each_source(&segment_key(&segment), |o| {
+                            if documents.insert(o.document.key.clone()) {
+                                queue.push_back(o.document.key.clone());
+                            }
+                            true
+                        })?;
+                    }
+                }
+            }
+        }
+        let graph = builder.finish()?;
+        Ok(Ranking {
+            graph,
+            links: self,
+            #[cfg(unix)]
+            _held: held,
+        })
+    }
+
     /// The key behind a node name.
     fn key(&self, name: &NodeName) -> Result<ObjectKey, Error> {
         let segment = segment_key(name);

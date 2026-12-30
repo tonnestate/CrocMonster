@@ -280,7 +280,7 @@ impl Memory {
                 let seeds: Vec<_> = names.iter().map(|n| crate::symbol::document_key(n)).collect();
                 if !seeds.is_empty() {
                     let follow = [crate::graph::Follow { label: crate::graph::CONTAINS, forward: 1.0, backward: 1.0 }];
-                    let ranked = v.graph.ranking(&follow).and_then(|r| r.rank(&seeds.iter().map(|s| (s, 1.0)).collect::<Vec<_>>(), 16 * k));
+                    let ranked = v.graph.ranking_around(&follow, &seeds).and_then(|r| r.rank(&seeds.iter().map(|s| (s, 1.0)).collect::<Vec<_>>(), 16 * k));
                     names.extend(ranked.unwrap_or_default().into_iter().filter(|(key, score)| *score > 0.0 && crate::symbol::is_document(key))
                         .map(|(key, _)| key.name.trim_start_matches(crate::symbol::DOCUMENT).to_string()));
                 }

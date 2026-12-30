@@ -569,3 +569,28 @@ fn retrieves_the_section_with_the_asked_fact() {
     let texts: Vec<String> = hits.iter().map(|h| String::from_utf8_lossy(&h.1).into_owned()).collect();
     assert!(texts.iter().any(|t| t.contains("42 Liter")), "{texts:#?}");
 }
+
+#[test]
+fn ranking_around_seeds_equals_full_ranking() {
+    // PPR never leaves the seeds' component, so the component build gives the full graph's scores.
+    let dir = Dir::new("around");
+    let mut k = Knowledge::open(&dir.0).unwrap();
+    let mut batch = Batch::default();
+    let a = add(&mut batch, "a.md", A.as_bytes());
+    add(&mut batch, "b.md", B.as_bytes());
+    add(&mut batch, "c.md", b"# Elsewhere\n\nNothing in common with the others.\n\n");
+    k.commit(batch, "first").unwrap();
+    let view = k.view("lexical-v1").unwrap().unwrap();
+    let policy = [Follow { label: CONTAINS, forward: 1.0, backward: 1.0 }];
+    let seed = [(&a.revision.key, 1.0)];
+    let full = view.graph.ranking(&policy).unwrap().rank(&seed, 99).unwrap();
+    let near = view.graph.ranking_around(&policy, &[a.revision.key.clone()]).unwrap().rank(&seed, 99).unwrap();
+    let positive = |r: &[(crocmonster::version::ObjectKey, f64)]| r.iter().filter(|x| x.1 > 0.0).cloned().collect::<Vec<_>>();
+    let (full, near) = (positive(&full), positive(&near));
+    assert_eq!(full.len(), near.len());
+    for (f, n) in full.iter().zip(&near) {
+        assert_eq!(f.0, n.0);
+        assert!((f.1 - n.1).abs() <= 1e-12 * f.1.abs().max(1.0), "{f:?} vs {n:?}");
+    }
+    assert!(near.iter().any(|r| r.0.name.ends_with("b.md")) && !near.iter().any(|r| r.0.name.ends_with("c.md")));
+}

@@ -354,9 +354,20 @@ graph build). F₂ parity structure itself has no consumer in this product.
 YM `formal/YM001/YM_TONN_GramContraction.lean` (strict pointwise q_a < q_b on a finite-dimensional span ⇒ uniform r < 1; weighted
 squaring needs w ≥ w_min > 0; counterexample without it) and `YM_TONN_HSProjection.lean` (0 `sorry`; for a positive transfer
 operator with spectrum in [0, λ₀] the projected certificate Tr Tⁿ·A(m)/A(m+n) − 1 bounds the excited trace and is antitone in m).
-Precondition check for PPR: the production graph (documents ↔ segments) is bipartite, so its walk operator has eigenvalue −1 and
-is not positive; the HS certificate does not apply without a lazy walk, which would change the ranking. Not adopted; the
-statements stay valid. Gram contraction is noted for TC-010 (uniform contraction of recurrent state error on finite spans).
+Precondition check for PPR, ~~bipartite ⇒ not positive ⇒ not applicable~~ (corrected 2026-12-30, TC-010: bipartiteness alone
+is no exclusion). With W = [[0,B],[Bᵀ,0]] (documents ↔ segments), P = D⁻¹W and seeds on documents only, every even power of P
+maps documents to documents. The PPR fixed point π = (1−d)·p·Σ dᵏPᵏ restricted to documents is therefore
+π_D = (1−d)·p·(I − d²·P_DS·P_SD)⁻¹ = PPR(P_doc, d², p)/(1+d) with the two-step operator P_doc = P_DS·P_SD (exact in real
+arithmetic; same order up to floating-point near-ties). P_doc is similar to G·Gᵀ, G = D_d^{-1/2}·B·D_s^{-1/2}, so it is PSD with
+spectrum in [0,1]: the positivity precondition of `YM_TONN_HSProjection` holds for P_doc. Condition: no seed-reachable document
+without segments (its dangling mass would return to the seeds after one step and break the parity). Consequences:
+(1) segments of degree 1 contribute only a document self-loop and can be eliminated exactly, degree-2 segments become one
+document edge; hubs stay (d_s² two-step entries against 2·d_s bipartite edges, so the two-step graph is built only where it is
+smaller; not implemented, the component build below is the larger saving); (2) the HS certificate is applicable as an a-posteriori stop certificate on P_doc; the standard bound d^k already
+holds, so it pays only with a spectral gap, not measured, not adopted; (3) larger saving found while checking: `Memory::search`
+rebuilt the whole document–segment graph on every call. `Graph::ranking_around` now builds only the seeds' connected component
+(exact: restart and dangling mass return to the seeds, so no mass leaves the component); documents outside it are not read.
+Gram contraction is noted for TC-010 (uniform contraction of recurrent state error on finite spans).
 TT negative: unchanged and scoped to the measured IQ3_S gate/up weight tiles.
 
 Native SQL (RustedDuck 50a23392, Telekom 2276935). The full Telekom regression batch and the scale batch run natively with `-bail`
@@ -366,3 +377,8 @@ Workload: staged materialization (details in `NATIVE-EXECUTION.md` of the worklo
 23 binds, 138 coordinates, 109 retained, 8 eliminated by rank certificate, 21 by functional dependency. Observational quotient in
 the scale check: 2 106 081 → 210 762 membership evaluations; remaining hotspot: CASE evaluation over cross products in RustedDuck
 (≈ 2.5 µs per row and expression).
+Correction (2026-12-30, TC-010): the cross product itself is unnecessary, so a faster CASE evaluator is not the remedy.
+Membership depends on (east, west) only through finitely many thresholds (the threshold quotient of `assess.rs`), and the
+pair (c, d) enters only through the thresholds 80c+60d and min(80c, 60d). `crocmonster assess` evaluates the scale demand
+(66 scenarios, 26 001 rows) with 0 per-state policy evaluations, equal to `expected-scale.csv`, 0.23 s wall (single run),
+after sharing the certificate across scenarios (it depends only on states and policy: 66 builds → 1, 22.5 ms → 0.38 ms).
