@@ -17,6 +17,24 @@ use std::io::{BufRead, BufReader, Read, Write};
 
 const GRAMMAR: &str = llm::PROGRAM_GRAMMAR;
 
+/// Stored model call: execution record line, then the generated text.
+fn call_entry(txt: &str, u: &llm::Use) -> String {
+    format!("v2\t{}\t{}\t{}\t{}\t{}\t{}\n{txt}", u.prompt, u.reused, u.generated, u.prompt_ms, u.gen_ms, u.conf)
+}
+fn parse_call(e: &str) -> Option<(String, llm::Use)> {
+    let (head, txt) = e.split_once('\n')?;
+    let f: Vec<&str> = head.split('\t').collect();
+    if f.len() != 7 || f[0] != "v2" { return None; }
+    Some((txt.to_string(), llm::Use { prompt: f[1].parse().ok()?, reused: f[2].parse().ok()?, generated: f[3].parse().ok()?,
+        prompt_ms: f[4].parse().ok()?, gen_ms: f[5].parse().ok()?, conf: f[6].parse().ok()? }))
+}
+/// A generation may be reused only if it is complete and self-contained: not cut by deadline, budget, cancellation or error,
+/// not empty, and for a reasoning call closed (`</think>` followed by an answer), because otherwise `think` continues from the
+/// live model history, which a stored text cannot restore.
+fn admit_call(txt: &str, cut: bool, think: bool) -> bool {
+    !cut && !txt.is_empty() && (!think || txt.split_once("</think>").is_some_and(|(_, a)| !a.trim().is_empty()))
+}
+
 #[derive(Default, Clone, Debug)]
 struct Stats { calls: usize, calls_reused: usize, prompt: usize, reused: usize, generated: usize, prompt_ms: f64, gen_ms: f64, route: String, steps: Vec<String> }
 impl Stats {
@@ -333,32 +351,43 @@ impl St {
     }
     /// One model call: optional system block (state reused/persisted), user text, no reasoning unless `think`.
     fn ask(&mut self, sys: Option<&str>, persist: bool, user: &str, think: bool, max: usize, grammar: Option<&str>, st: &mut Stats) -> (String, llm::Use) {
-        let mut toks = Vec::new();
-        if let Some(s) = sys { toks = self.m.encode(&format!("<|im_start|>system\n{s}<|im_end|>\n")); if persist { self.block(&toks, st); } }
+        let sys_toks = sys.map(|s| self.m.encode(&format!("<|im_start|>system\n{s}<|im_end|>\n"))).unwrap_or_default();
+        let mut toks = sys_toks.clone();
         toks.extend(self.m.encode(&format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n{}", if think { "<think>\n" } else { "<think>\n\n</think>\n\n" })));
         let g = grammar.is_some();
         if self.live.gone { return (String::new(), llm::Use::default()); }
-        // canonical call key: the exact token sequence and decoding parameters under the model identity. Different requests that
-        // compile to the same model input (lexicon canonicalisation, identical context) reuse the stored output; no model call.
+        // canonical call key: the exact token sequence and decoding parameters under the model identity. Looked up before any
+        // state preparation (system block restore/persist). A hit returns text and the complete execution record (token counts,
+        // confidence), so callers decide exactly as after a fresh run.
+        let want_conf = std::mem::take(&mut self.conf_next);
         let call = self.identity().map(|mut h| {
-            h.update(format!("{max}\0{grammar:?}\0{think}\0{}\0", self.conf_next).as_bytes());
+            h.update(format!("{max}\0{grammar:?}\0{think}\0{want_conf}\0").as_bytes());
             for t in &toks { h.update(&t.to_le_bytes()); }
-            format!("call-v1-{}", h.finalize().to_hex())
+            format!("call-v2-{}", h.finalize().to_hex())
         });
         if let (Some(k), Some(mem)) = (call.as_ref(), self.mem.as_mut()) {
-            if let Some(txt) = mem.stored(k) { st.steps.push("identical model input: stored model output reused, no model call".into()); st.calls_reused += 1; return (txt, llm::Use::default()); }
+            if let Some((txt, u)) = mem.stored(k).and_then(|e| parse_call(&e)) {
+                st.steps.push("identical model input: stored model output and execution record reused, no model call".into());
+                st.calls_reused += 1;
+                self.live.sent = 0; self.live.delta(&txt);
+                if g { eprintln!("crocmind-formal (reused): {}", txt.replace('\n', " ⏎ ")); }
+                return (txt.trim_end_matches([';', '\n']).to_string(), u);
+            }
         }
+        if persist && !sys_toks.is_empty() { self.block(&sys_toks, st); }
         if self.bud.calls >= self.bud.max_calls || self.bud.late() { self.bud.hit = true; return (String::new(), llm::Use::default()); }
         self.bud.calls += 1;
         self.live.sent = 0;
-        self.m.deadline = self.bud.deadline; self.m.want_conf = std::mem::take(&mut self.conf_next);
+        self.m.deadline = self.bud.deadline; self.m.want_conf = want_conf;
         // the model is lent to this generation; between tokens the same thread answers queued requests on the cheap lane
         let mut m = self.m.lend();
         let r = m.generate(&toks, max, grammar, &mut |t: &str| { self.poll_cheap(); let (live, bud) = (&mut self.live, &mut self.bud); live.delta(t); if bud.late() { bud.hit = true; } live.gone || bud.hit || (g && t.lines().last().is_some_and(|l| l.trim_start().starts_with("answer")) && (t.ends_with('\n') || t.ends_with(';'))) });
         self.m = m;
+        let r_failed = r.is_err();
         let (txt, u) = r.unwrap_or_default();
-        // store only complete, time-independent generations (no deadline/budget cut, no client disconnect)
-        if !self.bud.hit && !self.live.gone && !txt.is_empty() { if let (Some(k), Some(mem)) = (call.as_ref(), self.mem.as_mut()) { mem.add_answer(k, &txt, "model", "call"); } }
+        // admit only complete, time-independent generations; a reasoning call only when it needs no continuation state
+        let cut = self.bud.hit || self.live.gone || self.bud.late() || r_failed;
+        if admit_call(&txt, cut, think) { if let (Some(k), Some(mem)) = (call.as_ref(), self.mem.as_mut()) { mem.add_answer(k, &call_entry(&txt, &u), "model", "call"); } }
         if g { eprintln!("crocmind-formal: {}", txt.replace('\n', " ⏎ ")); }
         st.add(&u);
         (txt.trim_end_matches([';', '\n']).to_string(), u)
@@ -949,5 +978,37 @@ mod tests {
         assert_eq!(crocmonster::sqlexec::execute(&p).map(|x| x.0.integer()), Some(Some(19)));
         assert_eq!(super::expression("Berechne 2,5 * 4"), Some("2.5 * 4".into()));
         for t in ["Was ist ein Primzahlzwilling?", "Wie viele Plätze gibt es?", "Was ist 2024?", "max(1,5)"] { assert_eq!(super::expression(t), None, "{t}"); }
+    }
+}
+
+#[cfg(test)]
+mod call_reuse_tests {
+    use super::*;
+    fn usage() -> llm::Use { llm::Use { prompt: 812, reused: 640, generated: 23, prompt_ms: 41.5, gen_ms: 210.25, conf: 0.9375 } }
+    #[test]
+    fn entry_round_trip_keeps_execution_record() {
+        let txt = "answer = 3 * 4;\nzweite Zeile\tmit Tab";
+        let (t, u) = parse_call(&call_entry(txt, &usage())).unwrap();
+        let v = usage();
+        assert_eq!(t, txt);
+        assert_eq!((u.prompt, u.reused, u.generated, u.prompt_ms, u.gen_ms, u.conf), (v.prompt, v.reused, v.generated, v.prompt_ms, v.gen_ms, v.conf));
+        // the probe decision (confidence >= tau and short) is the same on a hit as after the fresh run
+        let tau = 0.9;
+        assert_eq!(u.conf >= tau && u.generated < 64, v.conf >= tau && v.generated < 64);
+    }
+    #[test]
+    fn text_only_or_older_entries_are_not_reused() {
+        assert!(parse_call("48.500 Euro").is_none(), "a text-only entry never substitutes the execution record");
+        assert!(parse_call("v1\t1\t2\t3\t4\t5\t6\nx").is_none());
+        assert!(parse_call("v2\t1\t2\t3\t4\t5\nx").is_none());
+    }
+    #[test]
+    fn partial_cancelled_or_open_reasoning_is_never_admitted() {
+        assert!(admit_call("answer = 1;", false, false));
+        assert!(!admit_call("answer = 1;", true, false), "deadline, budget, cancellation or error");
+        assert!(!admit_call("", false, false));
+        assert!(!admit_call("Zuerst rechne ich", false, true), "open reasoning needs the live model history");
+        assert!(!admit_call("…</think>\n  ", false, true), "closed reasoning without answer continues from history");
+        assert!(admit_call("…</think>\n42", false, true));
     }
 }
