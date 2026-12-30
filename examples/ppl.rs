@@ -1,7 +1,7 @@
 //! Quality gauge (owner 2026-12-26: "auch auf Intelligenz trimmen"): ppl model.gguf text.txt [ntok=512] [chunk=128]
 //! -> mean NLL/token, perplexity, top-1 accuracy of the own engine over the first ntok tokens (state carried across chunks).
-#[path = "../tools/engine.rs"] mod engine;
-#[path = "../tools/tok.rs"] mod tok;
+#[path = "../runtime/src/engine.rs"] mod engine;
+#[path = "../runtime/src/tok.rs"] mod tok;
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let n: usize = a.get(3).and_then(|v| v.parse().ok()).unwrap_or(512); let ch: usize = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(128);

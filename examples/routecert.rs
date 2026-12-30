@@ -11,7 +11,7 @@
 //! Certified with an upstream bound E iff E < eps*. Here E = |x_R - x_F| (oracle, needs R) is the smallest valid bound:
 //! if the oracle does not certify, no rigorous a-priori bound can.
 //! usage: routecert F.txt R.txt model.gguf
-#[path = "../tools/gguf.rs"]
+#[path = "../runtime/src/gguf.rs"]
 #[allow(dead_code)]
 mod gguf;
 use std::collections::HashMap;

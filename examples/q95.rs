@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 
-#[path = "../tools/gguf.rs"]
+#[path = "../runtime/src/gguf.rs"]
 mod gguf;
 use gguf::*;
 
@@ -744,7 +744,7 @@ extern "C" { fn dlopen(f: *const std::ffi::c_char, m: i32) -> *mut u8; fn dlsym(
 type VecDot = unsafe extern "C" fn(i32, *mut f32, usize, *const u8, usize, *const u8, usize, i32);
 type QRow = unsafe extern "C" fn(*const f32, *mut u8, i64);
 
-#[path = "../tools/vdot.rs"]
+#[path = "../runtime/src/vdot.rs"]
 mod vdk;
 use vdk::*;
 

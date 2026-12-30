@@ -379,7 +379,7 @@ Measured effect (medians, one host, one run per instance):
 
 ## E1 — own inference engine for Qwen3.6-35B-A3B (status 28 December 2026)
 
-A Rust-only engine (`tools/engine.rs`, examples `eng`, `kld`, `qa`, `wq`) runs Qwen3.6-35B-A3B on 4 CPU cores and 8 GB RAM without llama.cpp.
+A Rust-only engine (`runtime/src/engine.rs`, examples `eng`, `kld`, `qa`, `wq`) runs Qwen3.6-35B-A3B on 4 CPU cores and 8 GB RAM without llama.cpp.
 Every hypothesis was preregistered with a threshold before measurement. Full report (German): [reports/E1-ENGINE-REPORT-2026-12-28.md](reports/E1-ENGINE-REPORT-2026-12-28.md).
 
 Architecture and weight-provenance audit, hardware derivation of the 10/20 tok/s targets, and E1-53 (verified capabilities in the chat server): [reports/E1-AUDIT-2026-12-28.md](reports/E1-AUDIT-2026-12-28.md).

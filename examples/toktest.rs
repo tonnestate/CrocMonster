@@ -1,6 +1,6 @@
 //! tools/tok.rs against llama-server /tokenize (with special tokens) on a fixed text set; prints mismatches.
 //!   toktest model.gguf port
-#[path = "../tools/tok.rs"] mod tok;
+#[path = "../runtime/src/tok.rs"] mod tok;
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let t = tok::Tok::load(&a[1]);

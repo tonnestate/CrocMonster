@@ -1,6 +1,6 @@
 //! Bauplan eines GGUF-Modells: Metadaten (Skalare, Strings, Array-Längen) und Tensorgruppen (Name mit blk.* , Typ, Form, Schichten).
 //!   arch model.gguf
-#[path = "../tools/gguf.rs"]
+#[path = "../runtime/src/gguf.rs"]
 mod gguf;
 use std::collections::BTreeMap;
 

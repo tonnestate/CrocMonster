@@ -2,7 +2,7 @@
 //! Build: rustc -O --edition 2021 -L <ggml lib dir> -C link-args=-Wl,-rpath,<ggml lib dir> wstruct.rs
 //! Run:   wstruct model.gguf ls 20            list the tensors of one layer
 //!        wstruct model.gguf probe 20 [thr]   duplicates + Gram spectrum of gate/up exps, shared expert and a Gaussian control
-#[path = "gguf.rs"]
+#[path = "../runtime/src/gguf.rs"]
 mod gguf;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};

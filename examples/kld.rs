@@ -1,8 +1,8 @@
 //! E1-44 KLD gauge: kld model.gguf teacher.txt [chunk=128] [text.txt: check the ids against tools/tok.rs] -> mean KL(teacher || own engine) over the teacher's token ids.
 //! teacher.txt from tools/teacher (line 1 token ids, then per position "lse id:logit ..." top-K). KL uses the top-K plus one
 //! residual bucket (exact lower bound of the full KL by the log-sum inequality).
-#[path = "../tools/engine.rs"] mod engine;
-#[path = "../tools/tok.rs"] mod tok;
+#[path = "../runtime/src/engine.rs"] mod engine;
+#[path = "../runtime/src/tok.rs"] mod tok;
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a[1] == "ids" { let t = tok::Tok::load(&a[2]).encode(&std::fs::read_to_string(&a[3]).unwrap()); let n: usize = a[4].parse().unwrap(); println!("{}", t[..(n + 1).min(t.len())].iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ")); return; } // kld ids model.gguf text.txt ntok

@@ -1,10 +1,10 @@
 //! TC-007G item 2, one bounded applicability check (no benchmark): do the integer codes of IQ3_S expert weight tiles admit
 //! a certified exact tensor train (RustedDuck `TensorTrain::try_compress`) in any of four tensorizations?
 //! Run: CROC_TT_MODEL=<gguf> cargo test --release --test tt_weights -- --ignored --nocapture
-#[path = "../tools/gguf.rs"]
+#[path = "../runtime/src/gguf.rs"]
 #[allow(dead_code)]
 mod gguf;
-#[path = "../tools/iqtables.rs"]
+#[path = "../runtime/src/iqtables.rs"]
 #[allow(dead_code)]
 mod iqtables;
 use rustedduck::tensor::TensorTrain;

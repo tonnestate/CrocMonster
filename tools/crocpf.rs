@@ -132,9 +132,9 @@ pub unsafe extern "C" fn llama_init_from_model(m: *mut c_void, mut p: CtxParams)
     real(m, p)
 }
 
-#[path = "vdot.rs"]
+#[path = "../runtime/src/vdot.rs"]
 mod vdot;
-#[path = "iqtables.rs"]
+#[path = "../runtime/src/iqtables.rs"]
 mod iqtables;
 
 /// Q9-33: called by the patched ggml-cpu (weak symbol, CROC_VDOT=1) for one weight row and 2..16 Q8_K columns.

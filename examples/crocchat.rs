@@ -1,8 +1,8 @@
 //! E1 terminal chat on the own engine (counterpart of /root/q4/chat.sh / llama-cli -cnv): streams tokens, keeps the recurrent state
 //! across turns so each turn only computes its new tokens.   crocchat model.gguf   (SYS=system prompt, TEMP=0.7, THINK=1 enables thinking)
-#[path = "../tools/engine.rs"] mod engine;
-#[path = "../tools/tok.rs"] mod tok;
-#[path = "../tools/sample.rs"] mod sample;
+#[path = "../runtime/src/engine.rs"] mod engine;
+#[path = "../runtime/src/tok.rs"] mod tok;
+#[path = "../runtime/src/sample.rs"] mod sample;
 use std::io::{BufRead, Write};
 fn main() {
     let path = std::env::args().nth(1).expect("crocchat model.gguf");

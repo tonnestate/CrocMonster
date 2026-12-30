@@ -5,8 +5,8 @@
 //! QA_DEER=λ (E1-26, DEER arXiv 2504.15895): at each "Wait" during thinking, probe "\n\n**Final Answer**\n\boxed{" + greedy trial answer;
 //! confidence = geometric mean of the max softmax prob of the trial tokens; if > λ the thinking ends there (state restored via Snap, then
 //! "</think>\n\n"), else the probe is undone and "Wait" is fed. QA_DUMP=path appends the generated token ids per item.
-#[path = "../tools/engine.rs"] mod engine;
-#[path = "../tools/tok.rs"] mod tok;
+#[path = "../runtime/src/engine.rs"] mod engine;
+#[path = "../runtime/src/tok.rs"] mod tok;
 fn greedy(lg: &[f32]) -> u32 { (0..lg.len()).fold(0, |b, j| if lg[j] > lg[b] { j } else { b }) as u32 }
 fn pmax(lg: &[f32]) -> f64 { let m = lg.iter().cloned().fold(f32::MIN, f32::max); 1.0 / lg.iter().map(|&v| ((v - m) as f64).exp()).sum::<f64>() }
 fn main() {

@@ -1,5 +1,5 @@
 //! detok model.gguf ids.txt -> decoded text per line (QA_DUMP files, E1-26)
-#[path = "../tools/tok.rs"] mod tok;
+#[path = "../runtime/src/tok.rs"] mod tok;
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let t = tok::Tok::load(&a[1]);

@@ -10,7 +10,7 @@
 //!   Policies: LRU, SLRU (probation/protected, like the kernel's inactive/active lists), LFU, BELADY (offline reference, demand only),
 //!   PF (crocpf as deployed: observe l_out when (l+1)%2==0, fadvise top-k of the next 2 layers, LRU), PRP (PF prefetch + eviction of the
 //!   resident unit with the lowest causal expected reuse per byte; FREQ prior from the other corpora + online counts + PREV; predicted set protected).
-#[path = "gguf.rs"] mod gguf;
+#[path = "../runtime/src/gguf.rs"] mod gguf;
 use std::collections::{BTreeSet, HashMap};
 
 fn sim(acc: &[(u32, bool)], cap: usize, pol: u8) -> u64 {

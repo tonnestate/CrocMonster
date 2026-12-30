@@ -97,8 +97,10 @@ An error or cancellation before step 4 leaves no durable change.
 ## 8. E1 inference runtime contract `e1/1` (TC-010, 2026-12-30)
 
 Fixed before the extraction; the extraction only moved the build unit. Package `crocmonster-runtime` (directory
-`runtime/`) compiles the same files CrocMonster compiled before (`tools/engine.rs`, `tok.rs`, `sample.rs`, `e1.rs` with
-`gguf.rs`, `vdot.rs`, `iqtables.rs`, `uniflags.rs`): one implementation, no fork, no copied kernel. CrocMonster re-exports
+`runtime/`) holds the sources CrocMonster compiled before (`engine.rs`, `tok.rs`, `sample.rs`, `e1.rs` with
+`gguf.rs`, `vdot.rs`, `iqtables.rs`, `uniflags.rs`; moved from `tools/` into `runtime/src/` on 2026-12-30, git history kept):
+one implementation, no fork, no copied kernel. The directory builds and passes its tests on its own (a copy of `runtime/`
+alone, `cargo test --release --offline`: 6 passed, 1 ignored). CrocMonster re-exports
 them as `crocmonster::{e1, engine, tok, sample}`, so every existing path still resolves. Dependencies of the runtime:
 the standard library and `regex-automata` only (no RustedDuck). Standalone use: `cargo install --path runtime`, binary
 `croc-e1 MODEL.gguf [--max N] [--program] < prompt`.

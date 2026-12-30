@@ -1,7 +1,7 @@
 //! E1-22: greedy decode with prompt-lookup drafts verified in one batch (lossless if batch == sequential bitwise).
 //!   spec model.gguf prompt.txt [n=128] [K=0]      K=0: plain greedy; prints token ids, s/token, steps
-#[path = "../tools/engine.rs"] mod engine;
-#[path = "../tools/tok.rs"] mod tok;
+#[path = "../runtime/src/engine.rs"] mod engine;
+#[path = "../runtime/src/tok.rs"] mod tok;
 fn am(l: &[f32]) -> u32 { (0..l.len()).fold(0, |b, j| if l[j] > l[b] { j } else { b }) as u32 }
 fn draft(h: &[u32], k: usize) -> Vec<u32> {
     let i = h.len();

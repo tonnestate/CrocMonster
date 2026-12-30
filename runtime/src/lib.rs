@@ -1,10 +1,10 @@
-//! CrocMonster E1 inference runtime as its own package. The sources are the ones CrocMonster has always compiled
-//! (`tools/engine.rs`, `tok.rs`, `sample.rs`, `e1.rs`): one implementation, no copy. CrocMonster re-exports these modules
+//! CrocMonster E1 inference runtime as its own package. The sources live here (moved from `tools/` in TC-010,
+//! history kept by git): one implementation, no copy; the package builds from this directory alone. CrocMonster re-exports these modules
 //! under their old paths (`crocmonster::{engine, tok, sample, e1}`). Stable surface and semantics: INTERFACES.md §8.
-#[path = "../../tools/engine.rs"] #[allow(dead_code, unused_variables, unused_mut)] pub mod engine;
-#[path = "../../tools/tok.rs"] #[allow(dead_code)] pub mod tok;
-#[path = "../../tools/sample.rs"] #[allow(dead_code)] pub mod sample;
-#[path = "../../tools/e1.rs"] pub mod e1;
+#[allow(dead_code, unused_variables, unused_mut)] pub mod engine;
+#[allow(dead_code)] pub mod tok;
+#[allow(dead_code)] pub mod sample;
+pub mod e1;
 
 /// Contract version of `e1` (INTERFACES.md §8): additive changes keep the major version.
 pub const CONTRACT: &str = "e1/1";

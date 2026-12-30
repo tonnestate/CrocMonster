@@ -1,8 +1,8 @@
 //! E1-32 weight lab: compare GGUF expert weights with the original BF16 weights (range-downloaded from HF) and requantize.
 //!   wq cmp model.gguf layer gateup.bf16 down.bf16 [hdump.f32]
 //! Error metric: relative output error tr(dW H dW^T)/tr(W H W^T); H = I (weight MSE) or H = X^T X from routed hidden states.
-#[path = "../tools/gguf.rs"] mod gguf;
-#[path = "../tools/iqtables.rs"] mod iqtables;
+#[path = "../runtime/src/gguf.rs"] mod gguf;
+#[path = "../runtime/src/iqtables.rs"] mod iqtables;
 use std::io::{Read, Seek, SeekFrom};
 const KV: [f32; 16] = [-127., -104., -83., -65., -49., -35., -22., -10., 1., 13., 25., 38., 53., 69., 89., 113.];
 fn f16(h: u16) -> f32 { // IEEE half -> f32

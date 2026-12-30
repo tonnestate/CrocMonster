@@ -1,6 +1,6 @@
 //! E1 CLI: eng model.gguf tok1,tok2,... [lout.f32]   -> top-5 log-probs per position; optional raw l_out rows (40 x 2048 f32 per position)
-#[path = "../tools/engine.rs"] mod engine;
-#[path = "../tools/tok.rs"] mod tok;
+#[path = "../runtime/src/engine.rs"] mod engine;
+#[path = "../runtime/src/tok.rs"] mod tok;
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     // a[2]: comma-separated ids, or @FILE = text tokenized with the model's tokenizer

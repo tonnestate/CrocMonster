@@ -5,9 +5,9 @@
 //! stream=true answers with server-sent events (llama-server "data: {content}" / OpenAI chat.completion.chunk, then [DONE]).
 //! Prompt cache: the recurrent state of the previous request is reused when the new prompt extends its token history.
 // ponytail: one request at a time; add a worker queue when several clients must be served concurrently.
-#[path = "../tools/engine.rs"] mod engine;
-#[path = "../tools/tok.rs"] mod tok;
-#[path = "../tools/sample.rs"] mod sample;
+#[path = "../runtime/src/engine.rs"] mod engine;
+#[path = "../runtime/src/tok.rs"] mod tok;
+#[path = "../runtime/src/sample.rs"] mod sample;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 

@@ -1,7 +1,7 @@
 //! Lossless pre-gate expert prefetch for Qwen3.6-35B-A3B (Q9-9b..Q9-13), shared by moetrace.rs and crocpf.rs.
 //! At l_out of layer l (observed only when (l+1) % s == 0) compute the exact router of layers l+1..l+s on l_out (post_attention_norm
 //! folded in; ranking is RMS-invariant) and posix_fadvise(WILLNEED) the gate/up/down slices of the top-k experts from a worker thread.
-#[path = "gguf.rs"]
+#[path = "../runtime/src/gguf.rs"]
 mod gguf;
 use std::os::unix::io::AsRawFd;
 extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; }

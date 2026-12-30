@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-#[path = "../tools/gguf.rs"]
+#[path = "../runtime/src/gguf.rs"]
 #[allow(dead_code)]
 mod gguf;
 
