@@ -382,3 +382,15 @@ Membership depends on (east, west) only through finitely many thresholds (the th
 pair (c, d) enters only through the thresholds 80c+60d and min(80c, 60d). `crocmonster assess` evaluates the scale demand
 (66 scenarios, 26 001 rows) with 0 per-state policy evaluations, equal to `expected-scale.csv`, 0.23 s wall (single run),
 after sharing the certificate across scenarios (it depends only on states and policy: 66 builds → 1, 22.5 ms → 0.38 ms).
+
+## TC-010 — system optimization (2026-12-30)
+
+- Runtime package `crocmonster-runtime` (`runtime/`, contract `e1/1` in INTERFACES.md §8): same source files, re-exported
+  under the old paths; `cargo install --locked --path runtime` gives `croc-e1` (1.8 MB, no RustedDuck).
+- Tool contract `croc-tools/1`: `GET /v1/tools`, `POST /v1/tools/call` (`exact_calc`, `assess_admissibility`,
+  `knowledge_search`); deterministic, no model call, receipt; `provider_metadata` returned as received.
+- Cross product removed: `assess` certificate shared across scenarios; the workload's check query uses rank cells
+  (210 762 → 8 667 predicate evaluations, native scale batch 19 s → 2.4 s, equal to the reference).
+- PPR fill builds only the seeds' component (`Graph::ranking_around`); two-step operator analysis above.
+- Open: cross products in the workload's two generation queries (regression batch only); degree-1/2 segment elimination;
+  trace certificate as stop rule (unmeasured); speculative decoding, paged KV, continuous batching not built.
