@@ -883,6 +883,8 @@ fn main() {
         if let Some((ct, a)) = asset { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{a}", a.len()); continue; }
         if let Ok(k) = std::env::var("CROC_KEY") { if path != "/health" && auth != k { let _ = write!(c, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); continue; } }
         if path == "/health" { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{{\"status\":\"ok\"}}"); continue; }
+        // bound the request body before allocating it: an unchecked Content-Length would let one request exhaust memory
+        if len > 8 << 20 { let _ = write!(c, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); continue; }
         let mut b = vec![0u8; len]; let _ = r.read_exact(&mut b);
         if let Err(std::sync::mpsc::TrySendError::Full((mut c, _, _, _))) = tx.try_send((c, path, b, std::time::Instant::now())) {
             let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); }
@@ -1032,6 +1034,7 @@ fn tool_call(body: &Value, mem: Option<&mut Memory>) -> Value {
         },
         _ => Err(format!("unknown tool {name:?}")),
     };
+    // canonical: serde_json without preserve_order serialises object keys sorted and without whitespace
     let input = blake3::hash(json!({"name": name, "arguments": args}).to_string().as_bytes()).to_hex().to_string();
     let (status, out) = match result { Ok(v) => ("ok", v), Err(e) => ("unknown", json!({"verdict": "UNKNOWN", "reason": e})) };
     let receipt = json!({"contract": TOOLS_CONTRACT, "tool": name, "status": status, "input_digest": input,
