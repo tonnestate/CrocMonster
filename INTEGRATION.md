@@ -401,5 +401,5 @@ after sharing the certificate across scenarios (it depends only on states and po
   prefix cache exists (-cram); paged KV and continuous batching not adopted (single stream; a multi-request batch touches the
   union of experts like multi-token verify, expected).
 - Self-review 2026-12-30: request body capped at 8 MiB (413 before allocation, 6972003); tool input digest canonical.
-  External: frequency-based expert eviction (arXiv 2611.15842, 12-27 % fewer copies than LRU) does not transfer: Q9-8 trace
-  LFU = LRU (47.8 misses/token at C=5000); ECache stays LRU, the lookahead part is the existing next-layer prefetch (E1-5).
+  External: frequency-based expert eviction (arXiv 2611.15842, 12-27 % fewer copies than LRU): no gain on the short Q9-8 trace
+  (48 decode tokens per corpus, history LFU = LRU 47.8 misses/token at C=5000); decayed LFU on longer traces untested; ECache stays LRU for now, the lookahead part is the existing next-layer prefetch (E1-5).
