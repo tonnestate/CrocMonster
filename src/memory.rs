@@ -15,7 +15,7 @@ fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 fn unhex(s: &str) -> String { String::from_utf8_lossy(&(0..s.len() / 2).filter_map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect::<Vec<u8>>()).into_owned() }
 pub fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 
-const SCHEMA: i64 = 6;
+const SCHEMA: i64 = 7;
 
 #[derive(Clone)]
 pub struct Fact { pub name: String, pub text: String, pub source: String, pub url: String, pub fetched: i64, pub score: f64 }
@@ -83,6 +83,11 @@ impl Memory {
             // "ein"/"eine" are articles, not the quantity 1, in "Ist 9 eine Primzahl?" (was read as primes(9, 1) = 0); "eins" stays
             for p in ["ein", "eine"] { self.db.execute(&format!("DELETE FROM croc_lexicon WHERE phrase='{}' AND kind='{}'", hex(p.as_bytes()), hex(b"number"))).map_err(|e| format!("{e:?}"))?; }
             for p in ["das heißt", "that is"] { self.db.execute(&format!("DELETE FROM croc_lexicon WHERE phrase='{}'", hex(p.as_bytes()))).map_err(|e| format!("{e:?}"))?; }
+        }
+        if v < 7 {
+            // v7 (owner 2026-12-31, ledger/q16 §8): processing-language versions of facts, keyed by the digest of the source
+            // text, so a superseded fact is translated again; the source text stays the searched and quoted one
+            self.db.execute("CREATE TABLE IF NOT EXISTS croc_fact_tr(name VARCHAR NOT NULL, lang VARCHAR NOT NULL, src VARCHAR NOT NULL, text VARCHAR NOT NULL, at BIGINT NOT NULL)").map_err(|e| format!("{e:?}"))?;
         }
         self.db.execute("DELETE FROM croc_meta WHERE k='schema'").map_err(|e| format!("{e:?}"))?;
         self.db.execute(&format!("INSERT INTO croc_meta VALUES('schema','{SCHEMA}')")).map_err(|e| format!("{e:?}"))?;
@@ -260,6 +265,22 @@ impl Memory {
         self.db.execute(&format!("INSERT INTO croc_fact VALUES('{n}','{}','{}',{},{},'{}')", hex(source.as_bytes()), hex(url.as_bytes()), now(), now() + valid_days * 86400, "")).map_err(|e| format!("{e:?}"))?;
         Ok(())
     }
+    /// Translation of the current text of fact `name` into `lang`, if one was stored for exactly this text.
+    pub fn translation(&mut self, name: &str, lang: &str) -> Option<String> {
+        let src = blake3::hash(self.doc_text(name)?.as_bytes()).to_hex().to_string();
+        let r = self.rows(&format!("SELECT text FROM croc_fact_tr WHERE name='{}' AND lang='{lang}' AND src='{src}'", hex(name.as_bytes()))).into_iter().next()?;
+        Some(unhex(&r[0]))
+    }
+    pub fn set_translation(&mut self, name: &str, lang: &str, source_text: &str, text: &str) -> Result<(), String> {
+        let (n, src) = (hex(name.as_bytes()), blake3::hash(source_text.as_bytes()).to_hex().to_string());
+        self.db.execute(&format!("DELETE FROM croc_fact_tr WHERE name='{n}' AND lang='{lang}'")).map_err(|e| format!("{e:?}"))?;
+        self.db.execute(&format!("INSERT INTO croc_fact_tr VALUES('{n}','{lang}','{src}','{}',{})", hex(text.as_bytes()), now())).map(|_| ()).map_err(|e| format!("{e:?}"))
+    }
+    /// Valid facts without a translation of their current text into `lang`: (name, text).
+    pub fn untranslated(&mut self, lang: &str) -> Vec<(String, String)> {
+        let names: Vec<String> = self.rows("SELECT name FROM croc_fact").into_iter().map(|r| unhex(&r[0])).collect();
+        names.into_iter().filter_map(|n| { let f = self.fact(&n)?; self.translation(&n, lang).is_none().then_some((n, f.text)) }).collect()
+    }
     /// Exact fact by name (dictionary lookups), if still valid.
     pub fn fact(&mut self, name: &str) -> Option<Fact> {
         let r = self.rows(&format!("SELECT name, source, url, fetched, valid_until, text FROM croc_fact WHERE name='{}'", hex(name.as_bytes()))).into_iter().next()?;
@@ -341,7 +362,14 @@ mod tests {
         assert!(m.fact("wiki/de/Gold").unwrap().text.contains("hat die Ordnungszahl"));
         m.add_answer("k1", "48.500 Euro", "Text", "5 document");
         assert_eq!(m.answer("k1", "Was kostet das Dach?").map(|a| a.0), Some("48.500 Euro".to_string()));
-        assert_eq!(m.rows("SELECT v FROM croc_meta WHERE k='schema'")[0][0], "6");
+        assert_eq!(m.rows("SELECT v FROM croc_meta WHERE k='schema'")[0][0], "7");
+        // translations belong to one source text: a superseded fact needs a new one
+        m.set_translation("wiki/de/Gold", "zh", "Gold hat die Ordnungszahl 79.", "金的原子序数是 79。").unwrap();
+        assert_eq!(m.translation("wiki/de/Gold", "zh").as_deref(), Some("金的原子序数是 79。"));
+        assert!(!m.untranslated("zh").iter().any(|(n, _)| n == "wiki/de/Gold"));
+        m.add_fact("wiki/de/Gold", "Gold hat die Ordnungszahl 79 und das Symbol Au.", "Wikipedia", "https://de.wikipedia.org/wiki/Gold", 30).unwrap();
+        assert_eq!(m.translation("wiki/de/Gold", "zh"), None);
+        assert!(m.untranslated("zh").iter().any(|(n, _)| n == "wiki/de/Gold"));
         let h = m.rows("SELECT text FROM croc_fact_hist");
         assert!(unhex(&h[0][0]).contains("chemisches Element"), "history keeps the superseded text");
         assert!(m.rows("SELECT name FROM croc_fact WHERE text <> ''").is_empty(), "fact text stored once, in croc_doc");

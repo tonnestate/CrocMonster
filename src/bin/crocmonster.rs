@@ -675,7 +675,13 @@ impl St {
         let kw: Vec<String> = context::keywords(&question).into_iter().collect();
         let facts: Vec<crocmonster::memory::Fact> = if long { self.mem.as_mut().map(|m| m.search(&question, 6, 0.5)).unwrap_or_default().into_iter().take(3).collect() } else { facts0.clone() };
         let answer_with = |s: &mut St, facts: &[crocmonster::memory::Fact], st: &mut Stats, how: &str| -> (String, String) {
-            let mut us: Vec<context::Unit> = facts.iter().enumerate().map(|(i, f)| context::Unit::new(&format!("F{} {}", i + 1, f.source), "fact", &f.text)).collect();
+            // facts translated into zh at import (translate-facts) are read in zh; the model answers in the output language
+            let texts: Vec<String> = facts.iter().map(|f| s.mem.as_mut().and_then(|m| m.translation(&f.name, "zh")).unwrap_or_else(|| f.text.clone())).collect();
+            if texts.iter().zip(facts).any(|(t, f)| *t != f.text) {
+                if let Some(m) = st.lang.as_mut() { m.processing_language = "zh".into(); }
+                st.steps.push("facts read in zh (stored translation)".into());
+            }
+            let mut us: Vec<context::Unit> = facts.iter().zip(&texts).enumerate().map(|(i, (f, t))| context::Unit::new(&format!("F{} {}", i + 1, f.source), "fact", t)).collect();
             us.push(context::Unit::new("q", "question", &question));
             let (body, r) = context::compile(&question, us, &procs, &dict, 500, &|x: &str| s.m.count(x));
             st.steps.push(format!("facts compiled: {} -> {} tokens, duplicates exact {} / near {}, contradictions kept {}, procedure {:?}", r.source_tokens, r.compiled_tokens, r.exact_dups, r.near_merged, r.contradictions_kept, r.procedure));
@@ -753,7 +759,7 @@ fn fmt_value(v: Q, sql: Option<&str>) -> String {
 }
 
 /// Definition/translation request -> (term, language of the term).
-const USAGE: &str = "crocmonster [serve|ask \"QUESTION\"|models|levels|assess [FILE.csv] [--exact]|import-lexicon FILE] [--model FILE.gguf] [--data DIR] [--port 8098] [--bind 127.0.0.1]
+const USAGE: &str = "crocmonster [serve|ask \"QUESTION\"|models|levels|assess [FILE.csv] [--exact]|import-lexicon FILE|translate-facts] [--model FILE.gguf] [--data DIR] [--port 8098] [--bind 127.0.0.1]
   data dir (default $CROC_DATA, $XDG_DATA_HOME/crocmonster or ~/.local/share/crocmonster): cap/ capabilities, mem/ knowledge+memory,
   state/ inference states, models/ weights (the first *.gguf is used without --model), api.key (optional bearer key; or CROC_KEY)";
 
@@ -871,6 +877,22 @@ fn main() {
         println!("{n} synonym sets imported from {f} ({src})");
         return;
     }
+    if cmd == "translate-facts" {
+        // owner 2026-12-31 (ledger/q16 §8): German facts once into zh, so every later question reads ~26 % fewer tokens
+        let Ok(d) = std::env::var("CROC_MEMDIR") else { eprintln!("CROC_MEMDIR missing"); std::process::exit(2) };
+        let dir = std::env::var("CROC_MT").unwrap_or_else(|_| data.join("models").join("opus-mt-de-zh").display().to_string());
+        let mut t = crocmonster::translate::Translator::load(&dir).unwrap_or_else(|e| { eprintln!("translator: {e}"); std::process::exit(2) });
+        let mut m = Memory::open(&d).unwrap_or_else(|e| { eprintln!("memory: {e}"); std::process::exit(1) });
+        let (mut n, t0) = (0, std::time::Instant::now());
+        for (name, text) in m.untranslated("zh") {
+            if crocmonster::input::detect(&text).0 != "de" { continue }
+            let z = t.text(&text).unwrap_or_else(|e| { eprintln!("{name}: {e}"); std::process::exit(1) });
+            m.set_translation(&name, "zh", &text, &z).unwrap_or_else(|e| { eprintln!("{name}: {e}"); std::process::exit(1) });
+            n += 1;
+        }
+        println!("{n} facts translated into zh in {:.1} s", t0.elapsed().as_secs_f64());
+        return;
+    }
     if std::env::var("CROC_KEY").is_err() { if let Ok(k) = std::fs::read_to_string(data.join("api.key")) { if !k.trim().is_empty() { std::env::set_var("CROC_KEY", k.trim()); } } }
     let model = flag(&a, "--model").or_else(|| std::env::var("CROC_MODEL").ok()).or_else(|| models(&data).first().map(|p| p.display().to_string()));
     if let Some(m) = &model { if !std::path::Path::new(m).is_file() { eprintln!("model file not found: {m}"); std::process::exit(2) } }
@@ -903,6 +925,9 @@ fn main() {
         let q = a.get(2).cloned().unwrap_or_default();
         let (ans, src, st) = s.chat(&[("user".into(), q)], 1024);
         println!("{ans}\n\n[{} · {} · {} Modellaufrufe]", st.route, src, st.calls);
+        // decision record on stderr (the answer stays clean on stdout)
+        for x in &st.steps { eprintln!("step: {x}"); }
+        if st.calls > 0 { eprintln!("tokens: prompt {} ({} reused) in {:.0} ms, generated {} in {:.0} ms", st.prompt, st.reused, st.prompt_ms, st.generated, st.gen_ms); }
         return;
     }
     let l = std::net::TcpListener::bind(format!("{bind}:{port}")).expect("bind");

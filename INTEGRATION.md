@@ -435,3 +435,10 @@ after sharing the certificate across scenarios (it depends only on states and po
   "Was ist ein Drittel von 9?" → 3 with 0 model calls; "What is a third of 9?" → 3; nested fractions compose;
   "ein Drittel von 9 plus 3" → both readings (6 or 4). The former phrase function `fraction_words` is removed.
 - Limits: genitive forms, fr/es/zh fraction words, single-word language detection (e.g. "merci" stays "und").
+- Fact translation (2026-12-31): `crocmonster translate-facts` translates stored German facts once into Chinese
+  (OPUS-MT de-ZH, Apache-2.0, run by candle in pure Rust, sentence by sentence; `CROC_MT=DIR ./install.sh` provisions the
+  model). The translation is keyed to the fact text, so an updated fact is translated again. Search and verbatim excerpts
+  keep the German text; the model reads the Chinese version with "Answer in X.". Measured on three long German sections:
+  −26 % tokens and −19 % prefill with a careful translation; on a short Wikipedia summary 41 → 32 fact tokens, 86 → 83
+  prompt tokens (the instruction costs 4), same answer. Translation errors are accepted (owner decision); they reach the
+  answer (two wrong figures in the long-section test).

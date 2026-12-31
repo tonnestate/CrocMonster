@@ -34,6 +34,7 @@ mod runs;
 pub mod store;
 pub mod symbolic;
 pub mod symbol;
+pub mod translate;
 pub mod units;
 pub mod word;
 // TC-007: the native inference engine E1 and its adapters are library modules of the product

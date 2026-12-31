@@ -6,6 +6,7 @@
 | regex-automata 0.4 | dense DFA for grammar-constrained generation in E1 | MIT OR Apache-2.0 |
 | serde_json 1.0 | HTTP API JSON | MIT OR Apache-2.0 |
 | lingua 1.8 (pemistahl/lingua-rs) with 8 language models | input language identification (`src/input.rs`) | Apache-2.0 |
+| candle-core / candle-nn / candle-transformers 0.11 (Hugging Face) | Marian inference for the fact translation (`src/translate.rs`) | MIT OR Apache-2.0 |
 | unicode-normalization 0.1 | NFC of the request text (`src/input.rs`) | MIT OR Apache-2.0 |
 | NeMo text processing tables (NVIDIA, commit f884147c) | number, ordinal and fraction words in `data/nemo/`, read by `src/numread.rs` | Apache-2.0 |
 | Unicode CLDR (cldr-json commit 7d2b9cb1) | language display names and decimal separators in `data/cldr/` | Unicode-3.0 |
@@ -15,5 +16,6 @@
 
 The Qwen3.6 model weights are not part of this repository; they are loaded from a separate file under the licence of the
 upstream Qwen model card (Apache-2.0 for the Qwen3 family; check the card of the exact file). Optional at run time:
+the translation model OPUS-MT de-ZH (Helsinki-NLP, Apache-2.0, provisioned by `CROC_MT=DIR ./install.sh`, not shipped);
 OpenThesaurus synonym sets (LGPL, imported by the operator, not shipped); Wiktionary and Wikipedia content fetched on
 demand is CC BY-SA and stored with its source URL.

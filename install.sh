@@ -6,6 +6,8 @@
 #   ./install.sh [PREFIX]                      installs PREFIX/bin/crocmonster (default ~/.local) and initializes the data dir
 #   CROC_WEIGHTS=FILE.gguf ./install.sh        also provisions the supported weights into DATA/models (checksum verified)
 #   CROC_LEXICON=openthesaurus.txt ./install.sh  imports a synonym-set file (OpenThesaurus text format, LGPL, not shipped)
+#   CROC_MT=DIR ./install.sh                   provisions the de→zh translation model (OPUS-MT de-ZH, checksums verified);
+#                                              then `crocmonster translate-facts` translates stored German facts once
 #
 # Without weights every non-neural route works (exact mathematics, verified capabilities, intents, dictionary, knowledge,
 # extractive retrieval); with weights the neural routes are added (loaded on first use).
@@ -29,6 +31,19 @@ if [ -n "${CROC_WEIGHTS:-}" ]; then
   fi
   ln -f "$CROC_WEIGHTS" "$DATA/models/$name" 2>/dev/null || cp "$CROC_WEIGHTS" "$DATA/models/$name"
   echo "weights: $DATA/models/$name"
+fi
+
+# optional translation model for stored facts (Helsinki-NLP/opus-mt-de-ZH, Apache-2.0; safetensors from the model's
+# refs/pr/3): config.json vocab.json source.spm model.safetensors
+if [ -n "${CROC_MT:-}" ]; then
+  mkdir -p "$DATA/models/opus-mt-de-zh"
+  for fs in model.safetensors:84d2f7d3a34292ae2f0c6cce93f4dea7a0faf35caf62c96747269508a683823c config.json:d07d7fd92079888c5c7aa26df38f284b9e6a7b22f14c7c38ea1f08d59ac60cc1 \
+            vocab.json:2d2023bdd779d09e6fa962586e18a4e42ad2757c38c158be5e3facbcb9c459a5 source.spm:b4133b71df5764b5567a9c0df8a17931bbe0299d2c77a7420f0c6c8efa630778; do
+    f=${fs%%:*}; want=${fs#*:}
+    [ "$(sha256sum "$CROC_MT/$f" | awk '{print $1}')" = "$want" ] || { echo "checksum mismatch for $CROC_MT/$f"; exit 2; }
+    cp "$CROC_MT/$f" "$DATA/models/opus-mt-de-zh/$f"
+  done
+  echo "translation model: $DATA/models/opus-mt-de-zh"
 fi
 
 # configuration template (the process environment keeps priority); written once, never overwritten
