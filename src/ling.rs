@@ -97,7 +97,7 @@ pub fn analyze(text: &str) -> Analysis {
         else if OPS.contains(&low.as_str()) { Class::Op }
         else if crate::numread::is_number_word(&low) && !ARTICLE_ONE.contains(&low.as_str()) { Class::Num }
         else if w.chars().skip(1).any(char::is_uppercase) && !t.abbrev.contains(w) { Class::Ident }
-        else if langs(&lang).iter().any(|&i| t.stop[i].contains(low.as_str())) { Class::Stop }
+        else if FILLERS.contains(&low.as_str()) || langs(&lang).iter().any(|&i| t.stop[i].contains(low.as_str())) { Class::Stop }
         else { Class::Content };
         let lemma = if matches!(class, Class::Content | Class::Stop) { lemma(&lang, w) } else { low };
         Token { start: s, end: e, text: w.to_string(), class, lemma }
@@ -206,6 +206,7 @@ mod tests {
         assert_eq!(model_input("Um 3 Uhr, um es kurz zu sagen").1.len(), 0); // German "um" is a preposition
         assert_eq!(model_input("Um, how long is the Rhine river in kilometres?").0, "how long is the Rhine river in kilometres?");
         assert_eq!(model_input("Wie lang ist der Rhein?").1.len(), 0);
+        assert!(!terms("Ähm, ist 9 keine Primzahl?").contains("ähm"));
     }
 
     /// Footprint and overhead: `CROC_LING_TEXTS=file cargo test --release --lib ling::tests::footprint -- --ignored --nocapture`.
