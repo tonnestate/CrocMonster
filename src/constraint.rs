@@ -8,7 +8,35 @@
 //! answer carries no certificate yet (ponytail: add a GF(2) refutation for pure
 //! XOR systems when a caller needs one).
 
-use rustedduck::{evaluate_projected, Error, Factor, Key, Semiring, Var};
+use rustedduck::{evaluate_projected, evaluate_projected_with_learner, Error, ExecutionLearner, Factor, Key, Semiring, Var};
+use std::sync::Mutex;
+
+/// Learned pair-contraction strategy (RustedDuck `ExecutionLearner`) shared by every kernel count of this process.
+/// `None` = learning off, the planner's own choice (baseline). The learner only chooses between admissible exact
+/// plans, so a count is the same with or without it; only its run time can differ.
+static LEARNER: Mutex<Option<ExecutionLearner>> = Mutex::new(None);
+
+fn parse(text: &str) -> ExecutionLearner {
+    ExecutionLearner::restore(&text.split(';').filter_map(|r| {
+        let v: Vec<u128> = r.split(',').filter_map(|x| x.parse().ok()).collect();
+        <[u128; 7]>::try_from(v).ok()
+    }).collect::<Vec<_>>())
+}
+
+fn encode(l: &ExecutionLearner) -> String {
+    l.snapshot().iter().map(|r| r.iter().map(u128::to_string).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join(";")
+}
+
+/// Installs a learner restored from its text form (`learner_text`), an empty learner for `Some("")`, or none (baseline).
+pub fn learner_install(text: Option<&str>) {
+    if let Ok(mut g) = LEARNER.lock() { *g = text.map(parse); }
+}
+
+/// Text form and observation count of the installed learner (None when learning is off or a count holds it).
+pub fn learner_text() -> Option<(String, u64)> {
+    let g = LEARNER.lock().ok()?;
+    g.as_ref().map(|l| (encode(l), l.observations()))
+}
 
 /// One condition over Boolean variables `0..vars`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,7 +129,16 @@ impl Instance {
         for &(v, b) in pins {
             f.push(Factor::new(vec![v], [(vec![b as Key], S::one())])?);
         }
-        let r = evaluate_projected(f, &[])?;
+        // ponytail: a concurrent count finds the learner taken and runs the baseline plan; per-thread learners if that matters
+        let taken = LEARNER.lock().ok().and_then(|mut g| g.take());
+        let r = match taken {
+            Some(mut l) => {
+                let r = evaluate_projected_with_learner(f, &[], &mut l);
+                if let Ok(mut g) = LEARNER.lock() { *g = Some(l); }
+                r?
+            }
+            None => evaluate_projected(f, &[])?,
+        };
         Ok(r.rows().get(&Vec::new()).cloned().unwrap_or_else(S::zero))
     }
 
@@ -196,5 +233,36 @@ mod tests {
                 .count() as u128;
             assert_eq!(inst.count().unwrap(), n, "count, round {round}");
         }
+    }
+
+    #[test]
+    fn learned_strategy_keeps_counts_exact_and_round_trips() {
+        learner_install(Some(""));
+        let mut s = 0x2545f4914f6cdd1du64;
+        let mut next = |m: u32| { s ^= s << 13; s ^= s >> 7; s ^= s << 17; (s % m as u64) as u32 };
+        for round in 0..200 {
+            let vars = 6 + next(5);
+            let cs: Vec<Constraint> = (0..2 + next(6)).map(|_| {
+                let mut v: Vec<Var> = (0..2 + next(2)).map(|_| next(vars)).collect();
+                v.sort_unstable();
+                v.dedup();
+                if next(2) == 0 { Xor(v, next(2) == 1) } else { Clause(v.into_iter().map(|i| (i, next(2) == 1)).collect()) }
+            }).collect();
+            let inst = Instance { vars, constraints: cs };
+            let n = (0u64..1 << vars).filter(|b| inst.check(&(0..vars).map(|i| b >> i & 1 == 1).collect::<Vec<_>>())).count() as u128;
+            assert_eq!(inst.count().unwrap(), n, "learned count, round {round}");
+        }
+        // the stored text form restores the same learner (other tests may count concurrently: compare one snapshot)
+        // on these Boolean counts private variables are eliminated before any join, so the planner never offers an
+        // accelerated plan and the learner has nothing to choose: it stays empty and the baseline plan runs
+        let (text, obs) = (0..100_000).find_map(|_| { std::thread::yield_now(); learner_text() }).expect("learner installed");
+        assert_eq!((text.as_str(), obs), ("", 0));
+        // text form round trip (rows: input, reduction, matched, plan, slot, samples, nanos)
+        let state = "3,2,1,1,0,2,900;3,2,1,1,1,2,400";
+        assert_eq!(encode(&parse(state)), state);
+        assert_eq!(parse(state).observations(), 4);
+        assert_eq!(parse("1,2,x;9").observations(), 0, "malformed rows are skipped");
+        learner_install(None);
+        assert!(learner_text().is_none(), "off = baseline planner");
     }
 }

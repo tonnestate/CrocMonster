@@ -9,7 +9,7 @@ publish = false
 # TC-010: the E1 inference runtime (engine, tokenizer, decoding) as its own package; contract INTERFACES.md §8
 crocmonster-runtime = { path = "runtime" }
 # Private, proprietary repository: building requires access to it.
-rustedduck = { git = "https://github.com/tonnestate/RustedDuck", rev = "50a23392c0f6194b15b8f32aab00483c9fe5584c" }
+rustedduck = { git = "https://github.com/tonnestate/RustedDuck", rev = "e8fc6177038a3f2f4533278aec847b7d9f600733" }
 # "pure": Rust only, no C compiler; SSE2 up to AVX2 chosen at run time.
 blake3 = { version = "=1.8.9", features = ["pure"] }
 # general-graph maximum matching (Gabow) for occurrence-two exact-one instances (V28 Prop 5.6)

@@ -15,7 +15,7 @@ fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 fn unhex(s: &str) -> String { String::from_utf8_lossy(&(0..s.len() / 2).filter_map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect::<Vec<u8>>()).into_owned() }
 pub fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 
-const SCHEMA: i64 = 7;
+const SCHEMA: i64 = 8;
 
 #[derive(Clone)]
 pub struct Fact { pub name: String, pub text: String, pub source: String, pub url: String, pub fetched: i64, pub score: f64 }
@@ -88,6 +88,10 @@ impl Memory {
             // v7 (owner 2026-12-31, ledger/q16 §8): processing-language versions of facts, keyed by the digest of the source
             // text, so a superseded fact is translated again; the source text stays the searched and quoted one
             self.db.execute("CREATE TABLE IF NOT EXISTS croc_fact_tr(name VARCHAR NOT NULL, lang VARCHAR NOT NULL, src VARCHAR NOT NULL, text VARCHAR NOT NULL, at BIGINT NOT NULL)").map_err(|e| format!("{e:?}"))?;
+        }
+        if v < 8 {
+            // v8 (owner 2026-12-31): append-only learned strategy versions (version = blake3 of the state), for restore and rollback
+            self.db.execute("CREATE TABLE IF NOT EXISTS croc_policy(name VARCHAR NOT NULL, version VARCHAR NOT NULL, at BIGINT NOT NULL, state VARCHAR NOT NULL)").map_err(|e| format!("{e:?}"))?;
         }
         self.db.execute("DELETE FROM croc_meta WHERE k='schema'").map_err(|e| format!("{e:?}"))?;
         self.db.execute(&format!("INSERT INTO croc_meta VALUES('schema','{SCHEMA}')")).map_err(|e| format!("{e:?}"))?;
@@ -328,6 +332,27 @@ impl Memory {
     }
     /// Execution receipt of one request (TC-008B §10, §13): route, model calls, tokens, queue/wall/CPU time, memory, energy
     /// where measured; JSON text, append-only.
+    /// Appends a strategy version unless it equals the latest one; returns its version (blake3 of the state, 16 hex).
+    pub fn put_policy(&mut self, name: &str, state: &str) -> String {
+        let ver = blake3::hash(state.as_bytes()).to_hex()[..16].to_string();
+        if self.policy(name, None).map(|p| p.0) != Some(ver.clone()) {
+            // `at` strictly increases (two versions within one second stay ordered)
+            let last: i64 = self.rows("SELECT max(at) FROM croc_policy").first().and_then(|r| r[0].parse().ok()).unwrap_or(0);
+            let _ = self.db.execute(&format!("INSERT INTO croc_policy VALUES('{}','{ver}',{},'{}')", hex(name.as_bytes()), now().max(last + 1), hex(state.as_bytes())));
+        }
+        ver
+    }
+    /// Latest strategy version of `name`, or the given version (rollback): (version, state).
+    pub fn policy(&mut self, name: &str, version: Option<&str>) -> Option<(String, String)> {
+        let w = version.map(|v| format!(" AND version='{}'", v.chars().filter(char::is_ascii_hexdigit).collect::<String>())).unwrap_or_default();
+        let r = self.rows(&format!("SELECT version, state FROM croc_policy WHERE name='{}'{w} ORDER BY at DESC", hex(name.as_bytes()))).into_iter().next()?;
+        Some((r[0].clone(), unhex(&r[1])))
+    }
+    /// All versions of `name`, oldest first: (version, at, state length).
+    pub fn policies(&mut self, name: &str) -> Vec<(String, i64, usize)> {
+        self.rows(&format!("SELECT version, at, state FROM croc_policy WHERE name='{}' ORDER BY at", hex(name.as_bytes()))).into_iter()
+            .map(|r| (r[0].clone(), r[1].parse().unwrap_or(0), r[2].len() / 2)).collect()
+    }
     pub fn add_receipt(&mut self, json: &str) {
         let _ = self.db.execute(&format!("INSERT INTO croc_receipt VALUES({},'{}')", now(), hex(json.as_bytes())));
     }
@@ -357,9 +382,19 @@ mod tests {
             m.add_receipt(r#"{"route":"2 exact expression","verdict":"cross_checked"}"#);
             m.add_fact("wiki/de/Eiffelturm", "Der Eiffelturm ist ein 330 Meter hoher Eisenfachwerkturm in Paris.", "Wikipedia", "https://de.wikipedia.org/wiki/Eiffelturm", 30).unwrap();
             m.add_turn("c1", "user", "Hallo");
+            let v1 = m.put_policy("pair-plan", "1,1,1,1,1,2,10");
+            assert_eq!(m.put_policy("pair-plan", "1,1,1,1,1,2,10"), v1, "unchanged state: no new version");
+            m.put_policy("pair-plan", "1,1,1,1,1,3,15");
+            assert_eq!(m.policies("pair-plan").len(), 2);
+            m.add_receipt(&format!("{{\"v1\":\"{v1}\"}}"));
         }
         let mut m = Memory::open(d.to_str().unwrap()).unwrap();
-            assert_eq!(m.receipts().iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), [r#"{"route":"2 exact expression","verdict":"cross_checked"}"#]);
+        let v1 = serde_json::from_str::<serde_json::Value>(&m.receipts()[1].1).unwrap()["v1"].as_str().unwrap().to_string();
+        assert_eq!(m.receipts()[0].1, r#"{"route":"2 exact expression","verdict":"cross_checked"}"#);
+        // strategy versions survive the restart: latest by default, any stored version on request (rollback)
+        assert_eq!(m.policy("pair-plan", None).unwrap().1, "1,1,1,1,1,3,15");
+        assert_eq!(m.policy("pair-plan", Some(&v1)).unwrap().1, "1,1,1,1,1,2,10");
+        assert!(m.policy("pair-plan", Some("0000")).is_none());
         let f = m.search("Welche Ordnungszahl hat Gold?", 3, 0.5);
         assert_eq!(f.first().map(|f| f.name.as_str()), Some("wiki/de/Gold"));
         assert!(m.search("Wie hoch ist der Eiffelturm?", 3, 0.5).iter().any(|f| f.text.contains("330")));
@@ -370,7 +405,7 @@ mod tests {
         assert!(m.fact("wiki/de/Gold").unwrap().text.contains("hat die Ordnungszahl"));
         m.add_answer("k1", "48.500 Euro", "Text", "5 document");
         assert_eq!(m.answer("k1", "Was kostet das Dach?").map(|a| a.0), Some("48.500 Euro".to_string()));
-        assert_eq!(m.rows("SELECT v FROM croc_meta WHERE k='schema'")[0][0], "7");
+        assert_eq!(m.rows("SELECT v FROM croc_meta WHERE k='schema'")[0][0], "8");
         // translations belong to one source text: a superseded fact needs a new one
         m.set_translation("wiki/de/Gold", "zh", "Gold hat die Ordnungszahl 79.", "金的原子序数是 79。").unwrap();
         assert_eq!(m.translation("wiki/de/Gold", "zh").as_deref(), Some("金的原子序数是 79。"));

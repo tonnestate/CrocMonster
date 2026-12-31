@@ -525,3 +525,23 @@ Audit only, nothing built. Full matrix: Telekom-Challenge `OPTIMIZATION-LOOP-AUD
   serving process. Its context key (binary-log buckets) matches the receipt's size classes. The pinned main already
   has `NativeOptimizerHook` (`optimizer.rs`), a policy that may only decline candidates: the docking point for a later
   learned strategy. No second learning framework was added.
+
+## Closed loop: learned plan choice (2026-12-31)
+
+Existing parts connected, none recreated. RustedDuck `ExecutionLearner` (reconciled into main e8fc6177; it chooses only
+between the planner's admissible plan and the direct contraction, so results are exact either way) runs at the kernel
+count `constraint.rs` (`evaluate_projected_with_learner`, one process-wide learner). Its state is stored as append-only
+versions in `croc_policy` (schema 8, version = blake3 of the state) after each request that changed it, and loaded at
+`serve` start. `CROC_LEARN=off` keeps the planner's baseline; `CROC_LEARN=<version>` pins/rolls back. Requests run under
+a recording `NativeOptimizerHook` (admits all = baseline, counts candidates per kernel); receipts gain
+`optimizer_candidates` and `learner` and `policy_version` gains `;learn=<version>`.
+Evidence rule: fewer than 2 measurements per plan keeps the planner's plan.
+
+Tests: `constraint::learned_strategy_keeps_counts_exact_and_round_trips` (200 random instances vs enumeration),
+`memory::facts_lexicon_turns_survive_reopen` (versions survive reopen; latest and pinned; unchanged state adds none),
+RustedDuck `planner::learner_tests` (rank-two pair, basis plan offered, both plans measured, exact result).
+End to end: "Was ist ein Drittel von 9?" = 3 with learner, with a pin and with off.
+
+Measured limit: today's counts eliminate private variables before any join, so pairs never pass the planner's gate
+(matched ≥ 2, output > 4× input). The learner records 0 observations (three window families, end-to-end receipts:
+0 candidates), and the product runs the baseline plan. No speed-up is claimed.

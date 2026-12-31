@@ -970,7 +970,16 @@ fn main() {
     eprintln!("crocmonster: data {}, model {}", data.display(), model.as_deref().unwrap_or("none"));
     let router = std::env::var("CROC_ROUTER").map(|v| v != "0").unwrap_or(true);
     let sv = std::env::var("CROC_CAPDIR").ok().filter(|_| router).map(|d| Solver::open(&d).expect("CROC_CAPDIR"));
-    let mem = std::env::var("CROC_MEMDIR").ok().filter(|_| router).map(|d| Memory::open(&d).expect("CROC_MEMDIR"));
+    let mut mem = std::env::var("CROC_MEMDIR").ok().filter(|_| router).map(|d| Memory::open(&d).expect("CROC_MEMDIR"));
+    // learned pair-contraction strategy (RustedDuck ExecutionLearner, versions in croc_policy): CROC_LEARN=off keeps the
+    // planner's baseline, CROC_LEARN=<version> pins (rolls back to) that version, default: the latest stored version
+    let learn = std::env::var("CROC_LEARN").unwrap_or_default();
+    if learn != "off" {
+        let pin = (!learn.is_empty()).then_some(learn.as_str());
+        let st = mem.as_mut().and_then(|m| m.policy("pair-plan", pin));
+        if pin.is_some() && st.is_none() { eprintln!("crocmonster: CROC_LEARN version {learn} not stored, starting empty"); }
+        crocmonster::constraint::learner_install(Some(st.map(|p| p.1).as_deref().unwrap_or("")));
+    }
     let mut sc = std::env::var("CROC_STATEDIR").ok().filter(|_| router).map(|d| { std::fs::create_dir_all(&d).ok(); StateCache::open(&d).expect("CROC_STATEDIR") });
     // the tokenizer is part of the GGUF file, so the content digest of the file covers it (no model load needed for the key)
     let base = sc.as_mut().zip(model.as_ref()).map(|(sc, model)| {
@@ -1069,7 +1078,10 @@ impl St {
                 let outer = cheap.then(|| (std::mem::take(&mut self.live), std::mem::take(&mut self.bud), self.memo.take(), self.conv.take()));
                 if events && !cheap { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n"); self.live = Live { c: c.try_clone().ok(), ..Live::default() }; }
                 self.conv = body["conversation_id"].as_str().or(body["user"].as_str()).map(|x| x.chars().filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).take(64).collect());
-                let r = self.chat_lane(&msgs, body["max_tokens"].as_u64().unwrap_or(1024) as usize, cheap);
+                // recording NativeOptimizerHook: admits every candidate (baseline behaviour) and counts them per kernel
+                let cands: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, u64>>> = Default::default();
+                let hook: rustedduck::optimizer::NativeOptimizerHook = { let c = cands.clone(); std::sync::Arc::new(move |x: rustedduck::optimizer::NativeOptimizerCandidate| { if let Ok(mut m) = c.lock() { *m.entry(format!("{:?}", x.kernel)).or_default() += 1; } true }) };
+                let r = rustedduck::optimizer::with_native_optimizer_hook(hook, || self.chat_lane(&msgs, body["max_tokens"].as_u64().unwrap_or(1024) as usize, cheap));
                 if let Some((live, bud, memo, conv)) = outer { self.live = live; self.bud = bud; self.memo = memo; self.conv = conv; }
                 let Some((ans, src, st)) = r else { return Some((c, path, b, arrived)) };
                 let (wall, cpu) = (ts.elapsed().as_secs_f64(), cpu_s() - c0);
@@ -1087,6 +1099,13 @@ impl St {
                 croc["features"] = workload_features(uq, msgs.len(), &st.route);
                 croc["verdict"] = json!(verdict(&st.route));
                 croc["policy_version"] = json!(policy_version(self.tau));
+                croc["optimizer_candidates"] = json!(cands.lock().map(|m| m.clone()).unwrap_or_default());
+                // learn: the learner's state after this request becomes a stored version when it changed (append-only)
+                if let Some((text, obs)) = crocmonster::constraint::learner_text() {
+                    let ver = self.mem.as_mut().map(|m| m.put_policy("pair-plan", &text));
+                    croc["learner"] = json!({"version": ver, "observations": obs});
+                    croc["policy_version"] = json!(format!("{};learn={}", policy_version(self.tau), ver.as_deref().unwrap_or("unstored")));
+                }
 
                 if let Some(m) = self.mem.as_mut() { m.add_receipt(&croc.to_string()); }
                 let content = format!("{ans}{foot}");
