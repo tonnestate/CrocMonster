@@ -14,7 +14,7 @@
 use crate::constraint::{Answer, Constraint, Instance};
 use rustedduck::Var;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Route {
     ZeroValid,
     OneValid,
@@ -608,6 +608,22 @@ pub fn solve_with(inst: &Instance, search: bool) -> (Answer, Route) {
 /// Exact count: affine instances in closed form (2^(n - rank)), then defect compensation
 /// (compensate.rs, T269/T271) within a state budget, else the kernel.
 pub fn count(inst: &Instance) -> (u128, Route) {
+    let r = count_routed(inst);
+    ROUTES.with(|m| *m.borrow_mut().entry(r.1).or_default() += 1);
+    r
+}
+
+thread_local! {
+    /// Routes taken by `count` on this thread since the last `take_routes` (execution receipt, observability only).
+    static ROUTES: std::cell::RefCell<std::collections::BTreeMap<Route, u64>> = Default::default();
+}
+
+/// Routes taken by `count` on this thread since the last call, by name; resets the tally.
+pub fn take_routes() -> std::collections::BTreeMap<String, u64> {
+    ROUTES.with(|m| std::mem::take(&mut *m.borrow_mut())).into_iter().map(|(r, n)| (format!("{r:?}"), n)).collect()
+}
+
+fn count_routed(inst: &Instance) -> (u128, Route) {
     let n = inst.vars as usize;
     let (cl, rels) = classify(inst);
     if cl.0[2] && n < 128 {
@@ -634,6 +650,16 @@ mod tests {
         (0u64..1 << inst.vars)
             .filter(|b| inst.check(&(0..inst.vars).map(|i| b >> i & 1 == 1).collect::<Vec<_>>()))
             .count() as u128
+    }
+
+    #[test]
+    fn count_routes_are_tallied_per_thread() {
+        take_routes();
+        let x = Instance { vars: 3, constraints: vec![Xor(vec![0, 1, 2], true)] };
+        assert_eq!(count(&x).0, 4);
+        assert_eq!(count(&x).0, 4);
+        assert_eq!(take_routes(), [("Affine".to_string(), 2)].into_iter().collect());
+        assert!(take_routes().is_empty());
     }
 
     #[test]

@@ -545,3 +545,11 @@ End to end: "Was ist ein Drittel von 9?" = 3 with learner, with a pin and with o
 Measured limit: today's counts eliminate private variables before any join, so pairs never pass the planner's gate
 (matched ≥ 2, output > 4× input). The learner records 0 observations (three window families, end-to-end receipts:
 0 candidates), and the product runs the baseline plan. No speed-up is claimed.
+
+### Route observability and freeze (2026-12-31)
+
+Receipts gain `select_routes`: the CrocSelect counting routes (`select::count`, per-thread tally, `take_routes`) taken
+by the request. Every strategy level is now in the receipt (answering route, counting route, offered kernels, learned
+plan version, verdict). This is operational infrastructure for adaptive optimization, not a proven improvement; the
+baseline stays until evidence supports a change, and only existing workloads and operational receipts are evaluated.
+Test `select::tests::count_routes_are_tallied_per_thread`. Development frozen by owner instruction.

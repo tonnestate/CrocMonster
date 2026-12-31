@@ -1081,6 +1081,7 @@ impl St {
                 // recording NativeOptimizerHook: admits every candidate (baseline behaviour) and counts them per kernel
                 let cands: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, u64>>> = Default::default();
                 let hook: rustedduck::optimizer::NativeOptimizerHook = { let c = cands.clone(); std::sync::Arc::new(move |x: rustedduck::optimizer::NativeOptimizerCandidate| { if let Ok(mut m) = c.lock() { *m.entry(format!("{:?}", x.kernel)).or_default() += 1; } true }) };
+                crocmonster::select::take_routes(); // a cheap request between tokens reports its own routes
                 let r = rustedduck::optimizer::with_native_optimizer_hook(hook, || self.chat_lane(&msgs, body["max_tokens"].as_u64().unwrap_or(1024) as usize, cheap));
                 if let Some((live, bud, memo, conv)) = outer { self.live = live; self.bud = bud; self.memo = memo; self.conv = conv; }
                 let Some((ans, src, st)) = r else { return Some((c, path, b, arrived)) };
@@ -1100,6 +1101,7 @@ impl St {
                 croc["verdict"] = json!(verdict(&st.route));
                 croc["policy_version"] = json!(policy_version(self.tau));
                 croc["optimizer_candidates"] = json!(cands.lock().map(|m| m.clone()).unwrap_or_default());
+                croc["select_routes"] = json!(crocmonster::select::take_routes());
                 // learn: the learner's state after this request becomes a stored version when it changed (append-only)
                 if let Some((text, obs)) = crocmonster::constraint::learner_text() {
                     let ver = self.mem.as_mut().map(|m| m.put_policy("pair-plan", &text));
