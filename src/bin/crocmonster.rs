@@ -146,6 +146,51 @@ fn lang_of(q: &str) -> &'static str {
     if q.contains(['ä', 'ö', 'ü', 'ß', 'Ä', 'Ö', 'Ü']) || [" der ", " die ", " das ", " und ", " ist ", " hat ", " welche", " wie ", " wer ", " was ", " wann ", " wo ", " ein", " von "].iter().any(|w| lq.contains(w)) { "de" } else { "en" }
 }
 /// The sentences of a stored text that contain a keyword (at most three), else its first sentence: an extractive answer.
+/// Workload features of a request for later strategy learning: only properties of the input and of the chosen route,
+/// never the text itself. Size classes are binary logarithms, as in the RustedDuck planner's cost contexts.
+fn workload_features(q: &str, turns: usize, route: &str) -> Value {
+    let log2 = |n: usize| if n == 0 { 0 } else { usize::BITS - n.leading_zeros() };
+    json!({"route_class": level_of(route), "input_chars_log2": log2(q.chars().count()), "input_words_log2": log2(q.split_whitespace().count()),
+        "turns": turns, "digits": q.chars().any(|c| c.is_ascii_digit()), "negation": !context::negations(q).is_empty(),
+        "question": q.trim_end().ends_with('?'), "ling": crocmonster::ling::flags()})
+}
+
+/// Correctness verdict of a route, from the check that route performs before it may answer (see the route code):
+/// `cross_checked` = calculator and SQL agree (exact expression, word problem, operation dictionary, intents with contract);
+/// `dual_checked` = two independently produced programs agree (formalization); `verified_template` = a dual-checked
+/// template executed in SQL (capability); `replay` = identical request, model and settings (memo, the stored answer keeps
+/// its first verdict); `source_verbatim` = quoted source text, not checked as an answer; `grounded_numbers` = the answer's
+/// numbers occur in the document; `stored` = a fact was stored (no answer to check); `unverified` = model output;
+/// `abstain` = no answer given.
+fn verdict(route: &str) -> &'static str {
+    let r = route;
+    if r.starts_with("memo") { "replay" }
+    else if r.contains("abstain") || r.contains("ambiguous") || r.contains("budget") || r.contains("contract") || r == "no model" || r.contains("suggestion") { "abstain" }
+    else if r.starts_with("2 intent remember") { "stored" }
+    else if r.starts_with("2 intent recall") || r.starts_with("2 intent knowledge") { "source_verbatim" }
+    else if r.starts_with("1 capability") { "verified_template" }
+    else if r.starts_with("3 formalization") { "dual_checked" }
+    else if r.starts_with("2 exact expression") || r.starts_with("2 word problem") || r.starts_with("2 operation dictionary") || r.starts_with("2 intent") { "cross_checked" }
+    else if r.starts_with("4 dictionary") || r.contains("extractive") { "source_verbatim" }
+    else if r.starts_with("5 document") { "grounded_numbers" }
+    else { "unverified" }
+}
+
+/// Strategy version recorded with every receipt: every setting that can change which route answers or how.
+fn policy_version(tau: f64) -> String {
+    format!("croc-policy/1;bin={};ling={};tau={tau};adapt={};lang={}", env!("CARGO_PKG_VERSION"), crocmonster::ling::flags().join("+"),
+        std::env::var("CROC_ADAPT").unwrap_or_default(), std::env::var("CROC_LANG").unwrap_or_default())
+}
+
+/// Words of the external web query and of verbatim excerpts, in text order: the linguistic form only when CROC_LING
+/// enables `web`, else the baseline keywords (deterministic order; the set is the TC-008 baseline).
+/// Only the question sentence (up to the first "?") is searched: a following answer-format instruction ("One word.",
+/// "Nur die Zahl.") is not a search term.
+fn web_words(q: &str) -> Vec<String> {
+    let q = q.find('?').map(|i| &q[..=i]).unwrap_or(q);
+    if crocmonster::ling::enabled("web") { crocmonster::ling::query_words(q) } else { context::keyword_list(q) }
+}
+
 fn excerpt(text: &str, kw: &[String]) -> String {
     let sents: Vec<&str> = text.split_inclusive(['.', '!', '?']).map(str::trim).filter(|x| !x.is_empty()).collect();
     let hit: Vec<&str> = sents.iter().copied().filter(|x| { let l = x.to_lowercase(); kw.iter().any(|k| l.contains(k.as_str())) }).take(3).collect();
@@ -446,7 +491,7 @@ impl St {
         // shared preprocessing (src/ling.rs): the model sees the original except for removals that cannot change meaning
         // (filler interjections, whitespace) and only when every protected token survives; the memo key below is over this
         // exact model input, so two requests share an answer only when the model input is identical
-        let (mq, removed) = crocmonster::ling::model_input(&q);
+        let (mq, removed) = if crocmonster::ling::enabled("model") { crocmonster::ling::model_input(&q) } else { (q.clone(), vec![]) };
         let owned: Vec<(String, String)>;
         let msgs = if removed.is_empty() { msgs } else {
             st.steps.push(format!("input: removed fillers {removed:?} (protected tokens unchanged)"));
@@ -616,7 +661,7 @@ impl St {
         }
         // without weights the knowledge routes still answer, extractively: the stored or fetched text itself, with its source
         if !self.m.available() {
-            let kw0: Vec<String> = crocmonster::ling::query_words(q);
+            let kw0: Vec<String> = web_words(q);
             // a verbatim excerpt answers only plain look-ups: a calculation, a negation or a condition would be dropped by the
             // keyword excerpt ("Was ist nicht 3+4?", "Wenn x gleich 3 ist, ...") and the answer would not be the one asked for; a new
             // keyword fetch also needs a question without digits ("Was ist ein Drittel von 9?" fetched the article on 3)
@@ -684,7 +729,7 @@ impl St {
                            else { msgs[..msgs.len() - 1].iter().map(|(r, c)| format!("{r}: {c}")).collect::<Vec<_>>().join("\n") });
         }
         // 5 knowledge store
-        let kw: Vec<String> = crocmonster::ling::query_words(&question);
+        let kw: Vec<String> = web_words(&question);
         let facts: Vec<crocmonster::memory::Fact> = if long { self.mem.as_mut().map(|m| m.search(&question, 6, 0.5)).unwrap_or_default().into_iter().take(3).collect() } else { facts0.clone() };
         let answer_with = |s: &mut St, facts: &[crocmonster::memory::Fact], st: &mut Stats, how: &str| -> (String, String) {
             // facts translated into zh at import (translate-facts) are read in zh; the model answers in the output language
@@ -771,7 +816,7 @@ fn fmt_value(v: Q, sql: Option<&str>) -> String {
 }
 
 /// Definition/translation request -> (term, language of the term).
-const USAGE: &str = "crocmonster [serve|ask \"QUESTION\"|models|levels|assess [FILE.csv] [--exact]|import-lexicon FILE|translate-facts] [--model FILE.gguf] [--data DIR] [--port 8098] [--bind 127.0.0.1]
+const USAGE: &str = "crocmonster [serve|ask \"QUESTION\"|models|levels|assess [FILE.csv] [--exact]|import-lexicon FILE|translate-facts|receipts] [--model FILE.gguf] [--data DIR] [--port 8098] [--bind 127.0.0.1]
   data dir (default $CROC_DATA, $XDG_DATA_HOME/crocmonster or ~/.local/share/crocmonster): cap/ capabilities, mem/ knowledge+memory,
   state/ inference states, models/ weights (the first *.gguf is used without --model), api.key (optional bearer key; or CROC_KEY)";
 
@@ -905,6 +950,13 @@ fn main() {
         println!("{n} facts translated into zh in {:.1} s", t0.elapsed().as_secs_f64());
         return;
     }
+    if cmd == "receipts" {
+        // AutoML data foundation: the append-only execution receipts as JSON lines (time, then the receipt), read-only
+        let Ok(d) = std::env::var("CROC_MEMDIR") else { eprintln!("CROC_MEMDIR missing"); std::process::exit(2) };
+        let mut m = Memory::open(&d).unwrap_or_else(|e| { eprintln!("memory: {e}"); std::process::exit(1) });
+        for (at, j) in m.receipts() { println!("{{\"at\":{at},\"receipt\":{j}}}"); }
+        return;
+    }
     if std::env::var("CROC_KEY").is_err() { if let Ok(k) = std::fs::read_to_string(data.join("api.key")) { if !k.trim().is_empty() { std::env::set_var("CROC_KEY", k.trim()); } } }
     let model = flag(&a, "--model").or_else(|| std::env::var("CROC_MODEL").ok()).or_else(|| models(&data).first().map(|p| p.display().to_string()));
     if let Some(m) = &model { if !std::path::Path::new(m).is_file() { eprintln!("model file not found: {m}"); std::process::exit(2) } }
@@ -1028,7 +1080,14 @@ impl St {
                     "processing_language": m.processing_language, "output_language": m.output_language, "output_requested": m.output_explicit}));
                 let croc = json!({"route": st.route, "language": language, "level": level_of(&st.route), "source": src, "lane": if cheap { "cheap (between tokens)" } else { "full" }, "model_calls": st.calls, "model_calls_reused": st.calls_reused, "prompt_tokens": st.prompt, "reused_tokens": st.reused, "generated_tokens": st.generated,
                                   "prompt_ms": st.prompt_ms, "gen_ms": st.gen_ms, "queue_s": queued, "wall_s": wall, "cpu_s": cpu, "peak_rss_mb": hwm_mb(), "energy_j": energy, "energy_source": if energy.is_some() { "RAPL package counter" } else { "not measured (no power counter)" }, "steps": st.steps});
-                eprintln!("crocmonster: {croc}");
+                // AutoML data foundation (receipt v2): workload features, the verdict of the check that ran, strategy version
+                let mut croc = croc;
+                let uq = msgs.iter().rev().find(|m| m.0 == "user").map(|m| m.1.as_str()).unwrap_or("");
+                croc["receipt_version"] = json!(2);
+                croc["features"] = workload_features(uq, msgs.len(), &st.route);
+                croc["verdict"] = json!(verdict(&st.route));
+                croc["policy_version"] = json!(policy_version(self.tau));
+
                 if let Some(m) = self.mem.as_mut() { m.add_receipt(&croc.to_string()); }
                 let content = format!("{ans}{foot}");
                 if events {
@@ -1146,6 +1205,11 @@ mod tool_tests {
     fn tools_resolve_without_a_model_and_keep_provider_metadata() {
         let names: Vec<String> = tool_defs()["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect();
         assert_eq!(names, ["exact_calc", "assess_admissibility", "knowledge_search", "optimize_input"]);
+        for (r, v) in [("2 exact expression", "cross_checked"), ("2 intent count_primes", "cross_checked"), ("2 intent recall", "source_verbatim"), ("3 formalization", "dual_checked"),
+            ("3 formalization: abstain", "abstain"), ("1 capability", "verified_template"), ("memo (6 bounded reasoning)", "replay"), ("6 bounded reasoning", "unverified"),
+            ("5 knowledge store (extractive)", "source_verbatim"), ("2 intent count_primes: contract", "abstain")] { assert_eq!(verdict(r), v, "{r}"); }
+        let f = workload_features("Ist 9 keine Primzahl?", 1, "2 intent is_prime");
+        assert_eq!((f["digits"].as_bool(), f["negation"].as_bool(), f["input_words_log2"].as_u64()), (Some(true), Some(true), Some(3)));
         let o = tool_call(&json!({"name": "optimize_input", "arguments": {"text": "Ähm, ist 9 keine Primzahl?"}}), None);
         assert_eq!((o["result"]["model_input"].as_str(), o["receipt"]["model_calls"].as_u64()), (Some("ist 9 keine Primzahl?"), Some(0)));
         let sig = "Cq8BAdHtim9+opaque/signature==";

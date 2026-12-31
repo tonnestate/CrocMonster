@@ -477,7 +477,7 @@ Measured (2026-12-31, n = 1 per item, deterministic):
 | Model form, 80 gauge questions | 0 changed, so 0 tokens saved (no fillers in the set) |
 | Model form, filler examples (Qwen tokenizer) | 12 → 6 and 12 → 10 tokens |
 | Article removal, for comparison | "Den Hund beißt der Mann." 7 → 6 tokens, but the case is lost; rejected |
-| Memory retrieval | "Wie viele Kilometer ist der Rhein lang?" now finds the stored fact (2 terms, 1 shared ≥ 0.5; old stop list 1 of 4); "… in Kilometern" still misses (1 of 3) |
+| Memory retrieval | ~~"Wie viele Kilometer ist der Rhein lang?" now finds the stored fact~~ — correction 2026-12-31: derived on paper, not measured; the baseline finds it too. Measured over 6 phrasings: lemma and baseline retrieval give identical results |
 | Model-free gauge (80) | correct excerpts 25 → 24 (the lost one was the article on the number 6 for "hexagon"); wrong excerpts 14 → 19; abstentions 41 → 37 |
 
 Gemini tokens: not measured (no API key for countTokens available); Qwen counts are not used as a substitute.
@@ -504,3 +504,24 @@ Audit only, nothing built. Full matrix: Telekom-Challenge `OPTIMIZATION-LOOP-AUD
   alternatives proven equivalent (verified plans, exact keys, bitwise kernels): shadow mode first, then automatic
   rollback on a cost regression or any change in the verdicts. Learned routing, compression or ranking is deferred,
   because no reference answers or equivalence oracle exist.
+
+### Correction and selective use (2026-12-31, later the same day)
+
+- The linguistic forms are now opt-in per consumer: `CROC_LING` takes a comma list of `retrieval`, `context`, `web` and
+  `model`, or `off`. The default is `model`, which only applies the guarded filler removal. Memory search, the context
+  compiler and the web query use the baseline keywords again (`context::keywords`, unchanged since TC-008), because
+  lemma retrieval showed no measured gain and the linguistic web query a regression.
+- Regression fix: the web query now uses only the question sentence (up to the first "?"), in deterministic text order.
+  Answer-format instructions ("One word.", "Nur die Zahl.") are no longer search terms.
+  Model-free gauge (80): baseline 25 correct / 14 wrong / 41 abstain → final 24 / 13 / 43. The only loss is a
+  coincidental hit: for "hexagon" the old excerpt was the article on the number 6.
+- Receipt v2 (`croc_receipt`, RustedDuck-backed): `receipt_version`, `features` (route class, binary-log size
+  classes of characters and words, digits, negation, question, active linguistic consumers, turns; never the text),
+  `verdict` (from the check the route performs before it answers: `cross_checked`, `dual_checked`,
+  `verified_template`, `replay`, `source_verbatim`, `grounded_numbers`, `stored`, `unverified`, `abstain`), and
+  `policy_version` (binary, linguistic consumers, τ, adapt, language). Export with `crocmonster receipts` as JSON lines.
+- ExecutionLearner reuse: it is uncommitted work in the RustedDuck checkout and was not modified. Once it is in
+  RustedDuck main, `constraint.rs:104` can call `evaluate_projected_with_learner` with a learner that lives as long as the
+  serving process. Its context key (binary-log buckets) matches the receipt's size classes. The pinned main already
+  has `NativeOptimizerHook` (`optimizer.rs`), a policy that may only decline candidates: the docking point for a later
+  learned strategy. No second learning framework was added.

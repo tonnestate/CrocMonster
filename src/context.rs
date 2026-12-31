@@ -38,9 +38,19 @@ pub fn classify(kind: &str, text: &str) -> Crit {
     Crit::C3Supporting
 }
 
-/// Retrieval terms of a text: the shared retrieval form of `ling` (lemmas, spaCy stop words removed, negations,
-/// numbers, identifiers and names kept).
-pub fn keywords(s: &str) -> HashSet<String> { crate::ling::terms(s) }
+/// Baseline keywords (unchanged since TC-008): lower-case words longer than two characters minus a short stop list.
+pub fn keywords(s: &str) -> HashSet<String> { keyword_list(s).into_iter().collect() }
+
+/// The baseline keywords in text order without repeats (deterministic external query and excerpt words).
+pub fn keyword_list(s: &str) -> Vec<String> {
+    const STOP: [&str; 40] = ["der", "die", "das", "und", "oder", "ein", "eine", "ist", "sind", "von", "zu", "mit", "im", "in", "auf", "für", "wie", "was", "wer", "wo",
+        "the", "a", "an", "and", "or", "of", "to", "in", "is", "are", "for", "on", "with", "what", "who", "how", "den", "dem", "des", "es"];
+    let mut seen = HashSet::new();
+    s.split(|c: char| !c.is_alphanumeric()).map(|w| w.to_lowercase()).filter(|w| w.len() > 2 && !STOP.contains(&w.as_str()) && seen.insert(w.clone())).collect()
+}
+
+/// Keywords for the context compiler: the linguistic retrieval form when `CROC_LING` enables `context`, else the baseline.
+fn ckw(s: &str) -> HashSet<String> { if crate::ling::enabled("context") { crate::ling::terms(s) } else { keywords(s) } }
 
 fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     if a.is_empty() || b.is_empty() { return 0.0; }
@@ -116,8 +126,8 @@ pub fn compile(task: &str, units: Vec<Unit>, procedures: &[Procedure], dict: &[E
     let mut cir: Vec<Unit> = Vec::new();
     for u in units {
         if u.text.is_empty() { continue; }
-        // similarity without numbers and negations: those two are compared exactly below (a differing one is a contradiction)
-        let core = |t: &str| keywords(t).into_iter().filter(|w| !w.chars().any(|c| c.is_ascii_digit()) && !NEG.contains(&w.as_str())).collect::<HashSet<_>>();
+        // with the linguistic form, numbers and negations are left out of the similarity: they are compared exactly below
+        let core = |t: &str| if crate::ling::enabled("context") { ckw(t).into_iter().filter(|w| !w.chars().any(|c| c.is_ascii_digit()) && !NEG.contains(&w.as_str())).collect() } else { ckw(t) };
         let ku = core(&u.text);
         let exact = cir.iter().position(|e| e.text.to_lowercase() == u.text.to_lowercase());
         let near = exact.or_else(|| cir.iter().position(|e| jaccard(&core(&e.text), &ku) >= 0.85));
@@ -133,14 +143,14 @@ pub fn compile(task: &str, units: Vec<Unit>, procedures: &[Procedure], dict: &[E
         cir.push(u);
     }
     r.cir_units = cir.len();
-    let q = keywords(task);
+    let q = ckw(task);
     let n = cir.len();
     for (i, u) in cir.iter_mut().enumerate() {
         let bonus = [100.0, 60.0, 25.0, 8.0, 2.0, 0.0][u.crit as usize];
         let kind = if ["workflow", "procedure", "evidence", "current_state"].contains(&u.kind.as_str()) { 5.0 } else { 0.0 };
-        u.score = bonus + keywords(&u.text).intersection(&q).count() as f64 * 5.0 + kind + 2.0 * (i as f64 + 1.0) / n as f64; // later = more recent
+        u.score = bonus + ckw(&u.text).intersection(&q).count() as f64 * 5.0 + kind + 2.0 * (i as f64 + 1.0) / n as f64; // later = more recent
     }
-    let proc_ = procedures.iter().map(|p| (keywords(&format!("{} {}", p.triggers.join(" "), p.steps.join(" "))).intersection(&q).count(), p)).filter(|(k, _)| *k > 0).max_by_key(|(k, _)| *k).map(|(_, p)| p);
+    let proc_ = procedures.iter().map(|p| (ckw(&format!("{} {}", p.triggers.join(" "), p.steps.join(" "))).intersection(&q).count(), p)).filter(|(k, _)| *k > 0).max_by_key(|(k, _)| *k).map(|(_, p)| p);
     r.procedure = proc_.map(|p| p.id.clone());
     let fixed = proc_.map(|p| p.steps.join("\n")).unwrap_or_default();
     let mut used = count(&fixed);
@@ -152,7 +162,7 @@ pub fn compile(task: &str, units: Vec<Unit>, procedures: &[Procedure], dict: &[E
         if rem == 0 { r.expandable.push(u.id.clone()); continue; }
         let mut c = u.clone();
         if count(&c.text) > rem { // extractive shortening by sentence relevance (CogC _extractive_shorten)
-            let mut sents: Vec<(usize, f64, &str)> = sentences(&u.text).into_iter().enumerate().map(|(i, s)| (i, keywords(s).intersection(&q).count() as f64 * 5.0 + if i == 0 { 1.0 } else { 0.0 }, s)).collect();
+            let mut sents: Vec<(usize, f64, &str)> = sentences(&u.text).into_iter().enumerate().map(|(i, s)| (i, ckw(s).intersection(&q).count() as f64 * 5.0 + if i == 0 { 1.0 } else { 0.0 }, s)).collect();
             sents.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
             let mut pick: Vec<(usize, &str)> = Vec::new(); let mut k = 0;
             for (i, _, s) in sents { let t = count(s); if k + t <= rem { pick.push((i, s)); k += t; } }

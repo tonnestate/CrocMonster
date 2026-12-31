@@ -292,7 +292,9 @@ impl Memory {
     /// snapshot-bound posting index is reused across queries), exact title matches first; the lexical atlas adds candidates only
     /// when BM25 returns fewer than `k`. Only valid facts with at least `min_overlap` of the query keywords are returned.
     pub fn search(&mut self, query: &str, k: usize, min_overlap: f64) -> Vec<Fact> {
-        let q = keywords(query);
+        // retrieval terms: the linguistic form (lemmas) when CROC_LING enables `retrieval` (opt-in), else the baseline
+        let kwf = |s: &str| if crate::ling::enabled("retrieval") { crate::ling::terms(s) } else { keywords(s) };
+        let q = kwf(query);
         if q.is_empty() { return vec![]; }
         let text: String = query.chars().filter(|c| !c.is_control()).take(2000).collect::<String>().replace('\'', "''");
         let mut names: Vec<String> = self.rows(&format!(
@@ -317,7 +319,7 @@ impl Memory {
         let lq = query.to_lowercase();
         let mut seen = std::collections::HashSet::new();
         let mut out: Vec<(bool, usize, Fact)> = names.into_iter().filter(|n| seen.insert(n.clone())).enumerate().filter_map(|(i, n)| self.fact(&n).map(|f| (i, f))).map(|(i, mut f)| {
-            let kw = keywords(&format!("{} {}", f.name, f.text));
+            let kw = kwf(&format!("{} {}", f.name, f.text));
             f.score = q.intersection(&kw).count() as f64 / q.len() as f64;
             let title = f.name.rsplit('/').next().unwrap_or("").to_lowercase();
             (!title.is_empty() && lq.contains(&title), i, f) }).filter(|x| x.2.score >= min_overlap).collect();
@@ -328,6 +330,10 @@ impl Memory {
     /// where measured; JSON text, append-only.
     pub fn add_receipt(&mut self, json: &str) {
         let _ = self.db.execute(&format!("INSERT INTO croc_receipt VALUES({},'{}')", now(), hex(json.as_bytes())));
+    }
+    /// All receipts in insertion order: (unix time, JSON text).
+    pub fn receipts(&mut self) -> Vec<(i64, String)> {
+        self.rows("SELECT at, json FROM croc_receipt ORDER BY at").into_iter().map(|r| (r[0].parse().unwrap_or(0), unhex(&r[1]))).collect()
     }
     pub fn add_turn(&mut self, conv: &str, role: &str, text: &str) {
         let seq = self.rows(&format!("SELECT count(*) FROM croc_turn WHERE conv='{}'", hex(conv.as_bytes()))).first().and_then(|r| r[0].trim_start_matches("Count(").trim_end_matches(')').parse::<i64>().ok()).unwrap_or(0);
@@ -348,10 +354,12 @@ mod tests {
         {
             let mut m = Memory::open(d.to_str().unwrap()).unwrap();
             m.add_fact("wiki/de/Gold", "Gold ist ein chemisches Element mit der Ordnungszahl 79 und dem Elementsymbol Au.", "Wikipedia", "https://de.wikipedia.org/wiki/Gold", 30).unwrap();
+            m.add_receipt(r#"{"route":"2 exact expression","verdict":"cross_checked"}"#);
             m.add_fact("wiki/de/Eiffelturm", "Der Eiffelturm ist ein 330 Meter hoher Eisenfachwerkturm in Paris.", "Wikipedia", "https://de.wikipedia.org/wiki/Eiffelturm", 30).unwrap();
             m.add_turn("c1", "user", "Hallo");
         }
         let mut m = Memory::open(d.to_str().unwrap()).unwrap();
+            assert_eq!(m.receipts().iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), [r#"{"route":"2 exact expression","verdict":"cross_checked"}"#]);
         let f = m.search("Welche Ordnungszahl hat Gold?", 3, 0.5);
         assert_eq!(f.first().map(|f| f.name.as_str()), Some("wiki/de/Gold"));
         assert!(m.search("Wie hoch ist der Eiffelturm?", 3, 0.5).iter().any(|f| f.text.contains("330")));

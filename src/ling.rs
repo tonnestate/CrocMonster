@@ -31,6 +31,16 @@ pub struct Token { pub start: usize, pub end: usize, pub text: String, pub class
 #[derive(Clone, Debug)]
 pub struct Analysis { pub lang: String, pub tokens: Vec<Token>, pub sentences: Vec<(usize, usize)> }
 
+/// Consumers that apply the linguistic forms, from `CROC_LING` (comma list of `retrieval`, `context`, `web`, `model`;
+/// `off` for none). Default `model`: only the guarded model input (fillers). Memory search, context compiler and web
+/// query keep the baseline keywords: lemma retrieval showed no measured gain over the baseline (6 phrasings, same
+/// results) and the linguistic web query a regression (Q17); both stay available by opt-in.
+pub fn enabled(consumer: &str) -> bool { flags().iter().any(|f| f == consumer) }
+pub fn flags() -> &'static [String] {
+    static F: OnceLock<Vec<String>> = OnceLock::new();
+    F.get_or_init(|| std::env::var("CROC_LING").unwrap_or_else(|_| "model".into()).split(',').map(|f| f.trim().to_string()).filter(|f| !f.is_empty() && f != "off").collect())
+}
+
 /// Logical operators and quantifiers: kept in the model form, never treated as stop words.
 const OPS: [&str; 44] = ["und", "oder", "wenn", "falls", "sofern", "dann", "aber", "sondern", "entweder", "weder", "nur", "alle", "jede", "jeder",
     "jedes", "mindestens", "höchstens", "mehr", "weniger", "als", "genau", "außer", "and", "or", "if", "unless", "then", "but", "either",
@@ -199,6 +209,9 @@ mod tests {
         assert!(c.contains(&("RustedDuck".into(), "IDENT")) && c.contains(&("v0.4".into(), "IDENT")) && c.contains(&("nicht".into(), "NEG")));
         assert!(cls("Yesterday we met Alice in Paris and talked about the weather.").contains(&("Paris".into(), "ENTITY")));
     }
+
+    #[test]
+    fn default_consumers() { if std::env::var("CROC_LING").is_err() { assert!(enabled("model") && !enabled("retrieval") && !enabled("web") && !enabled("context")); } }
 
     #[test]
     fn model_form_removes_only_fillers() {
