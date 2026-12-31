@@ -3,6 +3,9 @@
 | Component | Use in CrocMonster | Licence |
 |---|---|---|
 | RustedDuck (TonnEstate) | embedded exact SQL/math engine, capability and state store (Cargo dependency) | proprietary, own repository |
+| RustedDuck feature `html-crawl` dependencies: reqwest 0.12, url 2, scraper 0.24, robotstxt 0.3, encoding_rs 0.8 | native HTML crawler of the web route (`tools/web.rs::crawl`): robots.txt, fetch, charset, versioned source storage | reqwest/url MIT OR Apache-2.0; scraper ISC; robotstxt Apache-2.0; encoding_rs (Apache-2.0 OR MIT) AND BSD-3-Clause |
+| cssparser 0.35, selectors 0.31, dtoa-short 0.3 (Servo, via scraper) | HTML selector parsing inside the crawler; used unmodified as Cargo dependencies | MPL-2.0 (file-level copyleft; no source file of these crates is modified or vendored) |
+| Obscura 0.2.5 (installed binary, not linked) | optional rendering of JavaScript pages in the web route (`obscura fetch --dump text`), called as an external process | upstream github.com/h4ckf0r0day/obscura; not shipped, licence per the operator-installed release |
 | regex-automata 0.4 | dense DFA for grammar-constrained generation in E1 | MIT OR Apache-2.0 |
 | serde_json 1.0 | HTTP API JSON | MIT OR Apache-2.0 |
 | lingua 1.8 (pemistahl/lingua-rs) with 8 language models | input language identification (`src/input.rs`) | Apache-2.0 |

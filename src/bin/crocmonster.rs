@@ -191,6 +191,36 @@ fn web_words(q: &str) -> Vec<String> {
     if crocmonster::ling::enabled("web") { crocmonster::ling::query_words(q) } else { context::keyword_list(q) }
 }
 
+/// External acquisition after the second brain (memory search) found nothing: search (Wikipedia search API, else the
+/// local research peer, a public web search that is not Google), then the source page through the RustedDuck HTML
+/// crawler into the versioned store `CROC_MEMDIR/web` (robots, provenance, content hash); Obscura renders only a crawled
+/// page without readable paragraphs. Only the query words leave the host. Returns the fact to store and answer from.
+fn acquire(query: &str, lang: &str, steps: &mut Vec<String>) -> Option<crocmonster::memory::Fact> {
+    let (name, summary, url, provider) = match web::wikipedia(query, lang) {
+        Some((t, text, url)) => (format!("wiki/{lang}/{t}"), text, url, "Wikipedia"),
+        None => {
+            let Some((_, url)) = web::research_peer(query) else { steps.push("search: no source (Wikipedia, local peer)".into()); return None };
+            (format!("web/{}", url.trim_start_matches("https://")), String::new(), url, "Web-Recherche (lokaler Peer: DuckDuckGo/Mojeek, nicht Google)")
+        }
+    };
+    steps.push(format!("search: {provider} -> {url}"));
+    let (mut text, mut source) = (summary.clone(), provider.to_string());
+    if let Ok(d) = std::env::var("CROC_MEMDIR") {
+        match web::crawl(&std::path::Path::new(&d).join("web"), &url) {
+            Ok((key, _, html)) => {
+                let (mut body, mut how) = (web::paragraphs(&html), "RustedDuck-HTML-Crawler");
+                if body.len() < 200 { if let Some(r) = web::obscura_text(&url) { body = r; how = "RustedDuck-Crawler + Obscura-Rendering"; } }
+                steps.push(format!("extract: {how}, versioned source {key}, {} bytes", body.len()));
+                if !body.is_empty() { text = if summary.is_empty() { body } else { format!("{summary}\n\n{body}") }; }
+                source = format!("{provider} ({how}, Quelle {key})");
+            }
+            Err(e) => steps.push(format!("extract: crawler declined ({}); search summary only", e.chars().take(160).collect::<String>())),
+        }
+    }
+    let text: String = text.chars().take(30_000).collect();
+    (!text.is_empty()).then(|| crocmonster::memory::Fact { name, text, source, url, fetched: 0, score: 1.0 })
+}
+
 fn excerpt(text: &str, kw: &[String]) -> String {
     let sents: Vec<&str> = text.split_inclusive(['.', '!', '?']).map(str::trim).filter(|x| !x.is_empty()).collect();
     let hit: Vec<&str> = sents.iter().copied().filter(|x| { let l = x.to_lowercase(); kw.iter().any(|k| l.contains(k.as_str())) }).take(3).collect();
@@ -669,13 +699,20 @@ impl St {
             let plain = !signal && context::negations(q).is_empty() && ![" wenn ", " falls ", " sofern ", " if ", " unless "].iter().any(|w| lq.contains(w));
             let facts0: Vec<crocmonster::memory::Fact> = if plain { facts0 } else { Vec::new() };
             let wl = wiki_lang(st, q);
-            let fetched = (plain && !q.chars().any(|c| c.is_ascii_digit()) && facts0.is_empty() && factual && !kw0.is_empty() && msgs.len() == 1).then(|| web::wikipedia(&kw0.join(" "), wl)).flatten().map(|(title, text, url)| {
-                let name = format!("wiki/{wl}/{title}");
-                if let Some(m) = self.mem.as_mut() { let _ = m.add_fact(&name, &text, "Wikipedia", &url, 30); }
-                crocmonster::memory::Fact { name, text, source: "Wikipedia".into(), url, fetched: 0, score: 1.0 } });
+            let fetched = (plain && !q.chars().any(|c| c.is_ascii_digit()) && facts0.is_empty() && factual && !kw0.is_empty() && msgs.len() == 1).then(|| acquire(&kw0.join(" "), wl, &mut st.steps)).flatten().map(|f| {
+                if let Some(m) = self.mem.as_mut() { let _ = m.add_fact(&f.name, &f.text, &f.source, &f.url, 30); }
+                f });
             if let Some(f) = facts0.first().cloned().or(fetched) {
                 st.route = if facts0.is_empty() { "6 web retrieval (extractive)".into() } else { "5 knowledge store (extractive)".into() };
-                return (format!("{}\n\nQuelle: {} {}", excerpt(&f.text, &kw0), f.source, f.url), "Wissensspeicher / Wikipedia, wörtlicher Auszug ohne Modell".into());
+                // a new source joins the knowledge graph (paragraph segments, lexical map); its nearest segments answer
+                // (a stored one is retrieved the same way: repeating a document adds no version)
+                let seg = self.kb.as_mut().and_then(|kb| kb.retrieve(&f.name, f.text.as_bytes(), q, 2).ok())
+                    .map(|h| h.into_iter().map(|(_, b)| String::from_utf8_lossy(&b).trim().to_string()).collect::<Vec<_>>().join(" … ")).filter(|x| !x.is_empty());
+                // the search lead (first block) is the answer the search gave; lexical segments of the full page answer only a
+                // source without a lead ("wie hoch" matched "400 m hoch" in a geology paragraph, not "689 m" in the lead)
+                let lead = f.text.split("\n\n").next().map(str::trim).filter(|x| x.len() > 40).map(String::from);
+                if seg.is_some() { st.steps.push(format!("knowledge graph: {} document segments; answer from {}", if facts0.is_empty() { "new" } else { "stored" }, if lead.is_some() { "search lead" } else { "nearest segments" })); }
+                return (format!("{}\n\nQuelle: {} {}", lead.or(seg).unwrap_or_else(|| excerpt(&f.text, &kw0)), f.source, f.url), "Wissensspeicher / Web-Quelle, wörtlicher Auszug ohne Modell".into());
             }
             if let Some(r) = st.suggestion.take() { st.route = "2 intent: suggestion".into(); return r; }
             st.route = "no model".into(); return (NO_MODEL.into(), String::new());
@@ -771,12 +808,11 @@ impl St {
         // the conversation itself is the evidence when there is one (a question about "my text" is not a web question)
         if factual && !kw.is_empty() && sys_ctx.is_none() {
             let lang = wiki_lang(st, q);
-            if let Some((title, text, url)) = web::wikipedia(&kw.join(" "), lang) {
-                let name = format!("wiki/{lang}/{title}");
-                if let Some(m) = self.mem.as_mut() { let _ = m.add_fact(&name, &text, "Wikipedia", &url, 30); }
-                let f = crocmonster::memory::Fact { name, text, source: "Wikipedia".into(), url, fetched: 0, score: 1.0 };
+            if let Some(f) = acquire(&kw.join(" "), lang, &mut st.steps) {
+                if let Some(m) = self.mem.as_mut() { let _ = m.add_fact(&f.name, &f.text, &f.source, &f.url, 30); }
+                if let Some(kb) = self.kb.as_mut() { let _ = kb.retrieve(&f.name, f.text.as_bytes(), q, 2); }
                 st.route = "6 web retrieval".into();
-                return answer_with(self, &[f], st, "Wikipedia (abgerufen, gespeichert) + Modell ohne Denken");
+                return answer_with(self, &[f], st, "Web-Quelle (abgerufen, versioniert gespeichert) + Modell ohne Denken");
             }
         }
         // 6 probe without reasoning; unsure -> structured retrieval; nothing found -> bounded reasoning

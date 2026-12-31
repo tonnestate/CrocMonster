@@ -553,3 +553,26 @@ by the request. Every strategy level is now in the receipt (answering route, cou
 plan version, verdict). This is operational infrastructure for adaptive optimization, not a proven improvement; the
 baseline stays until evidence supports a change, and only existing workloads and operational receipts are evaluated.
 Test `select::tests::count_routes_are_tallied_per_thread`. Development frozen by owner instruction.
+
+## Web infrastructure recombination (2026-12-31)
+
+Existing components connected to the product web route; nothing new was built besides the glue in `tools/web.rs` and
+`acquire()` in `src/bin/crocmonster.rs`.
+
+| Step | Component reused | Where |
+|---|---|---|
+| search | Wikipedia search (existing); otherwise the local research peer over MCP JSON-RPC, loopback only (`CROC_RESEARCH_PEER`, default `http://127.0.0.1:5555/mcp`, `off` disables; non-loopback endpoints are refused) | `web::wikipedia`, `web::research_peer` |
+| extract + store | RustedDuck native HTML crawler (feature `html-crawl`): robots.txt, public-DNS pinning, charset, versioned `Source` object in a UnifiedDatabase branch under `$CROC_MEMDIR/web` | `web::crawl`, `web::paragraphs` |
+| JS rendering | installed Obscura browser, only when a crawled page yields no readable paragraphs | `web::obscura_text` |
+| connect knowledge | knowledge graph `Knowledge::retrieve` (paragraph segments, BM25) and second-brain fact `Memory::add_fact` with source URL and source key | `acquire()` callers |
+| reuse | the next request is answered from route 5 (knowledge store) before any external call | existing route order |
+
+Provider labels are literal: the peer is recorded as "Web-Recherche (lokaler Peer: DuckDuckGo/Mojeek, nicht Google)".
+It is **not** Google AI Mode and no Google access is claimed; a Google AI Mode provider remains a separate, absent
+interface (see the Q18 assessment: blocked by authorization). Known limits: the crawler keeps its 512 KiB body cap, so
+large articles fall back to the stored search summary (the step log says so); the peer currently returns no sources
+while its upstream search is throttled, which is logged and not circumvented.
+
+Acceptance run (no model installed, scratch stores): "Wie hoch ist der Hesselberg?" — request 1: route 6, search
+Wikipedia → crawler stored versioned source (41 718 bytes of paragraphs) → knowledge graph → answer from the search lead ("689,4 m"), 0 model calls,
+6.2 s; request 2: route 5 from the stored document, no external call, 0 model calls, 0.02 s. "Was ist ein Drittel von 9?" = 3 (exact route, unchanged).
