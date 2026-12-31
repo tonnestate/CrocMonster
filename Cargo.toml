@@ -19,9 +19,9 @@ petgraph = { version = "=0.7.1", default-features = false }
 serde_json = "=1.0.157"
 # TC-007: grammar-constrained decoding on E1 (byte DFA over token pieces), version already locked
 regex-automata = { version = "=0.4.19", default-features = false, features = ["std", "syntax", "dfa-build", "dfa-search"] }
-# input language identification (owner 2026-12-30, ledger/q16): fastText lid.176 natively in Rust (MIT; deps rayon, thiserror);
-# model file data/models/lid.176.bin (CC BY-SA 3.0, not in git). Unicode NFC of the input (already in the lock file)
-fasttext = "=0.8.1"
+# input language identification (owner 2026-12-30/31, ledger/q16): Lingua (Apache-2.0) with only the 8 supported
+# language models compiled in. Unicode NFC of the input (already in the lock file)
+lingua = { version = "=1.8.0", default-features = false, features = ["german", "chinese", "english", "turkish", "thai", "french", "spanish", "italian"] }
 unicode-normalization = "=0.1.25"
 
 [dev-dependencies]

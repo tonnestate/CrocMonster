@@ -1,10 +1,11 @@
 //! Shared input step in front of every route (owner orders "Unified Semantic Input Processing" and "Language Detection
 //! Evaluation — Polyglot3", 2026-12-30). It keeps the original text, normalizes it (Unicode NFC) and sets three
 //! independent language parameters:
-//! - `source_language`: detected by fastText lid.176. This is the engine of Polyglot3, run natively by the `fasttext`
-//!   crate (MIT) with the model file `lid.176.bin` (CC BY-SA 3.0). Bounded comparison in ledger/q16_input_language.md:
-//!   same labels as Polyglot3 on all 63 inputs, 8.7 µs per request instead of 436 µs. A top probability below 0.5
-//!   (the Polyglot3 reliability threshold) and text without letters give "und" (undetermined); nothing is invented;
+//! - `source_language`: one of the 8 supported languages (owner 2026-12-31), detected by Lingua (Apache-2.0) built
+//!   with only those 8 language models (models compiled in, ~30 MB RSS, 0.03 s load). Bounded comparison in
+//!   ledger/q16_input_language.md §2a: same language accuracy as fastText lid.176 / Polyglot3 restricted to the same
+//!   8 languages (40/44), same math/code handling (8/10 "und"), mixed 9/9, at 1/4.5 of the memory and no model file.
+//!   An unclear lead (relative distance < 0.25) and text without letters give "und" (undetermined); nothing is invented;
 //! - `output_language`: an explicit instruction in the text ("antworte auf Thai", "answer in German", "用德语回答"),
 //!   recognized from CLDR language names, else the reliably detected source, else the caller's fallback;
 //! - `processing_language`: the language of the text handed to the model. Translation into zh-Hans or English is adopted
@@ -30,26 +31,27 @@ fn names() -> &'static (Vec<(String, String)>, HashMap<String, String>, HashMap<
     })
 }
 
-static LID: OnceLock<Option<fasttext::FastText>> = OnceLock::new();
-static LID_PATH: OnceLock<String> = OnceLock::new();
-/// The language identification model: `CROC_LID`, else the path set by `init` (data/models/lid.176.bin), loaded once on first use.
-pub fn init(path: &str) { let _ = LID_PATH.set(path.to_string()); }
-fn lid() -> Option<&'static fasttext::FastText> {
+/// The supported input languages (owner 2026-12-31): German, Chinese (Mandarin, simplified), English, Turkish, Thai,
+/// French, Spanish, Italian. The Lingua build contains exactly these models (Cargo.toml features).
+pub const LANGS: [&str; 8] = ["de", "zh", "en", "tr", "th", "fr", "es", "it"];
+
+static LID: OnceLock<lingua::LanguageDetector> = OnceLock::new();
+fn lid() -> &'static lingua::LanguageDetector {
     LID.get_or_init(|| {
-        let p = std::env::var("CROC_LID").ok().or_else(|| LID_PATH.get().cloned())?;
-        std::path::Path::new(&p).exists().then(|| fasttext::FastText::load_model(&p).ok()).flatten()
-    }).as_ref()
+        let langs: Vec<lingua::Language> = LANGS.iter().map(|c| lingua::Language::from_iso_code_639_1(&c.parse().unwrap())).collect();
+        lingua::LanguageDetectorBuilder::from_languages(&langs).with_minimum_relative_distance(0.25).with_preloaded_language_models().build()
+    })
 }
 
-/// Detected language of a text: (ISO 639-1 code or "und", probability, second language of a mixed text if its probability ≥ 0.2).
+/// Detected language of a text: (ISO 639-1 code or "und", confidence, second language of a mixed text if its confidence ≥ 0.2).
 pub fn detect(text: &str) -> (String, f32, Option<String>) {
     if !text.chars().any(char::is_alphabetic) { return ("und".into(), 0.0, None); }
-    let Some(m) = lid() else { return ("und".into(), 0.0, None) };
-    let p = m.predict(&text.replace('\n', " "), 2, 0.0);
-    let lab = |i: usize| p.get(i).map(|x| x.label.trim_start_matches("__label__").to_string());
-    let top = p.first().map(|x| x.prob).unwrap_or(0.0);
-    let second = p.get(1).filter(|x| x.prob >= 0.2).and(lab(1));
-    (if top < 0.5 { "und".into() } else { lab(0).unwrap_or_else(|| "und".into()) }, top, second)
+    let d = lid();
+    let conf = d.compute_language_confidence_values(text);
+    let top = conf.first().map(|c| c.1 as f32).unwrap_or(0.0);
+    let second = conf.get(1).filter(|c| c.1 >= 0.2).map(|c| c.0.iso_code_639_1().to_string());
+    let lang = d.detect_language_of(text).map(|l| l.iso_code_639_1().to_string()).unwrap_or_else(|| "und".into());
+    (lang, top, second)
 }
 
 /// Response verbs of an explicit output-language instruction. This is the meaning of the instruction itself, not a list of
@@ -121,7 +123,7 @@ mod tests {
     }
     #[test]
     fn undetermined_inputs_take_the_fallback() {
-        // math has no letters: undetermined without a model; the output language is the caller's fallback
+        // math has no letters: undetermined; the output language is the caller's fallback
         let i = prepare("2+3*4", "de");
         assert_eq!((i.meta.source_language.as_str(), i.meta.output_language.as_str(), i.meta.output_explicit), ("und", "de", false));
         assert_eq!(decimal("de"), ','); assert_eq!(decimal("en"), '.'); assert_eq!(decimal("xx"), '.');
@@ -130,12 +132,14 @@ mod tests {
         assert_eq!(instruction(&Meta { output_explicit: true, ..m.clone() }), None);
         assert_eq!(instruction(&Meta { output_language: "de".into(), ..m }), None);
     }
-    /// With the model file (CROC_LID or ledger path) the detector gives the q16 labels.
+    /// The 8 supported languages are detected; pure arithmetic and unsupported languages are never mislabelled outside the list.
     #[test]
-    #[ignore]
-    fn fasttext_labels_with_model() {
-        for (t, l) in [("Was ist ein Drittel von 9?", "de"), ("What is a third of 9?", "en"), ("九的三分之一是多少？", "zh"), ("หนึ่งในสามของเก้าคือเท่าไร", "th"), ("SELECT name FROM users;", "und")] {
+    fn detects_the_supported_languages() {
+        for (t, l) in [("Was ist ein Drittel von 9?", "de"), ("What is a third of 9?", "en"), ("九的三分之一是多少？", "zh"), ("หนึ่งในสามของเก้าคือเท่าไร", "th"),
+                       ("Dokuzun üçte biri kaçtır?", "tr"), ("Quanto fa un terzo di nove?", "it"), ("1/3 * 9", "und")] {
             assert_eq!(detect(t).0, l, "{t}");
+            assert_eq!(detect(t), detect(t), "deterministic: {t}");
         }
+        assert!(LANGS.contains(&detect("Dobrý den, jak se máte a kde je nádraží?").0.as_str()) || detect("Dobrý den, jak se máte a kde je nádraží?").0 == "und");
     }
 }

@@ -419,12 +419,13 @@ after sharing the certificate across scenarios (it depends only on states and po
 
 ## Input language and typed numeric reading (2026-12-30)
 
-- `src/input.rs`: the original input is kept; detection by fastText lid.176 through the Rust crate `fasttext`
-  (same model and labels as Polyglot3 on a 63-item corpus, 8.7 µs vs 436 µs per request; Lingua, Whichlang and
-  Whatlang were less accurate or never uncertain on math/code). Metadata `source_language`, `processing_language`,
-  `output_language` go into the receipt; an explicit output request ("Antworte auf Thai") is read from CLDR language
-  names; the model gets "Answer in X." only when output and processing language differ. Without `models/lid.176.bin`
-  the language is `und` and the previous message's language or `CROC_LANG` applies.
+- `src/input.rs`: the original input is kept; 8 supported input languages (de, zh, en, tr, th, fr, es, it; owner
+  2026-12-31), detected by Lingua built with only those 8 models (Apache-2.0, compiled in, ~30 MB RSS, 0.03 s load).
+  On a 63-item corpus it matches fastText lid.176 (the engine of Polyglot3) restricted to the same languages: 40/44
+  languages, 8/10 math/code "und", mixed 9/9 vs 8/9, at 31 MB instead of 140 MB and without a 126 MB model file.
+  Metadata `source_language`, `processing_language`, `output_language` go into the receipt; an explicit output
+  request ("Antworte auf Thai") is read from CLDR language names; the model gets "Answer in X." only when output and
+  processing language differ. An undetermined input takes the previous message's language or `CROC_LANG`.
 - Translation before inference was measured and not adopted: OPUS-MT de-ZH/de-en in pure Rust (candle Marian) lost
   meaning in 6 of 10 questions and cost 0.26–1.1 s per sentence; a human Chinese rendering saved ~3 % input tokens
   with no measurable prefill or CPU gain on this host. Processing language = original.
@@ -433,5 +434,4 @@ after sharing the certificate across scenarios (it depends only on states and po
   evaluated exactly and the result is EXACT, AMBIGUOUS (every reading shown), UNSUPPORTED or INVALID.
   "Was ist ein Drittel von 9?" → 3 with 0 model calls; "What is a third of 9?" → 3; nested fractions compose;
   "ein Drittel von 9 plus 3" → both readings (6 or 4). The former phrase function `fraction_words` is removed.
-- Cost: the language model loads once per process (~0.23 s, ~137 MB). Limits: genitive forms, fr/es/zh fraction
-  words and single-word language detection.
+- Limits: genitive forms, fr/es/zh fraction words, single-word language detection (e.g. "merci" stays "und").

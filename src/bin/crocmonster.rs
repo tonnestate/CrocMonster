@@ -871,7 +871,6 @@ fn main() {
         println!("{n} synonym sets imported from {f} ({src})");
         return;
     }
-    crocmonster::input::init(&data.join("models").join("lid.176.bin").display().to_string());
     if std::env::var("CROC_KEY").is_err() { if let Ok(k) = std::fs::read_to_string(data.join("api.key")) { if !k.trim().is_empty() { std::env::set_var("CROC_KEY", k.trim()); } } }
     let model = flag(&a, "--model").or_else(|| std::env::var("CROC_MODEL").ok()).or_else(|| models(&data).first().map(|p| p.display().to_string()));
     if let Some(m) = &model { if !std::path::Path::new(m).is_file() { eprintln!("model file not found: {m}"); std::process::exit(2) } }
