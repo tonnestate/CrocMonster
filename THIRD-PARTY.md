@@ -9,6 +9,8 @@
 | candle-core / candle-nn / candle-transformers 0.11 (Hugging Face) | Marian inference for the fact translation (`src/translate.rs`) | MIT OR Apache-2.0 |
 | unicode-normalization 0.1 | NFC of the request text (`src/input.rs`) | MIT OR Apache-2.0 |
 | NeMo text processing tables (NVIDIA, commit f884147c) | number, ordinal and fraction words in `data/nemo/`, read by `src/numread.rs` | Apache-2.0 |
+| spaCy (explosion/spaCy commit 727aea11) | German and English stop words and tokenizer-exception abbreviations in `data/spacy/`, read by `src/ling.rs` | MIT |
+| spacy-lookups-data (commit 180c5da7) | German and English lemma lookup tables in `data/spacy/*-lemma.tsv` | MIT |
 | Unicode CLDR (cldr-json commit 7d2b9cb1) | language display names and decimal separators in `data/cldr/` | Unicode-3.0 |
 | llama.cpp / ik_llama.cpp (The ggml authors) | historical reference only, not built or linked; see `research/llama-reference/` | MIT |
 | Marmot (Marmot Contributors) | design reference: paged pool, prefix attach, MoE expert grouping | MIT |

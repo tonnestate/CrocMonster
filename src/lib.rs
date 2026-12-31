@@ -16,6 +16,7 @@ pub mod ir;
 #[cfg(unix)]
 pub mod knowledge;
 pub mod lexicon;
+pub mod ling;
 pub mod input;
 pub mod intent;
 pub mod exact;

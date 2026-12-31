@@ -30,6 +30,11 @@ const NEMO: [(&str, &str); 13] = [
     ("en-fraction", include_str!("../data/nemo/en-fraction.tsv")),
 ];
 /// Inflection endings tried when a word is not in a table (German case/number endings, English plural).
+/// Number and fraction words of the NeMo tables (first column), lower case.
+pub fn is_number_word(w: &str) -> bool {
+    static S: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    S.get_or_init(|| NEMO.iter().flat_map(|(_, t)| t.lines().filter_map(|l| l.split('\t').next()).filter(|w| w.chars().all(char::is_alphabetic) && !w.is_empty()).map(str::to_lowercase)).collect()).contains(w)
+}
 const ENDINGS: [&str; 7] = ["s", "n", "en", "es", "em", "er", "e"];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -108,6 +113,7 @@ impl Lex {
         let look = |x: &str| self.card.get(x).map(|v| Tok::Num(v.to_string())).or_else(|| self.den.get(x).map(|&d| Tok::Part(d)));
         if let Some(t) = look(w) { return t; }
         for e in ENDINGS { if let Some(t) = w.strip_suffix(e).and_then(look) { return t; } }
+        if let Some(t) = look(&crate::ling::lemma("de", w)).or_else(|| look(&crate::ling::lemma("en", w))) { return t; }
         // a German cardinal compound "dreiundzwanzig": ones + "und" + tens
         if let Some((a, b)) = w.split_once("und") { if let (Some(a), Some(b)) = (self.card.get(a), self.card.get(b)) { if *a < 10 && b % 10 == 0 && *b >= 20 { return Tok::Num((a + b).to_string()); } } }
         // synonym source: a synonym phrase whose first word is a fraction word ("halbe Menge" → "halb")

@@ -38,11 +38,9 @@ pub fn classify(kind: &str, text: &str) -> Crit {
     Crit::C3Supporting
 }
 
-pub fn keywords(s: &str) -> HashSet<String> {
-    const STOP: [&str; 40] = ["der", "die", "das", "und", "oder", "ein", "eine", "ist", "sind", "von", "zu", "mit", "im", "in", "auf", "für", "wie", "was", "wer", "wo",
-        "the", "a", "an", "and", "or", "of", "to", "in", "is", "are", "for", "on", "with", "what", "who", "how", "den", "dem", "des", "es"];
-    s.split(|c: char| !c.is_alphanumeric()).map(|w| w.to_lowercase()).filter(|w| w.len() > 2 && !STOP.contains(&w.as_str())).collect()
-}
+/// Retrieval terms of a text: the shared retrieval form of `ling` (lemmas, spaCy stop words removed, negations,
+/// numbers, identifiers and names kept).
+pub fn keywords(s: &str) -> HashSet<String> { crate::ling::terms(s) }
 
 fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     if a.is_empty() || b.is_empty() { return 0.0; }
@@ -68,8 +66,8 @@ pub struct Receipt {
 }
 
 /// Negation words of a text (German and English), compared before two near-duplicates are merged.
+pub const NEG: [&str; 16] = ["nicht", "kein", "keine", "keinen", "keiner", "keinem", "keines", "nie", "niemals", "ohne", "not", "no", "never", "none", "without", "nor"];
 pub fn negations(s: &str) -> Vec<String> {
-    const NEG: [&str; 16] = ["nicht", "kein", "keine", "keinen", "keiner", "keinem", "keines", "nie", "niemals", "ohne", "not", "no", "never", "none", "without", "nor"];
     let mut v: Vec<String> = s.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| NEG.contains(w) || w.ends_with("n't")).map(str::to_string).collect();
     v.sort();
     v
@@ -118,9 +116,11 @@ pub fn compile(task: &str, units: Vec<Unit>, procedures: &[Procedure], dict: &[E
     let mut cir: Vec<Unit> = Vec::new();
     for u in units {
         if u.text.is_empty() { continue; }
-        let ku = keywords(&u.text);
+        // similarity without numbers and negations: those two are compared exactly below (a differing one is a contradiction)
+        let core = |t: &str| keywords(t).into_iter().filter(|w| !w.chars().any(|c| c.is_ascii_digit()) && !NEG.contains(&w.as_str())).collect::<HashSet<_>>();
+        let ku = core(&u.text);
         let exact = cir.iter().position(|e| e.text.to_lowercase() == u.text.to_lowercase());
-        let near = exact.or_else(|| cir.iter().position(|e| jaccard(&keywords(&e.text), &ku) >= 0.85));
+        let near = exact.or_else(|| cir.iter().position(|e| jaccard(&core(&e.text), &ku) >= 0.85));
         if let Some(i) = near.filter(|&i| exact.is_some() || (numbers(&cir[i].text) == numbers(&u.text) && negations(&cir[i].text) == negations(&u.text))) {
             let e = &mut cir[i];
             if exact.is_some() { r.exact_dups += 1 } else { r.near_merged += 1 }

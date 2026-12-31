@@ -443,6 +443,18 @@ impl St {
             let a = t.split_once("</think>").map(|x| x.1.trim().to_string()).unwrap_or_else(|| t.trim().to_string());
             return Some((a, String::new(), st));
         }
+        // shared preprocessing (src/ling.rs): the model sees the original except for removals that cannot change meaning
+        // (filler interjections, whitespace) and only when every protected token survives; the memo key below is over this
+        // exact model input, so two requests share an answer only when the model input is identical
+        let (mq, removed) = crocmonster::ling::model_input(&q);
+        let owned: Vec<(String, String)>;
+        let msgs = if removed.is_empty() { msgs } else {
+            st.steps.push(format!("input: removed fillers {removed:?} (protected tokens unchanged)"));
+            let i = msgs.iter().rposition(|m| m.0 == "user").unwrap();
+            owned = msgs.iter().enumerate().map(|(k, m)| if k == i { (m.0.clone(), mq.clone()) } else { m.clone() }).collect();
+            &owned[..]
+        };
+        let q = if removed.is_empty() { q } else { mq };
         self.bud = Budget::new();
         // shared input step (src/input.rs): original kept, NFC, source/processing/output language. Fallback output language:
         // the previous user message's reliably detected language, else CROC_LANG, else German
@@ -604,7 +616,7 @@ impl St {
         }
         // without weights the knowledge routes still answer, extractively: the stored or fetched text itself, with its source
         if !self.m.available() {
-            let kw0: Vec<String> = context::keywords(q).into_iter().collect();
+            let kw0: Vec<String> = crocmonster::ling::query_words(q);
             // a verbatim excerpt answers only plain look-ups: a calculation, a negation or a condition would be dropped by the
             // keyword excerpt ("Was ist nicht 3+4?", "Wenn x gleich 3 ist, ...") and the answer would not be the one asked for; a new
             // keyword fetch also needs a question without digits ("Was ist ein Drittel von 9?" fetched the article on 3)
@@ -672,7 +684,7 @@ impl St {
                            else { msgs[..msgs.len() - 1].iter().map(|(r, c)| format!("{r}: {c}")).collect::<Vec<_>>().join("\n") });
         }
         // 5 knowledge store
-        let kw: Vec<String> = context::keywords(&question).into_iter().collect();
+        let kw: Vec<String> = crocmonster::ling::query_words(&question);
         let facts: Vec<crocmonster::memory::Fact> = if long { self.mem.as_mut().map(|m| m.search(&question, 6, 0.5)).unwrap_or_default().into_iter().take(3).collect() } else { facts0.clone() };
         let answer_with = |s: &mut St, facts: &[crocmonster::memory::Fact], st: &mut Stats, how: &str| -> (String, String) {
             // facts translated into zh at import (translate-facts) are read in zh; the model answers in the output language
@@ -1060,6 +1072,8 @@ fn tool_defs() -> Value {
               "required": ["slot", "east_old", "west_old", "east_new", "west_new"]}}}, "required": ["policy_version", "observations"]})),
         f("knowledge_search", "Read-only search of the persistent memory: facts with source and score.",
           json!({"type": "object", "properties": {"query": {"type": "string"}, "k": {"type": "integer"}}, "required": ["query"]})),
+        f("optimize_input", "Language-aware preprocessing (de, en): tokens with classes (NUM, NEG, OP, IDENT, ENTITY, STOP, CONTENT), lemmas, sentences, retrieval terms, and a model input that differs from the original only by removed filler interjections and whitespace, with all protected tokens unchanged.",
+          json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]})),
     ]})
 }
 
@@ -1102,6 +1116,17 @@ fn tool_call(body: &Value, mem: Option<&mut Memory>) -> Value {
                 Ok(json!({"facts": m.search(args["query"].as_str().unwrap_or(""), k, 0.0).iter().map(|f| json!({"name": f.name, "text": f.text, "source": f.source, "url": f.url, "score": f.score})).collect::<Vec<_>>()}))
             }
         },
+        "optimize_input" => (|| {
+            let text = args["text"].as_str().ok_or("text missing")?;
+            let a = crocmonster::ling::analyze(text);
+            let (model_input, removed) = crocmonster::ling::model_input(text);
+            let mut terms: Vec<String> = crocmonster::ling::terms(text).into_iter().collect();
+            terms.sort();
+            Ok(json!({"language": a.lang, "original": text, "model_input": model_input, "model_input_changed": !removed.is_empty(), "removed": removed,
+                "retrieval_terms": terms, "retrieval_note": "candidate selection only; not equivalent to the original, never a model input or cache key",
+                "sentences": a.sentences.iter().map(|s| json!([s.0, s.1])).collect::<Vec<_>>(),
+                "tokens": a.tokens.iter().map(|k| json!({"text": k.text, "start": k.start, "end": k.end, "class": k.class.name(), "lemma": k.lemma})).collect::<Vec<_>>()}))
+        })(),
         _ => Err(format!("unknown tool {name:?}")),
     };
     // canonical: serde_json without preserve_order serialises object keys sorted and without whitespace
@@ -1120,7 +1145,9 @@ mod tool_tests {
     #[test]
     fn tools_resolve_without_a_model_and_keep_provider_metadata() {
         let names: Vec<String> = tool_defs()["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect();
-        assert_eq!(names, ["exact_calc", "assess_admissibility", "knowledge_search"]);
+        assert_eq!(names, ["exact_calc", "assess_admissibility", "knowledge_search", "optimize_input"]);
+        let o = tool_call(&json!({"name": "optimize_input", "arguments": {"text": "Ähm, ist 9 keine Primzahl?"}}), None);
+        assert_eq!((o["result"]["model_input"].as_str(), o["receipt"]["model_calls"].as_u64()), (Some("ist 9 keine Primzahl?"), Some(0)));
         let sig = "Cq8BAdHtim9+opaque/signature==";
         let r = tool_call(&json!({"name": "exact_calc", "arguments": {"expression": "(3/4 + 5/6) * 12"}, "provider_metadata": {"thoughtSignature": sig}}), None);
         assert_eq!((r["status"].as_str(), r["result"]["value"].as_str()), (Some("ok"), Some("19")));

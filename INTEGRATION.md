@@ -442,3 +442,47 @@ after sharing the certificate across scenarios (it depends only on states and po
   −26 % tokens and −19 % prefill with a careful translation; on a short Wikipedia summary 41 → 32 fact tokens, 86 → 83
   prompt tokens (the instruction costs 4), same answer. Translation errors are accepted (owner decision); they reach the
   answer (two wrong figures in the long-section test).
+
+## Linguistic input optimization (2026-12-31)
+
+One shared preprocessing module, `src/ling.rs`, native Rust, no extra service or model. Data from spaCy 727aea11
+(de/en stop words, tokenizer-exception abbreviations) and spacy-lookups-data 180c5da7 (de/en lemma tables), both MIT
+(`data/spacy/LICENSE`). Number words come from the NeMo tables, negations from `context::NEG`, language from the
+Lingua detection in `input.rs`.
+
+- Analysis: tokens with byte spans, classes NUM, NEG, OP (logical operators, quantifiers, math symbols), IDENT
+  (digits or inner capitals), ENTITY (en names inside a sentence), STOP, CONTENT; lemmas; sentences (abbreviations
+  such as "z.B." and "Dr." do not end one).
+- Retrieval form `ling::terms` (lemmas, stop words removed, NUM/NEG/IDENT/ENTITY kept). It replaces the body of
+  `context::keywords`, so memory search, the context compiler (scoring and near-duplicate detection) and fact overlap
+  all use it. It is lossy by design ("Den Hund beißt der Mann" = "Der Hund beißt den Mann"). It only selects
+  candidates; it is never a model input or a cache key.
+- External query form `ling::query_words` (the same words, surface forms, in text order). It is used for the Wikipedia
+  query and verbatim excerpts. Before, the query was a hash-set join, in random order per process; that is the likely
+  cause of the earlier "Anna/Ben/Clara" flicker.
+- Model form `ling::model_input`: NFC; removes filler interjections ("ähm", "äh"; English "um") and extra whitespace. It
+  returns the original whenever a protected token (NUM, NEG, OP, IDENT, ENTITY) would differ. Applied in the request
+  path (`chat_lane`, step "input: removed fillers …"). The answer memo key is computed over this exact model input.
+  Stop-word and article removal for model input is not done: articles carry case and relations.
+- Tool `optimize_input` in `/v1/tools` (croc-tools/1): classes, lemmas, sentences, retrieval terms and model input,
+  with a receipt (model_calls 0).
+- `numread` falls back to the lemma tables for number words after its suffix rules.
+
+Measured (2026-12-31, n = 1 per item, deterministic):
+
+| Item | Result |
+|---|---|
+| Lemma tables | 396 148 entries; build 0.15 s once per process; RSS +34 MB; source data 9.2 MB in the binary |
+| Preprocessing | 1.2 ms per question (model form + terms, including language detection) |
+| Model form, 80 gauge questions | 0 changed, so 0 tokens saved (no fillers in the set) |
+| Model form, filler examples (Qwen tokenizer) | 12 → 6 and 12 → 10 tokens |
+| Article removal, for comparison | "Den Hund beißt der Mann." 7 → 6 tokens, but the case is lost; rejected |
+| Memory retrieval | "Wie viele Kilometer ist der Rhein lang?" now finds the stored fact (2 terms, 1 shared ≥ 0.5; old stop list 1 of 4); "… in Kilometern" still misses (1 of 3) |
+| Model-free gauge (80) | correct excerpts 25 → 24 (the lost one was the article on the number 6 for "hexagon"); wrong excerpts 14 → 19; abstentions 41 → 37 |
+
+Gemini tokens: not measured (no API key for countTokens available); Qwen counts are not used as a substitute.
+
+Limitation: the deterministic query finds a Wikipedia page more often, and the gate that lets a verbatim excerpt answer
+without a model is unchanged, so the model-free fallback shows more wrong excerpts (always labelled "wörtlicher
+Auszug ohne Modell" with source). Tests: lib 111 (+3 ling, +1 ignored footprint), bin 5 (tool test includes
+`optimize_input`).
