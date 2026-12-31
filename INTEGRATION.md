@@ -486,3 +486,21 @@ Limitation: the deterministic query finds a Wikipedia page more often, and the g
 without a model is unchanged, so the model-free fallback shows more wrong excerpts (always labelled "wörtlicher
 Auszug ohne Modell" with source). Tests: lib 111 (+3 ling, +1 ignored footprint), bin 5 (tool test includes
 `optimize_input`).
+
+## Learning optimization loop — audit (2026-12-31)
+
+Audit only, nothing built. Full matrix: Telekom-Challenge `OPTIMIZATION-LOOP-AUDIT.md`.
+
+- Learning that exists: RustedDuck `ExecutionLearner` (`src/planner.rs:133`, two-arm cost selection between exactly
+  verified contraction plans). It is uncommitted work in the RustedDuck checkout dated 2026-12-11, not in pinned
+  50a23392, and is process-local. Also the adaptive operator selection prototype (branch
+  `cc/adaptive-operator-selection`, Python): exact applicability gate plus an economic policy. And the verified
+  capability store (holdout 118/120 correct, 0 wrong).
+- Data: the receipt (`croc_receipt`) has route, tokens, times, CPU, RSS and steps. 51 receipts exist, all developer
+  traffic. There is no verdict field, no feature key, no user correction channel and no energy reading (no RAPL on
+  this host).
+- Smallest integration: (1) add `features`, `verdict` and `policy_version` to the receipt; (2) persist the planner
+  cost table in RustedDuck; (3) cache admission and retention by observed reuse. Policies may choose only between
+  alternatives proven equivalent (verified plans, exact keys, bitwise kernels): shadow mode first, then automatic
+  rollback on a cost regression or any change in the verdicts. Learned routing, compression or ranking is deferred,
+  because no reference answers or equivalence oracle exist.
