@@ -274,7 +274,8 @@ impl M {
     fn xe(&self, il: usize, ts: [T; 3], e: usize) -> [T; 3] { if let Some((h, mp)) = &self.hi[il] { let k = mp[e]; if k >= 0 { return [h[0].sub(k as usize), h[1].sub(k as usize), ts[2].sub(e)]; } } ts.map(|t| t.sub(e)) }
 }
 #[derive(Clone)]
-pub struct State { pub pos: usize, conv: Vec<Vec<f32>>, ssm: Vec<Vec<f32>>, k: Vec<Vec<f32>>, v: Vec<Vec<f32>> }
+/// E1-A2: the KV cache holds the f16 bits of the f16-rounded K/V values (exactly the values the f32 cache held after f16r).
+pub struct State { pub pos: usize, conv: Vec<Vec<f32>>, ssm: Vec<Vec<f32>>, k: Vec<Vec<u16>>, v: Vec<Vec<u16>> }
 
 type Cols = Vec<Vec<f32>>;
 
@@ -405,12 +406,14 @@ fn delta_layer(m: &M, il: usize, xs: &Cols, st: &mut State, tb: &Tabs) -> Cols {
 /// Softmax attention over the F16 cache with grouped-query sharing (TC-007G item 5): each K and V row is read once per KV
 /// head and used by its NH/NKV query heads. Every output element receives the same f32 operations in the same order as the
 /// per-head loop (dot in index order, max, exp, sum in t order, (e/z)*v accumulated in t order), so results are bitwise equal.
-fn gqa_attend(q: &[f32], kc: &[f32], vc: &[f32], n: usize) -> Vec<f32> {
+/// E1-A2: K/V rows are stored as f16 bits and widened exactly to f32 per row (vdot::h2f) before the unchanged arithmetic.
+fn gqa_attend(q: &[f32], kc: &[u16], vc: &[u16], n: usize) -> Vec<f32> {
     const G: usize = NH / NKV;
     let mut o = vec![0f32; NH * HD];
+    let mut row = [0f32; HD];
     for kh in 0..NKV {
         let mut sc = vec![[0f32; G]; n];
-        for (t, s) in sc.iter_mut().enumerate() { let k = &kc[(t * NKV + kh) * HD..][..HD];
+        for (t, s) in sc.iter_mut().enumerate() { vdot::h2f(&kc[(t * NKV + kh) * HD..][..HD], &mut row); let k = &row;
             for g in 0..G { let qh = &q[(kh * G + g) * HD..][..HD]; s[g] = qh.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() / 16.0; } }
         let mut c = vec![[0f32; G]; n];
         for g in 0..G {
@@ -419,7 +422,7 @@ fn gqa_attend(q: &[f32], kc: &[f32], vc: &[f32], n: usize) -> Vec<f32> {
             let z: f32 = c.iter().map(|e| e[g]).sum();
             for e in c.iter_mut() { e[g] /= z; }
         }
-        for (t, w) in c.iter().enumerate() { let v = &vc[(t * NKV + kh) * HD..][..HD];
+        for (t, w) in c.iter().enumerate() { vdot::h2f(&vc[(t * NKV + kh) * HD..][..HD], &mut row); let v = &row;
             for g in 0..G { let oh = &mut o[(kh * G + g) * HD..][..HD]; for j in 0..HD { oh[j] += w[g] * v[j]; } } }
     }
     o
@@ -440,7 +443,7 @@ fn attn_layer(m: &M, il: usize, xs: &Cols, pos0: usize, st: &mut State, tb: &Tab
         for h in 0..NH { let mut r = rms(&qf[h * 2 * HD..h * 2 * HD + HD], qn.f32s()); rope(&mut r); q[h * HD..(h + 1) * HD].copy_from_slice(&r); }
         for h in 0..NKV {
             let mut r = rms(&kf[h * HD..(h + 1) * HD], kn.f32s()); rope(&mut r);
-            st.k[ai].extend(r.iter().map(|&v| f16r(v))); st.v[ai].extend(vf[h * HD..(h + 1) * HD].iter().map(|&v| f16r(v)));
+            st.k[ai].extend(r.iter().map(|&v| vdot::f16_bits(v))); st.v[ai].extend(vf[h * HD..(h + 1) * HD].iter().map(|&v| vdot::f16_bits(v)));
         }
         let mut o = gqa_attend(&q, &st.k[ai], &st.v[ai], pos + 1);
         for h in 0..NH { for j in 0..HD { o[h * HD + j] *= sigm(qf[h * 2 * HD + HD + j]); } }
@@ -627,6 +630,8 @@ impl ECache {
     fn get(&self, il: usize, e: usize) -> [T; 3] { self.map.get(&(il, e)).or_else(|| self.transient.get(&(il, e))).expect("expert fetched").t }
 }
 pub struct Engine { m: M, tb: Tabs, pub n_vocab: usize, base: usize, pub ec: Option<std::sync::Mutex<ECache>>, _pin: Vec<ABuf> }
+/// E1-A2 state file format tag (pre-A2 files start with the u64 position instead and are rejected).
+const KV16_MAGIC: [u8; 8] = *b"CRKV16\x00\x01";
 impl State {
     /// Hybrid-aware (TC-007): only the recurrent layers ((il+1)%4 != 0) carry conv/ssm state; attention layers keep only their
     /// KV rows, so states, snapshots and persisted files skip 10 of 40 recurrent buffers (~22 MB per state, never read).
@@ -634,23 +639,31 @@ impl State {
         State { pos: 0, conv: (0..NL).map(|il| rec(il, 3 * 8192)).collect(), ssm: (0..NL).map(|il| rec(il, HV * SD * SD)).collect(), k: vec![Vec::new(); NL / 4], v: vec![Vec::new(); NL / 4] } }
     /// rewind to n tokens: only possible to 0 (recurrent state), or keep as is
     pub fn reset(&mut self) { *self = State::new(); }
-    /// TC-007: state as bytes for the persistent state cache: pos, then every conv/ssm/k/v vector as (u64 length, f32 LE values).
+    /// TC-007/E1-A2: state as bytes for the persistent state cache: magic KV16_MAGIC, pos, every conv/ssm vector as
+    /// (u64 length, f32 LE values), then every k/v vector as (u64 length, f16 bits LE).
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut b = (self.pos as u64).to_le_bytes().to_vec();
-        for v in self.conv.iter().chain(&self.ssm).chain(&self.k).chain(&self.v) { b.extend((v.len() as u64).to_le_bytes()); for x in v { b.extend(x.to_le_bytes()); } }
+        let mut b = KV16_MAGIC.to_vec(); b.extend((self.pos as u64).to_le_bytes());
+        for v in self.conv.iter().chain(&self.ssm) { b.extend((v.len() as u64).to_le_bytes()); for x in v { b.extend(x.to_le_bytes()); } }
+        for v in self.k.iter().chain(&self.v) { b.extend((v.len() as u64).to_le_bytes()); for x in v { b.extend(x.to_le_bytes()); } }
         b
     }
-    /// Inverse of `to_bytes`; None when the layout does not match this engine (other model or truncated file).
+    /// Inverse of `to_bytes`; None when the layout does not match this engine (other model, truncated file, or a pre-A2
+    /// f32-KV file without the magic: the caller then recomputes).
     pub fn from_bytes(b: &[u8]) -> Option<State> {
-        let mut s = State::new(); let mut i = 0usize;
+        if b.get(..8)? != KV16_MAGIC { return None; }
+        let mut s = State::new(); let mut i = 8usize;
         let mut u64r = |i: &mut usize| -> Option<usize> { let x = u64::from_le_bytes(b.get(*i..*i + 8)?.try_into().ok()?) as usize; *i += 8; Some(x) };
         s.pos = u64r(&mut i)?;
         let kv = s.pos * NKV * HD;
-        for (j, v) in s.conv.iter_mut().chain(s.ssm.iter_mut()).chain(s.k.iter_mut()).chain(s.v.iter_mut()).enumerate() {
-            let n = u64r(&mut i)?;
-            if j < 2 * NL { if n != v.len() { return None; } } else if n != kv { return None; }
+        for v in s.conv.iter_mut().chain(s.ssm.iter_mut()) {
+            let n = u64r(&mut i)?; if n != v.len() { return None; }
             let raw = b.get(i..i + 4 * n)?; i += 4 * n;
             *v = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        }
+        for v in s.k.iter_mut().chain(s.v.iter_mut()) {
+            let n = u64r(&mut i)?; if n != kv { return None; }
+            let raw = b.get(i..i + 2 * n)?; i += 2 * n;
+            *v = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         }
         (i == b.len()).then_some(s)
     }
@@ -863,12 +876,63 @@ mod gqa_tests {
     fn gqa_sharing_is_bitwise_identical() {
         let mut s = 7u64;
         let mut r = |a: f32| { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); f16r(((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * a) };
-        for (n, a) in [(1usize, 2.0f32), (37, 2.0), (300, 30.0)] {
+        for (n, a) in [(1usize, 2.0f32), (37, 2.0), (300, 30.0), (2048, 30.0)] {
             let q: Vec<f32> = (0..NH * HD).map(|_| r(a)).collect();
             let k: Vec<f32> = (0..n * NKV * HD).map(|_| r(a)).collect();
             let v: Vec<f32> = (0..n * NKV * HD).map(|_| r(4.0)).collect();
-            let (x, y) = (gqa_attend(&q, &k, &v, n), per_head(&q, &k, &v, n));
+            let (kb, vb): (Vec<u16>, Vec<u16>) = (k.iter().map(|&x| vdot::f16_bits(x)).collect(), v.iter().map(|&x| vdot::f16_bits(x)).collect());
+            let (x, y) = (gqa_attend(&q, &kb, &vb, n), per_head(&q, &k, &v, n));
             assert!(x.iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()), "n={n}");
         }
+    }
+    /// E1-A2: storing f16_bits(x) and widening gives exactly the f32 the cache held before (f16r(x)), on both dispatch paths.
+    #[test]
+    fn f16_storage_is_exact() {
+        let mut xs: Vec<f32> = (0..=u32::MAX / 4099).map(|i| f32::from_bits(i.wrapping_mul(4099))).filter(|x| x.is_finite()).collect();
+        xs.extend([0.0, -0.0, 65504.0, 65519.9, 65520.0, -65520.0, 6.103515625e-05, 6.1e-05, 5.960464477539063e-08, 2.9e-08, 3.0e-08, 1e-30, f32::MAX]);
+        let hb: Vec<u16> = xs.iter().map(|&x| vdot::f16_bits(x)).collect();
+        let mut out = vec![0f32; xs.len()];
+        vdot::h2f(&hb, &mut out);
+        for ((x, o), &h) in xs.iter().zip(&out).zip(&hb) {
+            assert_eq!(o.to_bits(), f16r(*x).to_bits(), "x={x:e}");
+            assert_eq!(vdot::f16(h).to_bits(), o.to_bits(), "scalar vs dispatched, x={x:e}");
+        }
+    }
+    fn filled(n: usize) -> State {
+        let mut st = State::new(); let mut s = 11u64;
+        let mut r = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 8.0 };
+        for v in st.conv.iter_mut().chain(st.ssm.iter_mut()) { for x in v.iter_mut() { *x = r(); } }
+        for v in st.k.iter_mut().chain(st.v.iter_mut()) { *v = (0..n * NKV * HD).map(|_| vdot::f16_bits(r())).collect(); }
+        st.pos = n; st
+    }
+    fn same(a: &State, b: &State) -> bool {
+        a.pos == b.pos && a.k == b.k && a.v == b.v
+            && a.conv.iter().chain(&a.ssm).zip(b.conv.iter().chain(&b.ssm)).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()))
+    }
+    /// E1-A2: round trip is bitwise, the size is 8 + 8 + recurrent f32 + 2 bytes per KV element, pre-A2 files are rejected.
+    #[test]
+    fn state_bytes_roundtrip_and_old_format_rejected() {
+        let st = filled(37);
+        let b = st.to_bytes();
+        let rec: usize = st.conv.iter().chain(&st.ssm).map(|v| 8 + 4 * v.len()).sum();
+        assert_eq!(b.len(), 16 + rec + 2 * NL / 4 * (8 + 2 * 37 * NKV * HD));
+        assert!(same(&State::from_bytes(&b).unwrap(), &st));
+        assert!(State::from_bytes(&b[..b.len() - 1]).is_none());
+        // pre-A2 layout: pos, then (len, f32 LE) for conv/ssm/k/v
+        let mut old = (st.pos as u64).to_le_bytes().to_vec();
+        for v in st.conv.iter().chain(&st.ssm) { old.extend((v.len() as u64).to_le_bytes()); for x in v { old.extend(x.to_le_bytes()); } }
+        for v in st.k.iter().chain(&st.v) { old.extend((v.len() as u64).to_le_bytes()); for &h in v { old.extend(vdot::f16(h).to_le_bytes()); } }
+        assert!(State::from_bytes(&old).is_none());
+        assert!(State::from_bytes(&[]).is_none());
+    }
+    /// E1-A2: Snap rollback truncates the f16 KV rows to the snapshot position and restores conv/ssm bitwise.
+    #[test]
+    fn snap_rollback_with_f16_kv() {
+        let a = filled(20);
+        let snap = Snap::of(&a);
+        let mut b = filled(25);
+        for (x, y) in b.k.iter_mut().chain(b.v.iter_mut()).zip(a.k.iter().chain(&a.v)) { x[..y.len()].copy_from_slice(y); }
+        snap.restore(&mut b);
+        assert!(same(&a, &b));
     }
 }

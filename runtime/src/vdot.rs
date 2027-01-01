@@ -326,6 +326,21 @@ pub fn avx2() -> bool {
         { false }
     })
 }
+/// E1-A2: f16 bits -> f32 (exact widening) for one KV row; F16C vcvtph2ps when avx2(), else the software `f16`.
+pub fn h2f(src: &[u16], dst: &mut [f32]) {
+    assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "x86_64")]
+    if avx2() { unsafe { h2f_f16c(src, dst) }; return; }
+    for (d, &h) in dst.iter_mut().zip(src) { *d = f16(h); }
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn h2f_f16c(src: &[u16], dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n8 = src.len() / 8 * 8;
+    for i in (0..n8).step_by(8) { _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_cvtph_ps(_mm_loadu_si128(src.as_ptr().add(i) as *const __m128i))); }
+    for i in n8..src.len() { dst[i] = f16(src[i]); }
+}
 /// f32 -> f16 bits, round to nearest even (as vcvtps2ph with imm 0)
 pub fn f16_bits(x: f32) -> u16 {
     let b = x.to_bits(); let s = ((b >> 16) & 0x8000) as u16; let a = b & 0x7fff_ffff;
