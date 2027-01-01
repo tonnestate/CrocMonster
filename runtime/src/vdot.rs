@@ -264,6 +264,32 @@ unsafe fn q80_multi_v_avx2<const NC: usize>(nb: usize, x: *const u8, ys: &[*cons
         out[c] = _mm_cvtss_f32(r);
     }
 }
+/// E1-A1 (V3): q80_multi_v_avx2 for two weight rows at once. The activation scales come preconverted (dys[c][i] == f16 of
+/// block i of column c, exact), and each activation vector is loaded once for both rows. Per (row, column) the operation
+/// sequence is that of q80_multi_v_avx2, so both outputs are bit-identical to two separate calls (test below).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn q80_multi_v2_avx2<const NC: usize>(nb: usize, x0: *const u8, x1: *const u8, ys: &[*const u8; NC], dys: &[&[f32]; NC], o0: &mut [f32; NC], o1: &mut [f32; NC]) {
+    use std::arch::x86_64::*;
+    let (mut a0, mut a1) = ([_mm256_setzero_ps(); NC], [_mm256_setzero_ps(); NC]);
+    let ones = _mm256_set1_epi16(1);
+    let h = |p: *const u8| _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(u16::from_le_bytes([*p, *p.add(1)]) as i32)));
+    for i in 0..nb {
+        let (b0, b1) = (x0.add(i * Q80B), x1.add(i * Q80B)); let (d0, d1) = (h(b0), h(b1));
+        let w0 = _mm256_loadu_si256(b0.add(2) as *const __m256i); let aw0 = _mm256_sign_epi8(w0, w0);
+        let w1 = _mm256_loadu_si256(b1.add(2) as *const __m256i); let aw1 = _mm256_sign_epi8(w1, w1);
+        for c in 0..NC {
+            let y = _mm256_loadu_si256(ys[c].add(i * Q80B + 2) as *const __m256i); let dy = *dys[c].get_unchecked(i);
+            let v0 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(aw0, _mm256_sign_epi8(y, w0)), ones));
+            let v1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(aw1, _mm256_sign_epi8(y, w1)), ones));
+            a0[c] = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy), v0, a0[c]);
+            a1[c] = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy), v1, a1[c]);
+        }
+    }
+    let hs = |a: __m256| { let r = _mm_add_ps(_mm256_extractf128_ps(a, 1), _mm256_castps256_ps128(a));
+        let r = _mm_add_ps(r, _mm_movehl_ps(r, r)); _mm_cvtss_f32(_mm_add_ss(r, _mm_movehdup_ps(r))) };
+    for c in 0..NC { o0[c] = hs(a0[c]); o1[c] = hs(a1[c]); }
+}
 /// same integer sums and float order as q80_scalar (bit-identical), AVX2 integer part
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -439,6 +465,37 @@ unsafe fn q80_multi_v_s<const NC: usize>(nb: usize, x: *const u8, ys: &[*const u
     for c in 0..NC { out[c] = hsum8s(&acc[c]); }
 }
 
+/// E1-A1: SSE2-compatible mirror of q80_multi_v2_avx2 (same lanes and float sequence as q80_multi_v_s, scales preconverted).
+#[cfg(target_arch = "x86_64")]
+unsafe fn q80_multi_v2_s<const NC: usize>(nb: usize, x0: *const u8, x1: *const u8, ys: &[*const u8; NC], dys: &[&[f32]; NC], o0: &mut [f32; NC], o1: &mut [f32; NC]) {
+    let (mut a0, mut a1) = ([[0f32; 8]; NC], [[0f32; 8]; NC]);
+    let ones = [1i16; 16];
+    for i in 0..nb {
+        let (b0, b1) = (x0.add(i * Q80B), x1.add(i * Q80B));
+        let (d0, d1) = (f16(u16::from_le_bytes([*b0, *b0.add(1)])), f16(u16::from_le_bytes([*b1, *b1.add(1)])));
+        let (w0, w1) = (i8s(ld32(b0.add(2))), i8s(ld32(b1.add(2))));
+        let (aw0, aw1): ([u8; 32], [u8; 32]) = (w0.map(|v| v.wrapping_abs() as u8), w1.map(|v| v.wrapping_abs() as u8));
+        for c in 0..NC {
+            let y = i8s(ld32(ys[c].add(i * Q80B + 2))); let dy = dys[c][i];
+            let v0 = mm(&aw0, &std::array::from_fn(|k| sgn8(y[k], w0[k])), &ones);
+            let v1 = mm(&aw1, &std::array::from_fn(|k| sgn8(y[k], w1[k])), &ones);
+            let (e0, e1) = (d0 * dy, d1 * dy);
+            for l in 0..8 { a0[c][l] = e0.mul_add(v0[l] as f32, a0[c][l]); a1[c][l] = e1.mul_add(v1[l] as f32, a1[c][l]); }
+        }
+    }
+    for c in 0..NC { o0[c] = hsum8s(&a0[c]); o1[c] = hsum8s(&a1[c]); }
+}
+/// Activation scales of one Q8_0 vector as f32 (exact), for q80_multi_v2.
+pub fn q80_scales(y: &[u8]) -> Vec<f32> { y.chunks_exact(Q80B).map(|b| f16(u16::from_le_bytes([b[0], b[1]]))).collect() }
+/// Two rows x0, x1 against NC Q8_0 columns: o0/o1 bit-identical to q80_multi_v on each row; runtime AVX2/SSE2 dispatch.
+pub unsafe fn q80_multi_v2<const NC: usize>(nb: usize, x0: *const u8, x1: *const u8, ys: &[*const u8; NC], dys: &[&[f32]; NC], o0: &mut [f32; NC], o1: &mut [f32; NC]) {
+    for d in dys { assert!(d.len() >= nb); }
+    #[cfg(target_arch = "x86_64")]
+    { if avx2() { return q80_multi_v2_avx2::<NC>(nb, x0, x1, ys, dys, o0, o1); } q80_multi_v2_s::<NC>(nb, x0, x1, ys, dys, o0, o1) }
+    #[cfg(not(target_arch = "x86_64"))]
+    { q80_multi_v::<NC>(nb, x0, ys, o0); q80_multi_v::<NC>(nb, x1, ys, o1); }
+}
+
 macro_rules! dispatch {
     ($name:ident, $avx:ident, $s:expr, ($($a:ident: $t:ty),*)) => {
         #[allow(clippy::too_many_arguments)]
@@ -502,6 +559,17 @@ mod sse2_tests {
             let yp8: [*const u8; 4] = std::array::from_fn(|c| yq[c].as_ptr());
             unsafe { q80_multi_v_avx2::<4>(n0 / 32, xq.as_ptr(), &yp8, &mut a); q80_multi_v_s::<4>(n0 / 32, xq.as_ptr(), &yp8, &mut b); }
             assert!(a.iter().all(|v| v.is_finite() && *v != 0.0), "non-trivial {a:?}"); assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "q8_0 mainline order");
+            // E1-A1: two-row kernel (AVX2 and SSE2 mirror) == single-row q80_multi_v on each row, NC = 1..4
+            let xq1 = q80(&(0..n0).map(|_| r.b() as f32 - 128.0).collect::<Vec<f32>>()); let dsv: Vec<Vec<f32>> = yq.iter().map(|y| q80_scales(y)).collect();
+            let ds: [&[f32]; 4] = std::array::from_fn(|c| dsv[c].as_slice());
+            let (mut r0, mut r1) = ([0f32; 4], [0f32; 4]);
+            unsafe { q80_multi_v_avx2::<4>(n0 / 32, xq.as_ptr(), &yp8, &mut r0); q80_multi_v_avx2::<4>(n0 / 32, xq1.as_ptr(), &yp8, &mut r1); }
+            for avx in [true, false] { let (mut p0, mut p1) = ([0f32; 4], [0f32; 4]);
+                unsafe { if avx { q80_multi_v2_avx2::<4>(n0 / 32, xq.as_ptr(), xq1.as_ptr(), &yp8, &ds, &mut p0, &mut p1) } else { q80_multi_v2_s::<4>(n0 / 32, xq.as_ptr(), xq1.as_ptr(), &yp8, &ds, &mut p0, &mut p1) } }
+                assert_eq!(p0.map(f32::to_bits), r0.map(f32::to_bits), "q8_0 two-row row 0 avx={avx}"); assert_eq!(p1.map(f32::to_bits), r1.map(f32::to_bits), "q8_0 two-row row 1 avx={avx}");
+                let (mut s0, mut s1) = ([0f32; 1], [0f32; 1]);
+                unsafe { if avx { q80_multi_v2_avx2::<1>(n0 / 32, xq.as_ptr(), xq1.as_ptr(), &[yp8[2]], &[ds[2]], &mut s0, &mut s1) } else { q80_multi_v2_s::<1>(n0 / 32, xq.as_ptr(), xq1.as_ptr(), &[yp8[2]], &[ds[2]], &mut s0, &mut s1) } }
+                assert_eq!((s0[0].to_bits(), s1[0].to_bits()), (r0[2].to_bits(), r1[2].to_bits()), "q8_0 two-row NC=1 avx={avx}"); }
             unsafe { q80_multi_avx2::<4>(n0 / 32, xq.as_ptr(), &yp8, &mut a); }
             for c in 0..4 { assert_eq!(a[c].to_bits(), q80_scalar(n0 / 32, xq.as_ptr(), yp8[c]).to_bits(), "q8_0 reference order"); }
         }

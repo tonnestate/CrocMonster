@@ -284,6 +284,28 @@ type Cols = Vec<Vec<f32>>;
 fn rows_n<X: AsRef<[f32]>, Q: AsRef<[u8]>>(w: &T, xf: &[X], xq: &[Q], r0: usize, r1: usize, tb: &Tabs) -> Vec<f32> {
     let (nb, nc) = (w.n0 / 256, xf.len());
     let mut out = vec![0f32; (r1 - r0) * nc];
+    // E1-A1 (V3): Q8_0 rows in pairs; activation scales converted once per call, each activation vector loaded once per row
+    // pair. Bit-identical to q80_multi_v per row (vdot test); the ENG_Q80REF reference order keeps the single-row path below.
+    if w.ty == 8 && !q80ref() {
+        let nb8 = w.n0 / 32;
+        let dys: Vec<Vec<f32>> = xq.iter().map(|q| vdot::q80_scales(q.as_ref())).collect();
+        let mut r = r0;
+        while r < r1 {
+            let two = r + 1 < r1; let (x0, x1) = (w.row(r), w.row(if two { r + 1 } else { r }));
+            let mut c = 0;
+            while c < nc {
+                let take = (nc - c).min(4);
+                macro_rules! g2 { ($n:literal) => {{ let ys: [*const u8; $n] = std::array::from_fn(|k| xq[c + k].as_ref().as_ptr());
+                    let ds: [&[f32]; $n] = std::array::from_fn(|k| dys[c + k].as_slice()); let (mut v0, mut v1) = ([0f32; $n], [0f32; $n]);
+                    unsafe { vdot::q80_multi_v2::<$n>(nb8, x0, x1, &ys, &ds, &mut v0, &mut v1); }
+                    out[(r - r0) * nc + c..][..$n].copy_from_slice(&v0); if two { out[(r + 1 - r0) * nc + c..][..$n].copy_from_slice(&v1); } }} }
+                match take { 4 => g2!(4), 3 => g2!(3), 2 => g2!(2), _ => g2!(1) }
+                c += take;
+            }
+            r += 2;
+        }
+        return out;
+    }
     for r in r0..r1 {
         let row = w.row(r); let o = &mut out[(r - r0) * nc..][..nc];
         if w.ty == 0 { let wr = unsafe { std::slice::from_raw_parts(row as *const f32, w.n0) }; for c in 0..nc { o[c] = unsafe { dotg(wr, xf[c].as_ref()) }; } continue; }
