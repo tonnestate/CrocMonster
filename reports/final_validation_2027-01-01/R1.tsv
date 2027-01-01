@@ -1,0 +1,43 @@
+arm	pass	id	category	ok	wall_s	cpu_s	route	model_calls	calls_reused	prompt_tok	reused_tok	gen_tok	prompt_ms	gen_ms	answer
+R	1	q01	math	PASS	132.61	398.22	baseline: model with reasoning	1	0	26	0	251	6131.5332339999995	118658.49832000001	1591 
+R	1	q02	math	PASS	174.98	553.14	baseline: model with reasoning	1	0	35	0	375	6467.318171	168485.91310099998	79 
+R	1	q03	math	PASS	120.66	393.97	baseline: model with reasoning	1	0	37	0	255	6761.915792	113876.410409	30 
+R	1	q04	time	PASS	124.03	401.12	baseline: model with reasoning	1	0	21	0	275	4143.126663	119856.19555799999	86400 
+R	1	q05	math	PASS	187.43	554.42	baseline: model with reasoning	1	0	26	0	388	5025.062682	182374.624426	55 
+R	1	q06	math	PASS	195.96	588.96	baseline: model with reasoning	1	0	37	0	404	7041.565093	188876.494786	38 
+R	1	q07	time	PASS	92.96	292.79	baseline: model with reasoning	1	0	32	0	187	6886.491104	86006.48887	Saturday 
+R	1	q08	math	PASS	159.05	492.82	baseline: model with reasoning	1	0	37	0	311	7503.3127190000005	151522.313921	12 
+R	1	q09	logic	PASS	191.10	594.23	baseline: model with reasoning	1	0	41	0	390	7057.229185	184015.42291999998	42 
+R	1	q10	math	PASS	88.44	268.68	baseline: model with reasoning	1	0	25	0	185	4625.942572999999	83789.029888	36 
+R	1	q11	time	PASS	136.16	438.33	baseline: model with reasoning	1	0	22	0	296	6733.844924	129407.06144399999	Februar 
+R	1	q12	logic	PASS	467.93	1437.54	baseline: model with reasoning	1	0	28	0	949	5603.2232300000005	462300.134596	6 
+R	1	q13	math	PASS	158.40	486.92	baseline: model with reasoning	1	0	40	0	332	7552.74359	150818.186136	21 
+R	1	q14	knowledge	PASS	79.94	220.24	baseline: model with reasoning	1	0	20	0	150	4095.6330709999997	75817.634312	Ottawa 
+R	1	q15	knowledge	PASS	172.97	493.96	baseline: model with reasoning	1	0	23	0	349	5064.153289	167861.388612	12 
+R	1	q16	math	PASS	360.36	1069.92	baseline: model with reasoning	1	0	25	0	712	5444.983769	354881.906922	65536 
+R	1	q17	knowledge	PASS	99.13	294.84	baseline: model with reasoning	1	0	22	0	199	5195.045325	93905.40722	Gold 
+R	1	q18	logic	PASS	315.36	955.19	baseline: model with reasoning	1	0	43	0	646	8306.352069999999	307029.518128	5 
+R	1	q19	math	PASS	310.03	905.10	baseline: model with reasoning	1	0	28	0	609	7042.353018	302966.784464	36 
+R	1	q20	language	PASS	159.30	497.33	baseline: model with reasoning	1	0	24	0	347	4867.659432	154413.888861	ananab 
+R	1	q21	math	PASS	136.27	319.36	baseline: model with reasoning	1	0	23	0	226	4431.74873	131812.096387	6993 
+R	1	q22	math	PASS	127.58	408.74	baseline: model with reasoning	1	0	31	0	263	6361.188499	121191.21916899999	32 
+R	1	q23	time	PASS	428.61	1251.92	baseline: model with reasoning	1	0	45	0	854	8295.025305	420282.79252200003	17:35 
+R	1	q24	math	PASS	150.63	409.55	baseline: model with reasoning	1	0	29	0	285	5978.7118709999995	144612.009849	35 
+R	1	q25	language	PASS	162.70	482.82	baseline: model with reasoning	1	0	25	0	330	5021.742816999999	157616.447105	12 
+R	1	q26	knowledge	PASS	250.02	753.99	baseline: model with reasoning	1	0	26	0	525	5169.014314	244825.288587	Vatikanstadt 
+R	1	q27	math	PASS	172.23	482.91	baseline: model with reasoning	1	0	28	0	330	6062.748665	166138.81039899998	7/12 
+R	1	q28	math	PASS	182.67	487.53	baseline: model with reasoning	1	0	29	0	338	5750.571041	176893.233417	25 
+R	1	q29	knowledge	PASS	53.75	154.36	baseline: model with reasoning	1	0	22	0	102	4822.348613	48904.855564000005	Albert Einstein 
+R	1	q30	logic	PASS	158.64	467.21	baseline: model with reasoning	1	0	45	0	309	8218.939914	150396.91191899998	11 
+R	1	c01	math	UNANSWERED	535.22	1494.83	baseline: model with reasoning	1	0	27	0	1024	5571.219677	529620.9714650001	Here's a thinking process that leads to the solution:  1.  **Analyze the Request:**     *   The user
+R	1	c02	math	UNANSWERED	541.20	1573.90	baseline: model with reasoning	1	0	25	0	1024	5077.512771000001	536087.745716	Here's a thinking process that leads to the answer:  1.  **Analyze the Request:**     *   **Question
+R	1	c03	logic	UNANSWERED	531.40	1490.49	baseline: model with reasoning	1	0	34	0	1024	6434.818905	524939.582636	Here's a thinking process that leads to the suggested answer:  1.  **Analyze the Request:**     *   
+R	1	c04	math	PASS	120.60	389.28	baseline: model with reasoning	1	0	31	0	249	5981.446047	114598.717206	Es gibt 240 Plätze. (12 Reihen × 20 Plätze = 240) 
+R	1	c05	capability	PASS	133.81	433.02	baseline: model with reasoning	1	0	38	0	280	7124.577017	126658.587313	60 
+R	1	c06	capability	PASS	176.63	563.34	baseline: model with reasoning	1	0	38	0	385	6888.612359	169714.88778400002	24 
+R	1	c07	capability	PASS	102.22	332.31	baseline: model with reasoning	1	0	38	0	209	7598.022099999999	94589.521341	24 
+R	1	c08	capability	PASS	141.46	404.06	baseline: model with reasoning	1	0	38	0	287	7084.726533999999	134352.001823	30 
+R	1	c09	knowledge	PASS	373.14	1133.78	baseline: model with reasoning	1	0	17	0	827	3650.432045	369451.621378	**Ada Lovelace** (vollständig: Augusta Ada King, Countess of Lovelace; * 10. Dezember 1815 in Londo
+R	1	c10	retrieval	PASS	635.24	1553.31	baseline: model with reasoning	1	0	1551	0	536	275354.34247000003	359827.187901	Die Pumpe P-7 fördert **42 Liter pro Minute**. (Information aus Abschnitt 15) 
+R	1	c11	language	PASS	255.97	801.90	baseline: model with reasoning	1	0	14	0	559	3394.1167530000002	252547.903689	**Schnell** ist ein Adjektiv (und kann auch als Adverb verwendet werden) und bedeutet im Allgemeinen
+R	1	c12	language	PASS	267.30	855.70	baseline: model with reasoning	1	0	30	0	589	5876.193293	261393.748683	Hast du Zeit und Lust, heute Mittag mit mir zusammen zu essen? 🍽️ 

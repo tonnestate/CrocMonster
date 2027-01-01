@@ -1,0 +1,43 @@
+arm	pass	id	category	ok	wall_s	cpu_s	route	model_calls	calls_reused	prompt_tok	reused_tok	gen_tok	prompt_ms	gen_ms	answer
+S	1	q01	math	PASS	0.24	0.19	2 exact expression	0	0	0	0	0	0	0	**1591** 
+S	1	q02	math	PASS	0.04	0.01	2 exact expression	0	0	0	0	0	0	0	**79** 
+S	1	q03	math	PASS	0.18	0.16	2 word problem	0	0	0	0	0	0	0	**30** euros 
+S	1	q04	time	PASS	111.28	283.05	6 web retrieval	1	0	623	0	5	96166.174821	2227.192082	86400  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:be56f4b78115842f5ce244b6caf4849f1
+S	1	q05	math	FAIL	115.16	337.70	3 formalization: abstain	2	0	50	557	51	11185.796878000001	22498.241562000003	Keine geprüfte Lösung: die Aufgabe ließ sich nicht in zwei übereinstimmende, in RustedDuck ausf�
+S	1	q06	math	FAIL	0.06	0.02	2 word problem	0	0	0	0	0	0	0	**19** cm 
+S	1	q07	time	PASS	39.97	101.10	6 web retrieval	1	0	242	0	1	33589.384432000006	485.390677	Saturday  Quelle: Wikipedia https://en.wikipedia.org/wiki/Week 
+S	1	q08	math	FAIL	40.07	125.69	3 formalization: abstain	2	0	72	557	60	14658.301348	25333.726169	Keine geprüfte Lösung: die Aufgabe ließ sich nicht in zwei übereinstimmende, in RustedDuck ausf�
+S	1	q09	logic	PASS	0.04	0.01	2 intent next	0	0	0	0	0	0	0	**42** 
+S	1	q10	math	PASS	0.03	0.00	2 exact expression	0	0	0	0	0	0	0	**36** 
+S	1	q11	time	PASS	94.34	265.06	5 knowledge store	1	0	624	0	2	93325.064555	900.609331	Februar  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:be56f4b78115842f5ce244b6caf4849
+S	1	q12	logic	PASS	0.05	0.02	2 operation dictionary	0	0	0	0	0	0	0	**6** 
+S	1	q13	math	PASS	0.05	0.02	2 word problem	0	0	0	0	0	0	0	**21** Liter 
+S	1	q14	knowledge	PASS	104.25	274.03	6 web retrieval	1	0	623	0	3	96195.021547	1373.3535319999999	Ottawa  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:11c4f3b083a55a733d266d14053913b3
+S	1	q15	knowledge	PASS	96.37	267.52	5 knowledge store	1	0	625	0	2	95122.025134	1127.463799	12  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:be56f4b78115842f5ce244b6caf4849f1393
+S	1	q16	math	FAIL	21.69	62.95	3 formalization: abstain	2	0	48	557	23	11062.072682000002	10557.128509	Keine geprüfte Lösung: die Aufgabe ließ sich nicht in zwei übereinstimmende, in RustedDuck ausf�
+S	1	q17	knowledge	PASS	94.00	262.20	5 knowledge store	1	0	625	0	1	93286.053709	575.10734	Gold  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:11c4f3b083a55a733d266d14053913b3d5
+S	1	q18	logic	PASS	81.08	241.83	3 formalization	2	0	82	557	132	17045.147187000002	63965.858519	**5** 
+S	1	q19	math	PASS	0.05	0.01	2 intent lcm	0	0	0	0	0	0	0	**36** 
+S	1	q20	language	PASS	100.94	266.74	6 web retrieval	1	0	628	0	2	93236.278781	1064.062284	ananab  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:58db568c812a1d529ea9713d0495d415
+S	1	q21	math	PASS	0.03	0.01	2 exact expression	0	0	0	0	0	0	0	**6993** 
+S	1	q22	math	PASS	58.79	180.03	3 formalization	2	0	58	557	102	13018.522963	45685.822132	**32** 
+S	1	q23	time	PASS	63.00	197.20	3 formalization	2	0	84	557	110	16698.521415	46228.090678	**17:35 Uhr** 
+S	1	q24	math	PASS	0.03	0.01	2 intent digitsum	0	0	0	0	0	0	0	**35** 
+S	1	q25	language	PASS	97.04	273.57	5 knowledge store	1	0	628	0	2	95674.430779	1161.3500549999999	12  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:58db568c812a1d529ea9713d0495d41577dd
+S	1	q26	knowledge	PASS	39.23	97.77	6 web retrieval	1	0	214	0	4	31355.414752	1784.5067299999998	Vatikanstadt  Quelle: Wikipedia https://de.wikipedia.org/wiki/Liste_der_Staaten_der_Erde 
+S	1	q27	math	PASS	54.62	170.42	3 formalization	2	0	54	557	99	11490.134391	43069.700875	**7/12** (≈ 0.5833) 
+S	1	q28	math	PASS	34.88	105.09	3 formalization	2	0	54	557	52	10811.398368	23636.827348	**25** 
+S	1	q29	knowledge	PASS	95.29	268.24	5 knowledge store	1	0	625	0	2	94159.926779	918.3207570000001	Albert Einstein  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:11c4f3b083a55a733d266d1
+S	1	q30	logic	FAIL	38.44	102.52	3 formalization: abstain	2	0	94	557	38	18664.305852999998	19698.175965	Keine geprüfte Lösung: die Aufgabe ließ sich nicht in zwei übereinstimmende, in RustedDuck ausf�
+S	1	c01	math	PASS	0.02	0.00	2 exact expression	0	0	0	0	0	0	0	**19** 
+S	1	c02	math	PASS	0.03	0.01	2 intent count_primes	0	0	0	0	0	0	0	**11** 
+S	1	c03	logic	PASS	0.03	0.01	2 intent next	0	0	0	0	0	0	0	**18** 
+S	1	c04	math	PASS	0.04	0.01	2 word problem	0	0	0	0	0	0	0	**240** Plätze 
+S	1	c05	capability	PASS	53.47	161.77	3 formalization	2	0	80	557	88	15483.365738	37909.891948000004	**60** 
+S	1	c06	capability	PASS	45.78	137.18	3 formalization	2	0	80	557	68	16113.534265	29582.043217000002	**24** 
+S	1	c07	capability	PASS	55.34	170.68	3 formalization	2	0	80	557	96	15945.585986	39323.586951000005	**24** 
+S	1	c08	capability	PASS	52.78	162.04	3 formalization	2	0	80	557	88	15544.557834	37158.695335	**30** 
+S	1	c09	knowledge	PASS	144.11	400.86	6 web retrieval	1	0	622	0	97	94857.49312999999	42978.556995	Ada Lovelace (Augusta Ada King-Noel, Countess of Lovelace) war eine britische Mathematikerin und Ges
+S	1	c10	retrieval	PASS	152.94	412.92	5 knowledge store	1	0	944	0	6	149663.390612	2985.542211	42 Liter pro Minute.  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:be56f4b78115842f5c
+S	1	c11	language	PASS	0.35	0.13	4 dictionary	0	0	0	0	0	0	0	Bedeutungen zu **schnell**: 1. eine hohe Geschwindigkeit habend, das Gegenteil von langsam 2. nur ve
+S	1	c12	language	PASS	65.77	192.95	6 formulation	1	0	32	0	132	6432.985511	59279.006384	Hier sind ein paar freundliche und natürliche Varianten, je nachdem, wie gut du den Kollegen kennst

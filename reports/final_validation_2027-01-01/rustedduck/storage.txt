@@ -1,0 +1,4 @@
+42624940	<WORK>/sf01.rd
+57174712	<WORK>/sf01.rd.pages
+40	<WORK>/sf01.rd.wal
+29372416	<WORK>/sf01p.duckdb

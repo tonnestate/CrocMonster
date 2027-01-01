@@ -1,0 +1,43 @@
+arm	pass	id	category	ok	wall_s	cpu_s	route	model_calls	calls_reused	prompt_tok	reused_tok	gen_tok	prompt_ms	gen_ms	answer
+S	2	q01	math	PASS	0.21	0.18	2 exact expression	0	0	0	0	0	0	0	**1591** 
+S	2	q02	math	PASS	0.03	0.01	2 exact expression	0	0	0	0	0	0	0	**79** 
+S	2	q03	math	PASS	0.18	0.15	2 word problem	0	0	0	0	0	0	0	**30** euros 
+S	2	q04	time	PASS	6.45	5.70	5 knowledge store	0	1	0	0	0	0	0	86400  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:be56f4b78115842f5ce244b6caf4849f1
+S	2	q05	math	PASS	112.03	310.19	5 knowledge store	1	0	711	0	2	110641.055845	1175.176676	55  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:58db568c812a1d529ea9713d0495d41577dd
+S	2	q06	math	FAIL	0.05	0.02	2 word problem	0	0	0	0	0	0	0	**19** cm 
+S	2	q07	time	PASS	92.43	262.68	5 knowledge store	1	0	631	0	1	91841.50647600001	476.135103	Saturday  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:11c4f3b083a55a733d266d14053913
+S	2	q08	math	PASS	98.03	275.14	5 knowledge store	1	0	640	0	2	96465.55196699999	1375.0394569999999	12  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:58db568c812a1d529ea9713d0495d41577dd
+S	2	q09	logic	PASS	0.03	0.01	2 intent next	0	0	0	0	0	0	0	**42** 
+S	2	q10	math	PASS	0.02	0.00	2 exact expression	0	0	0	0	0	0	0	**36** 
+S	2	q11	time	PASS	96.11	272.22	5 knowledge store	1	0	622	0	2	95074.531322	901.733613	Februar  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:be56f4b78115842f5ce244b6caf4849
+S	2	q12	logic	PASS	0.05	0.02	2 operation dictionary	0	0	0	0	0	0	0	**6** 
+S	2	q13	math	PASS	0.04	0.01	2 word problem	0	0	0	0	0	0	0	**21** Liter 
+S	2	q14	knowledge	PASS	0.19	0.17	5 knowledge store	0	1	0	0	0	0	0	Ottawa  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:11c4f3b083a55a733d266d14053913b3
+S	2	q15	knowledge	PASS	96.74	268.93	5 knowledge store	1	0	625	0	2	95482.091369	1144.372305	12  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:aaf903799f0e68584f12f4549e903cba869f
+S	2	q16	math	FAIL	0.08	0.04	3 formalization: abstain	0	2	0	0	0	0	0	Keine geprüfte Lösung: die Aufgabe ließ sich nicht in zwei übereinstimmende, in RustedDuck ausf�
+S	2	q17	knowledge	PASS	92.76	259.66	5 knowledge store	1	0	625	0	1	91979.58314900001	602.9220819999999	Gold  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:58db568c812a1d529ea9713d0495d41577
+S	2	q18	logic	PASS	0.07	0.04	3 formalization	0	2	0	0	0	0	0	**5** 
+S	2	q19	math	PASS	0.04	0.01	2 intent lcm	0	0	0	0	0	0	0	**36** 
+S	2	q20	language	PASS	0.14	0.11	5 knowledge store	0	1	0	0	0	0	0	ananab  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:58db568c812a1d529ea9713d0495d415
+S	2	q21	math	PASS	0.03	0.01	2 exact expression	0	0	0	0	0	0	0	**6993** 
+S	2	q22	math	PASS	0.11	0.03	3 formalization	0	2	0	0	0	0	0	**32** 
+S	2	q23	time	PASS	0.08	0.05	3 formalization	0	2	0	0	0	0	0	**17:35 Uhr** 
+S	2	q24	math	PASS	0.03	0.01	2 intent digitsum	0	0	0	0	0	0	0	**35** 
+S	2	q25	language	PASS	0.15	0.12	5 knowledge store	0	1	0	0	0	0	0	12  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:58db568c812a1d529ea9713d0495d41577dd
+S	2	q26	knowledge	PASS	6.14	0.40	6 web retrieval	0	1	0	0	0	0	0	Vatikanstadt  Quelle: Wikipedia https://de.wikipedia.org/wiki/Liste_der_Staaten_der_Erde 
+S	2	q27	math	PASS	0.08	0.05	3 formalization	0	2	0	0	0	0	0	**7/12** (≈ 0.5833) 
+S	2	q28	math	PASS	0.06	0.03	3 formalization	0	2	0	0	0	0	0	**25** 
+S	2	q29	knowledge	PASS	0.15	0.13	5 knowledge store	0	1	0	0	0	0	0	Albert Einstein  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:11c4f3b083a55a733d266d1
+S	2	q30	logic	FAIL	0.05	0.02	3 formalization: abstain	0	2	0	0	0	0	0	Keine geprüfte Lösung: die Aufgabe ließ sich nicht in zwei übereinstimmende, in RustedDuck ausf�
+S	2	c01	math	PASS	0.02	0.00	2 exact expression	0	0	0	0	0	0	0	**19** 
+S	2	c02	math	PASS	0.05	0.01	2 intent count_primes	0	0	0	0	0	0	0	**11** 
+S	2	c03	logic	PASS	0.03	0.01	2 intent next	0	0	0	0	0	0	0	**18** 
+S	2	c04	math	PASS	0.03	0.01	2 word problem	0	0	0	0	0	0	0	**240** Plätze 
+S	2	c05	capability	PASS	0.07	0.04	3 formalization	0	2	0	0	0	0	0	**60** 
+S	2	c06	capability	PASS	0.08	0.05	3 formalization	0	2	0	0	0	0	0	**24** 
+S	2	c07	capability	PASS	0.46	0.03	3 formalization	0	2	0	0	0	0	0	**24** 
+S	2	c08	capability	PASS	0.06	0.03	3 formalization	0	2	0	0	0	0	0	**30** 
+S	2	c09	knowledge	PASS	0.10	0.08	5 knowledge store	0	1	0	0	0	0	0	Ada Lovelace (Augusta Ada King-Noel, Countess of Lovelace) war eine britische Mathematikerin und Ges
+S	2	c10	retrieval	PASS	0.23	0.20	5 knowledge store	0	1	0	0	0	0	0	42 Liter pro Minute.  Quelle: Wikipedia (RustedDuck-HTML-Crawler, Quelle web:html:be56f4b78115842f5c
+S	2	c11	language	PASS	0.04	0.01	4 dictionary	0	0	0	0	0	0	0	Bedeutungen zu **schnell**: 1. eine hohe Geschwindigkeit habend, das Gegenteil von langsam 2. nur ve
+S	2	c12	language	PASS	0.04	0.02	memo (6 formulation)	0	0	0	0	0	0	0	Hier sind ein paar freundliche und natürliche Varianten, je nachdem, wie gut du den Kollegen kennst

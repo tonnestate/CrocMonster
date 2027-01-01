@@ -1,0 +1,3 @@
+ERROR Sql("multiway algebraic join requires scalar SUM, COUNT or AVG outputs")
+ERROR SQL statement failed
+Error: Custom { kind: Other, error: "SQL statement failed" }

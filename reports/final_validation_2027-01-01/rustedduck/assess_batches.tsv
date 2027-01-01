@@ -1,0 +1,8 @@
+level	engine	wall_s	user_s	sys_s	maxrss_kb	result
+M0	rustedduck	Command exited with non-zero status 1
+1.29	1.19	0.06	46924	FAIL: regression: exit Some(1), stderr 167 bytes; inspect captured files 
+M0	duckdb	1.95	1.76	0.16	75344	duckdb regression: PASS (14 sections, 34 result rows) duckdb scale: PASS (1 sections, 66 result rows) 
+M1	rustedduck	17.72	17.41	0.29	63768	rustedduck regression: PASS (14 sections, 34 result rows) rustedduck scale: PASS (1 sections, 66 result rows) 
+M1	duckdb	1.42	1.46	0.12	74872	duckdb regression: PASS (14 sections, 34 result rows) duckdb scale: PASS (1 sections, 66 result rows) 
+M2	rustedduck	4.57	4.31	0.24	71268	rustedduck regression: PASS (14 sections, 34 result rows) rustedduck scale: PASS (1 sections, 66 result rows) 
+M2	duckdb	1.83	1.87	0.16	71656	duckdb regression: PASS (14 sections, 34 result rows) duckdb scale: PASS (1 sections, 66 result rows) 

@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /root/rd-bench/duckdb201/duckdb -cmd "SET threads=4" -cmd "SET memory_limit='6GB'" "$@"

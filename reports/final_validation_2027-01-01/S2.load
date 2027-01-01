@@ -1,0 +1,4 @@
+STORE_BEFORE S2 bytes=143816582
+READY S2 s=1.050652340 cgroup=/sys/fs/cgroup/crocmonster.slice/croc-fv.service
+SUMMARY S2 wall_total_s=631.612897622 cpu_total_s=1656.65818700000000000000 mem_current_max_MiB=6226 anon_max_MiB=5791
+STORE_AFTER S2 bytes=144001556
