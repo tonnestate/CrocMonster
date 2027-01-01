@@ -576,3 +576,64 @@ while its upstream search is throttled, which is logged and not circumvented.
 Acceptance run (no model installed, scratch stores): "Wie hoch ist der Hesselberg?" — request 1: route 6, search
 Wikipedia → crawler stored versioned source (41 718 bytes of paragraphs) → knowledge graph → answer from the search lead ("689,4 m"), 0 model calls,
 6.2 s; request 2: route 5 from the stored document, no external call, 0 model calls, 0.02 s. "Was ist ein Drittel von 9?" = 3 (exact route, unchanged).
+
+## E1-A1: CPU kernel optimisation (2027-01-01)
+
+Status: implemented and accepted against the bounded A1 criteria; independent reproduction is outstanding.
+Source: [commit fa193c4](https://github.com/tonnestate/CrocMonster/commit/fa193c48df158004b226f18bb0b7e262f3edce52)
+(`runtime/src/vdot.rs`, `runtime/src/engine.rs`). Design reference: publicly released
+[Google XNNPACK](https://github.com/google/XNNPACK) CPU kernel techniques (BSD-style licence); the two-row Rust kernel
+is integrated directly in E1, without adding XNNPACK as a library dependency.
+
+**Diagnosis (before implementation).** A scratch probe used unchanged E1 source and the 250 Q8_0 tensors (1.493 GB
+per sweep) from GQ3T, four threads and an 8 GB memory limit. Two interleaved runs, five rounds each, compared the existing
+kernel with streaming, cache-resident, scale-preconversion and two-row controls. Hardware counters were unavailable.
+The original kernel achieved 10.3/12.7 GB/s against 25.7/33.5 GB/s for streaming the same bytes. L2-resident execution
+was 11.4/12.9 GB/s; single-thread DRAM and L2 results were essentially equal. This supports a compute bottleneck for
+the tested path rather than a saturated DRAM channel.
+
+The bitwise-equivalent combined probe V3 (preconverted activation scales and shared activation load for two rows) achieved
+16.0/17.3 GB/s, +56%/+37% relative to the original probe in the two runs. A two-row control without shared loads did not
+show the same gain; its artificial load barrier limits exact attribution. Removing all scale conversions was a deliberately
+non-bitwise control, not a candidate implementation. These probe results are not full-model throughput.
+
+**Integration.** `rows_n` calls `q80_multi_v2` for Q8_0 weight rows in pairs, reusing activation scales converted exactly
+to FP32 per call and loading each activation vector once per row pair. AVX2 and SSE2 implementations preserve the
+reference arithmetic sequence within each row; runtime dispatch selects the supported path. The
+`ENG_Q80REF=1` path remains unchanged. No new weight format, dependency or unrelated optimisation was introduced.
+
+| Reported validation | Baseline | A1 |
+|---|---:|---:|
+| Q8_0 kernel throughput (median, n=7) | 13.7 GB/s | 19.0 GB/s (+39%) |
+| Integrated decode throughput (median, n=3 alternating pairs) | 2.249 tok/s | 2.371 tok/s (+5.4%) |
+| CPU time per full run (median) | 399.0 s | 377.5 s (−5.4%) |
+| Maximum process RSS | 6,869 MB | 6,860 MB (essentially unchanged) |
+
+Validation details: unchanged GQ3T weights, 50% expert-channel selection, four CPU cores, 8 GB limit, no swap,
+one warmup and three alternating measured pairs. Decode gains by pair were +2.1%, +6.2%, +7.7%; CPU time fell in
+all three pairs. Host load was 5.4–7.0. Unit tests for AVX2 and SSE2 detected deliberately introduced scale errors;
+665,600 real Q8_0 rows matched the old kernel bit for bit in each instruction path. The tested 256-token greedy
+output was byte-identical in all seven generation runs (including warmup; SHA-256 prefix `ab23b6b3`).
+Six runtime tests passed. A complete SSE2-only 256-token generation run has not yet been performed.
+Linux 5.15 did not provide the cgroup `memory.peak` value; maximum process RSS is reported instead.
+
+**Interpretation.** The +15% kernel-throughput threshold and the +5% median integrated decode threshold were met,
+the latter narrowly. Three pairs on a shared host do not establish a general 5% lower bound.
+This test shows unchanged output for its particular prompt and settings, not a general model-accuracy result.
+Electrical energy was not measured. The 10/20 tok/s targets have not been reached.
+
+**Transfer follow-up (not implemented at this checkpoint).**
+
+- A2 is authorised: store the already FP16-rounded KV values as FP16 rather than FP32. For the ten full-attention layers,
+  two KV heads of dimension 256, and keys plus values, the raw payload is currently 40 KiB per context token;
+  FP16 would reduce it to 20 KiB per token. This is a representation-size calculation only. Check bitwise equivalence,
+  serialisation compatibility or safe invalidation, restoration/rollback, whole-generation SSE2 and AVX2 behaviour,
+  actual memory use and inference time against A1.
+- Qwen's original trained multi-token prediction module was already examined in Q9-1, according to the research records.
+  The earlier negative speculative-decoding results (Q9-41/Q9-42, TC-010 above) are not reopened without materially new evidence.
+- [TurboQuant](https://arxiv.org/abs/2504.19874) is a separate approximate vector-compression research reference, not
+  automatically equivalent to the existing weight formats. A4 (certified output-head screening) is pending after A2;
+  no performance improvement is claimed. KV quantisation beyond existing FP16 semantics requires separate quality validation.
+- LiteRT-LM and Gemma 4 were reviewed as references for CPU inference, weight reuse and model-specific embeddings.
+  No additional backend or model architecture is introduced. No suspected leaked model material was used.
+
