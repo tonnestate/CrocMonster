@@ -18,6 +18,7 @@
 | llama.cpp / ik_llama.cpp (The ggml authors) | historical reference only, not built or linked; see `research/llama-reference/` | MIT |
 | Marmot (Marmot Contributors) | design reference: paged pool, prefix attach, MoE expert grouping | MIT |
 | BitNet / T-MAC (Microsoft) | design reference: lookup-table quantized arithmetic | MIT |
+| XNNPACK (Google and contributors) | design reference: activation-scale reuse and shared activation loads for the E1-A1 Q8_0 two-row Rust kernel; not linked or added as a dependency | [BSD-style](https://github.com/google/XNNPACK/blob/master/LICENSE) |
 
 The Qwen3.6 model weights are not part of this repository; they are loaded from a separate file under the licence of the
 upstream Qwen model card (Apache-2.0 for the Qwen3 family; check the card of the exact file). Optional at run time:
