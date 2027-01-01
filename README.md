@@ -63,6 +63,33 @@ insufficient (`Unknown`); the context compiler receives verified procedures and 
 number or a negation; cheap requests are answered between generated tokens, identical concurrent requests are computed once.
 Details, correctness conditions, evidence and what is unmeasured: INTEGRATION.md, section TC-008B.
 
+## Current development status — 1 January 2027
+
+CrocMonster remains a local, CPU-only system combining the Qwen3.6-35B-A3B language model, its native Rust E1 inference
+engine, and RustedDuck as the persistent computation and knowledge layer. The following updates supplement the 29 December
+product description. Results are project measurements, not independently reproduced benchmarks.
+
+| Completed work | Evidence and scope |
+|---|---|
+| Exact operational assessment (30 December) | 361,201 demand pairs reduced to 88 observational membership classes; 375 changed slots in unchanged classes required no policy reevaluation. The 66-scenario, 26,001-row operational benchmark matched the reference in 0.23 s (single run, zero per-state policy evaluations). |
+| Input language and typed calculations (30–31 December) | Eight supported input languages using Lingua; exact numeric reading, including fractions. Translation of arbitrary input before inference was not adopted after quality failures; optional stored-fact translation and guarded linguistic preprocessing are separately documented. |
+| Persistent strategy learning (31 December) | Existing RustedDuck execution learner connected to exact plan choice with versioned rollback and observable decisions. No speed-up claimed: the measured workloads did not offer admissible competing plans. |
+| Web knowledge reuse (31 December) | The first model-free lookup stored and linked source text; a repeated lookup reused the stored knowledge (6.2 s → 0.02 s, one example, zero model calls). Local search peer throttling, crawler limits and the optional rendering path remain documented limitations. |
+| E1-A1: exact CPU kernel optimisation (1 January) | Q8_0 kernel throughput 13.7 → 19.0 GB/s (+39%); median end-to-end decode 2.249 → 2.371 tok/s (+5.4%); CPU time −5.4%, with byte-identical tested greedy output. |
+
+**E1-A1 is implemented** in [commit fa193c4](https://github.com/tonnestate/CrocMonster/commit/fa193c48df158004b226f18bb0b7e262f3edce52).
+Inspired by the publicly documented CPU kernel design patterns in Google's [XNNPACK](https://github.com/google/XNNPACK),
+the implementation preconverts activation scales and shares activation loads between two weight rows. It introduces no
+additional runtime dependency or weight format. The reported tests found zero mismatches across 665,600 rows in both AVX2
+and SSE2 kernel paths; the complete SSE2 generation test remains outstanding.
+
+The next authorised step, **E1-A2**, is native FP16 storage of already FP16-rounded key/value cache values.
+Its expected KV payload reduction is 50%, not a measured reduction of total process memory. No A2 implementation or result
+is claimed at this checkpoint. The 10/20 tok/s targets and 50% resource-reduction objective remain research targets;
+the A1 result does not establish them.
+
+Detailed methods, limits, negative findings and further evidence: [INTEGRATION.md](INTEGRATION.md).
+
 ## Vision: powerful artificial intelligence without GPUs
 
 CrocMonster aims to build a capable artificial intelligence system that runs entirely on ordinary CPUs, without requiring GPUs, specialised AI accelerators or cloud computing infrastructure.
